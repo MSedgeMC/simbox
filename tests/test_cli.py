@@ -203,3 +203,11 @@ class TestCliCommands:
         payload = json.loads(capsys.readouterr().out)
         assert payload["ok"] is False
         assert payload["type"] == "SimboxError"
+
+    def test_oserror_formatted_as_json_error(self, capsys: pytest.CaptureFixture[str]) -> None:
+        with patch("simbox.cli.install_prebuilt_engine", side_effect=PermissionError("denied")):
+            assert main(["engine", "install", "--json"]) == 1
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["ok"] is False
+        assert payload["type"] == "PermissionError"
+        assert "denied" in payload["error"]

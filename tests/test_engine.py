@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -1052,3 +1053,125 @@ class TestEngineInstallLifecycle:
         assert recorded[0][-2:] == ["--", "v0.5.0"]
         assert recorded[1][3] == "checkout"
         assert Path(recorded[2][0]).name == "bash"
+
+    def test_http_exception_translated_in_fetch_and_download(self, tmp_path: Path) -> None:
+        from simbox.engine import _download_to_file, _fetch_releases
+
+        class BadOpener:
+            def open(self, req: object, timeout: float = 0.0) -> object:
+                raise http.client.BadStatusLine("HTTP/1.1 garbage")
+
+        with (
+            patch("simbox.engine._build_url_opener", return_value=BadOpener()),
+            pytest.raises(EngineInstallError, match="Failed to fetch"),
+        ):
+            _fetch_releases()
+
+        dest = tmp_path / "partial.tar.gz"
+        with (
+            patch("simbox.engine._build_url_opener", return_value=BadOpener()),
+            pytest.raises(EngineInstallError, match="Failed to download"),
+        ):
+            _download_to_file(
+                "https://github.com/steelbrain/reims-vgpu/releases/download/v1/a.tar.gz",
+                dest,
+            )
+        assert not dest.exists()
+
+    def test_ensure_dirs_permission_error_translated_to_engine_install_error(
+        self, tmp_path: Path
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path / "ro")
+        with (
+            patch("simbox.engine._ensure_free_disk_space"),
+            patch.object(SimboxPaths, "ensure_dirs", side_effect=PermissionError("denied")),
+            pytest.raises(EngineInstallError, match="Failed to prepare simbox directories") as ei,
+        ):
+            install_prebuilt_engine(paths)
+        assert ei.value.hint is not None
+
+        with (
+            patch("simbox.engine._ensure_free_disk_space"),
+            patch.object(SimboxPaths, "ensure_dirs", side_effect=PermissionError("denied")),
+            pytest.raises(EngineInstallError, match="Failed to prepare simbox directories") as ei2,
+        ):
+            install_engine_from_source(paths)
+        assert ei2.value.hint is not None
+
+    def test_failed_restore_preserves_previous_engine_backup(self, tmp_path: Path) -> None:
+        paths = SimboxPaths(home=tmp_path / "simbox")
+        archive_old, sha_old = self._make_fake_release_archive(
+            tmp_path / "old.tar.gz", marker=b"old"
+        )
+        archive_new, sha_new = self._make_fake_release_archive(
+            tmp_path / "new.tar.gz", marker=b"new"
+        )
+        releases = [
+            {
+                "tag_name": "v1.0.0",
+                "name": "v1.0.0",
+                "draft": False,
+                "prerelease": False,
+                "published_at": "2026-12-01T00:00:00Z",
+                "assets": [
+                    {
+                        "name": "reims-vgpu-v1.0.0-linux-x86_64.tar.gz",
+                        "browser_download_url": "https://github.com/steelbrain/reims-vgpu/releases/download/v1.0.0/a.tar.gz",
+                        "size": archive_old.stat().st_size,
+                    },
+                    {
+                        "name": "SHA256SUMS",
+                        "browser_download_url": "https://github.com/steelbrain/reims-vgpu/releases/download/v1.0.0/SHA256SUMS",
+                        "size": 100,
+                    },
+                ],
+            }
+        ]
+        blob = {"archive": archive_old, "sha": sha_old}
+
+        def fake_download(
+            url: str, dest: Path, timeout: float = 120.0, *, max_bytes: int = 0
+        ) -> Path:
+            if url.endswith("a.tar.gz"):
+                dest.write_bytes(blob["archive"].read_bytes())
+            else:
+                dest.write_text(
+                    f"{blob['sha']}  reims-vgpu-v1.0.0-linux-x86_64.tar.gz\n", encoding="utf-8"
+                )
+            return dest
+
+        with (
+            patch("simbox.engine._ensure_free_disk_space"),
+            patch("simbox.engine._fetch_releases", return_value=releases),
+            patch("simbox.engine._download_to_file", side_effect=fake_download),
+        ):
+            install_prebuilt_engine(paths, tag="v1.0.0")
+
+            blob["archive"] = archive_new
+            blob["sha"] = sha_new
+            real_rename = os.rename
+            release_dir = paths.engine_releases_dir / "1.0.0"
+
+            def failing_restore_rename(src: object, dst: object) -> None:
+                if Path(str(dst)) == release_dir and ".backup-" in Path(str(src)).name:
+                    raise OSError("simulated restore failure")
+                real_rename(src, dst)
+
+            with (
+                patch("simbox.engine._try_atomic_dir_exchange", return_value=False),
+                patch(
+                    "simbox.engine._atomic_update_symlink",
+                    side_effect=EngineInstallError("symlink failed"),
+                ),
+                patch("simbox.engine.os.rename", side_effect=failing_restore_rename),
+                pytest.raises(EngineInstallError, match="remains preserved at") as exc_info,
+            ):
+                install_prebuilt_engine(paths, tag="v1.0.0", force=True)
+
+            # Previous release backup must still exist on disk and contain original binary
+            backups = [
+                p for p in paths.engine_releases_dir.iterdir() if p.name.startswith(".backup-")
+            ]
+            assert len(backups) == 1
+            assert str(backups[0]) in str(exc_info.value)
+            assert "old\n" in (backups[0] / "bin" / "reims-ctl").read_text(encoding="utf-8")

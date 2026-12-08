@@ -305,3 +305,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             if exc.hint:
                 print(f"hint: {exc.hint}", file=sys.stderr)
         return 1
+    except OSError as exc:
+        if want_json:
+            _print_json(
+                {
+                    "ok": False,
+                    "error": str(exc),
+                    "type": type(exc).__name__,
+                }
+            )
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return 1

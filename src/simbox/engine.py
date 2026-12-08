@@ -4,6 +4,7 @@ import contextlib
 import ctypes
 import hashlib
 import hmac
+import http.client
 import json
 import os
 import re
@@ -853,6 +854,7 @@ def _fetch_releases(
         raise
     except (
         urllib.error.URLError,
+        http.client.HTTPException,
         TimeoutError,
         json.JSONDecodeError,
         UnicodeDecodeError,
@@ -901,6 +903,7 @@ def _download_to_file(
         raise
     except (
         urllib.error.URLError,
+        http.client.HTTPException,
         TimeoutError,
         UnicodeDecodeError,
         OSError,
@@ -1016,7 +1019,13 @@ def install_prebuilt_engine(
 ) -> EngineStatus:
     """Download, SHA-256 verify, safely extract, and atomically activate a reims-vgpu release."""
     _ensure_free_disk_space(paths.home, MIN_INSTALL_FREE_BYTES)
-    paths.ensure_dirs()
+    try:
+        paths.ensure_dirs()
+    except OSError as exc:
+        raise EngineInstallError(
+            f"Failed to prepare simbox directories under {paths.home}: {exc}",
+            hint="Check directory permissions or set SIMBOX_HOME to a writable path.",
+        ) from exc
 
     releases = _fetch_releases(tag=tag)
     release = select_linux_x86_64_release(releases, tag=tag, include_prerelease=include_prerelease)
@@ -1046,9 +1055,15 @@ def install_prebuilt_engine(
             f"Existing release entry {release_dir} is incomplete or invalid; re-run with --force"
         )
 
-    download_tmp_dir = Path(
-        tempfile.mkdtemp(prefix=f"reims-{release.version}-", dir=paths.downloads_dir)
-    )
+    try:
+        download_tmp_dir = Path(
+            tempfile.mkdtemp(prefix=f"reims-{release.version}-", dir=paths.downloads_dir)
+        )
+    except OSError as exc:
+        raise EngineInstallError(
+            f"Failed to create download staging directory under {paths.downloads_dir}: {exc}",
+            hint="Check directory permissions or set SIMBOX_HOME to a writable path.",
+        ) from exc
     staging_dir: Path | None = None
     backup_dir: Path | None = None
     failed_dir: Path | None = None
@@ -1133,7 +1148,18 @@ def install_prebuilt_engine(
                             os.rename(release_dir, failed_dir)
                         except OSError:
                             _remove_path_force(release_dir)
-                    os.rename(backup_dir, release_dir)
+                    try:
+                        os.rename(backup_dir, release_dir)
+                    except OSError as exc:
+                        preserved_backup = backup_dir
+                        backup_dir = None
+                        if exchanged:
+                            # Previous release resides under staging_dir; keep it intact.
+                            staging_dir = None
+                        raise EngineInstallError(
+                            "Failed to restore previous engine release; "
+                            f"it remains preserved at {preserved_backup}: {exc}"
+                        ) from exc
                 else:
                     failed_dir = backup_dir
                 backup_dir = None
@@ -1204,7 +1230,13 @@ def install_engine_from_source(paths: SimboxPaths, ref: str = "master") -> Engin
     """Shallow-clone reims-vgpu (no --recursive) and run scripts/install-ctl.sh --yes."""
     validated_ref = _validate_git_ref(ref)
     _ensure_free_disk_space(paths.home, MIN_INSTALL_FREE_BYTES)
-    paths.ensure_dirs()
+    try:
+        paths.ensure_dirs()
+    except OSError as exc:
+        raise EngineInstallError(
+            f"Failed to prepare simbox directories under {paths.home}: {exc}",
+            hint="Check directory permissions or set SIMBOX_HOME to a writable path.",
+        ) from exc
 
     git_bin = shutil.which("git")
     if git_bin is None:
