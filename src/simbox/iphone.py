@@ -111,7 +111,10 @@ def _validate_ssh_config_path(path: Path, field_name: str) -> Path:
     raw = str(path)
     if not raw or raw.startswith("-") or _has_control_chars(raw):
         raise SshError(f"Invalid {field_name}: {raw!r}")
-    expanded = Path(raw).expanduser()
+    try:
+        expanded = Path(raw).expanduser()
+    except (RuntimeError, OSError) as exc:
+        raise SshError(f"Failed to expand {field_name}: {raw!r}: {exc}") from exc
     expanded_str = str(expanded)
     if (
         not expanded_str
@@ -128,7 +131,27 @@ def _validate_ssh_config_path(path: Path, field_name: str) -> Path:
                 "double quotes, '%', or '${...}' tokens."
             ),
         )
-    return expanded
+    try:
+        normalized = Path(os.path.abspath(expanded))
+    except OSError as exc:
+        raise SshError(f"Failed to normalize {field_name}: {expanded_str!r}: {exc}") from exc
+    normalized_str = str(normalized)
+    if (
+        not normalized_str
+        or normalized_str.startswith("-")
+        or _has_control_chars(normalized_str)
+        or '"' in normalized_str
+        or "%" in normalized_str
+        or "${" in normalized_str
+    ):
+        raise SshError(
+            f"Invalid {field_name}: {normalized_str!r}",
+            hint=(
+                "SSH config paths must not start with '-' or contain control characters, "
+                "double quotes, '%', or '${...}' tokens."
+            ),
+        )
+    return normalized
 
 
 def _format_ssh_config_path(path: Path) -> str:
@@ -189,7 +212,9 @@ def _validate_timeout_float(timeout: float, label: str = "timeout") -> float:
     try:
         val = float(timeout)
     except OverflowError as exc:
-        raise SshError(f"{label} must be a finite number > 0, got {timeout!r}") from exc
+        raise SshError(
+            f"{label} must be a finite number > 0 (value is too large to represent as a float)"
+        ) from exc
     if not math.isfinite(val) or val <= 0:
         raise SshError(f"{label} must be a finite number > 0, got {timeout!r}")
     return val
@@ -201,7 +226,9 @@ def _validate_non_negative_float(value: float, label: str) -> float:
     try:
         val = float(value)
     except OverflowError as exc:
-        raise SshError(f"{label} must be a finite number >= 0, got {value!r}") from exc
+        raise SshError(
+            f"{label} must be a finite number >= 0 (value is too large to represent as a float)"
+        ) from exc
     if not math.isfinite(val) or val < 0:
         raise SshError(f"{label} must be a finite number >= 0, got {value!r}")
     return val
@@ -702,45 +729,65 @@ class _UnsetType:
 _UNSET = _UnsetType()
 
 
-class _CountingBinaryWriter:
-    """Proxy around a binary stream that records write attempts and bytes written."""
-
-    _BLOCKED_ATTRS: frozenset[str] = frozenset({"raw", "detach", "fileno", "buffer", "write1"})
-
-    def __init__(self, stream: IO[bytes]) -> None:
-        self._stream = stream
-        self.bytes_written: int = 0
-        self.write_attempted: bool = False
-
-    def write(self, data: Any) -> int:
-        nbytes = 0
-        try:
-            with memoryview(data) as view:
-                nbytes = view.nbytes
-        except TypeError:
-            if hasattr(data, "__len__"):
-                nbytes = len(data)
-        if nbytes > 0:
-            self.write_attempted = True
-        written = self._stream.write(data)
-        if isinstance(written, int):
-            if written > 0:
-                self.bytes_written += written
-        elif written is None and nbytes > 0:
-            self.bytes_written += nbytes
-        return written
-
-    def writelines(self, lines: Any) -> None:
-        for line in lines:
-            self.write(line)
-
-    def flush(self) -> None:
-        self._stream.flush()
-
-    def __getattr__(self, name: str) -> Any:
-        if name in self._BLOCKED_ATTRS:
-            raise AttributeError(f"'{type(self).__name__}' object has no attribute {name!r}")
-        return getattr(self._stream, name)
+def _drain_stream_bounded(
+    stream: IO[bytes] | None,
+    sink: bytearray,
+    *,
+    deadline: float,
+    stop_event: threading.Event,
+    max_bytes: int | None = None,
+    timed_out_flag: threading.Event | None = None,
+) -> None:
+    """Drain a subprocess pipe using non-blocking selector reads bounded by deadline/stop_event."""
+    if stream is None:
+        return
+    selector: selectors.DefaultSelector | None = None
+    registered = False
+    fd = -1
+    try:
+        fd = stream.fileno()
+        with contextlib.suppress(OSError):
+            os.set_blocking(fd, False)
+        selector = selectors.DefaultSelector()
+        selector.register(fd, selectors.EVENT_READ)
+        registered = True
+        while not stop_event.is_set():
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                if timed_out_flag is not None:
+                    timed_out_flag.set()
+                break
+            events = selector.select(timeout=min(0.05, rem))
+            if not events:
+                continue
+            while not stop_event.is_set():
+                try:
+                    chunk = os.read(fd, 65536)
+                except BlockingIOError:
+                    break
+                if not chunk:
+                    return
+                if max_bytes is None:
+                    sink.extend(chunk)
+                else:
+                    rem_bytes = max_bytes - len(sink)
+                    if rem_bytes > 0:
+                        sink.extend(chunk[:rem_bytes])
+                if time.monotonic() >= deadline:
+                    if timed_out_flag is not None:
+                        timed_out_flag.set()
+                    return
+    except (OSError, ValueError):
+        pass
+    finally:
+        if selector is not None:
+            if registered:
+                with contextlib.suppress(Exception):
+                    selector.unregister(fd)
+            with contextlib.suppress(Exception):
+                selector.close()
+        with contextlib.suppress(OSError, ValueError):
+            stream.close()
 
 
 def _wait_proc_locked(
@@ -1286,26 +1333,10 @@ class GuestSshClient:
 
         replaced = False
         try:
-
-            def _drain_stderr(pipe: IO[bytes] | None, sink: bytearray) -> None:
-                if pipe is None:
-                    return
-                try:
-                    while True:
-                        chunk = pipe.read(65536)
-                        if not chunk:
-                            break
-                        rem = max_stderr_bytes - len(sink)
-                        if rem > 0:
-                            sink.extend(chunk[:rem])
-                except (OSError, ValueError):
-                    pass
-                finally:
-                    with contextlib.suppress(OSError):
-                        pipe.close()
-
             proc_lock = threading.Lock()
             stderr_buf = bytearray()
+            stop_drain = threading.Event()
+            drain_timed_out = threading.Event()
             t_err: threading.Thread | None = None
             t_err_started = False
             total_bytes = 0
@@ -1346,7 +1377,15 @@ class GuestSshClient:
 
             try:
                 t_err = threading.Thread(
-                    target=_drain_stderr, args=(proc.stderr, stderr_buf), daemon=True
+                    target=_drain_stream_bounded,
+                    args=(proc.stderr, stderr_buf),
+                    kwargs={
+                        "deadline": deadline,
+                        "stop_event": stop_drain,
+                        "max_bytes": max_stderr_bytes,
+                        "timed_out_flag": drain_timed_out,
+                    },
+                    daemon=True,
                 )
                 t_err.start()
                 t_err_started = True
@@ -1409,7 +1448,7 @@ class GuestSshClient:
                     raise self._format_timeout_error(action, clean_timeout)
 
                 t_err.join(timeout=max(0.0, deadline - time.monotonic()))
-                if t_err.is_alive():
+                if t_err.is_alive() or drain_timed_out.is_set():
                     raise self._format_timeout_error(action, clean_timeout)
 
                 if rc != 0:
@@ -1431,17 +1470,16 @@ class GuestSshClient:
                 replaced = True
                 return total_bytes
             except BaseException:
+                stop_drain.set()
                 if proc.stdout is not None:
                     with contextlib.suppress(OSError):
                         proc.stdout.close()
                 if not t_err_started and proc.stderr is not None:
                     with contextlib.suppress(OSError):
                         proc.stderr.close()
-                with proc_lock:
-                    was_running = proc.poll() is None
                 _terminate_proc(proc)
                 if t_err_started and t_err is not None:
-                    t_err.join(timeout=1.0 if was_running else 0.05)
+                    t_err.join(timeout=1.0)
                 raise
         finally:
             if tmp_fd >= 0:
@@ -1466,26 +1504,13 @@ class GuestSshClient:
         deadline = time.monotonic() + clean_timeout
         env = {**os.environ, "LC_ALL": "C"}
 
-        def _drain(pipe: IO[bytes] | None, sink: list[bytes]) -> None:
-            if pipe is None:
-                return
-            try:
-                while True:
-                    chunk = pipe.read(65536)
-                    if not chunk:
-                        break
-                    sink.append(chunk)
-            except OSError:
-                pass
-            finally:
-                with contextlib.suppress(OSError):
-                    pipe.close()
-
         proc_lock = threading.Lock()
         timed_out = threading.Event()
         finished_event = threading.Event()
-        stdout_chunks: list[bytes] = []
-        stderr_chunks: list[bytes] = []
+        stop_drain = threading.Event()
+        drain_timed_out = threading.Event()
+        stdout_buf = bytearray()
+        stderr_buf = bytearray()
         t_out: threading.Thread | None = None
         t_err: threading.Thread | None = None
         t_out_started = False
@@ -1548,8 +1573,26 @@ class GuestSshClient:
             raise SshError(f"Failed to run {argv[0]} for SSH streaming command: {exc}") from exc
 
         try:
-            t_out = threading.Thread(target=_drain, args=(proc.stdout, stdout_chunks), daemon=True)
-            t_err = threading.Thread(target=_drain, args=(proc.stderr, stderr_chunks), daemon=True)
+            t_out = threading.Thread(
+                target=_drain_stream_bounded,
+                args=(proc.stdout, stdout_buf),
+                kwargs={
+                    "deadline": deadline,
+                    "stop_event": stop_drain,
+                    "timed_out_flag": drain_timed_out,
+                },
+                daemon=True,
+            )
+            t_err = threading.Thread(
+                target=_drain_stream_bounded,
+                args=(proc.stderr, stderr_buf),
+                kwargs={
+                    "deadline": deadline,
+                    "stop_event": stop_drain,
+                    "timed_out_flag": drain_timed_out,
+                },
+                daemon=True,
+            )
             t_out.start()
             t_out_started = True
             t_err.start()
@@ -1561,9 +1604,8 @@ class GuestSshClient:
             timer_started = True
 
             assert proc.stdin is not None
-            counting_stdin = _CountingBinaryWriter(proc.stdin)
             try:
-                writer(counting_stdin)  # type: ignore[arg-type]
+                writer(proc.stdin)
             except BrokenPipeError:
                 pass
             finally:
@@ -1586,9 +1628,15 @@ class GuestSshClient:
 
             t_out.join(timeout=max(0.0, deadline - time.monotonic()))
             t_err.join(timeout=max(0.0, deadline - time.monotonic()))
-            if t_out.is_alive() or t_err.is_alive() or timed_out.is_set():
+            if (
+                t_out.is_alive()
+                or t_err.is_alive()
+                or timed_out.is_set()
+                or drain_timed_out.is_set()
+            ):
                 raise self._format_timeout_error("SSH streaming command", clean_timeout)
         except BaseException:
+            stop_drain.set()
             if timer is not None:
                 timer.cancel()
             if proc.stdin is not None:
@@ -1600,14 +1648,11 @@ class GuestSshClient:
             if not t_err_started and proc.stderr is not None:
                 with contextlib.suppress(OSError):
                     proc.stderr.close()
-            with proc_lock:
-                was_running = proc.poll() is None
             _terminate_proc(proc)
-            post_join = 1.0 if was_running else 0.05
             if t_out_started and t_out is not None:
-                t_out.join(timeout=post_join)
+                t_out.join(timeout=1.0)
             if t_err_started and t_err is not None:
-                t_err.join(timeout=post_join)
+                t_err.join(timeout=1.0)
             raise
         finally:
             if timer is not None:
@@ -1616,8 +1661,8 @@ class GuestSshClient:
             if timer_started and timer is not None:
                 timer.join(timeout=1.0)
 
-        stdout_str = b"".join(stdout_chunks).decode("utf-8", errors="replace")
-        stderr_str = b"".join(stderr_chunks).decode("utf-8", errors="replace")
+        stdout_str = stdout_buf.decode("utf-8", errors="replace")
+        stderr_str = stderr_buf.decode("utf-8", errors="replace")
 
         if proc.returncode == 0:
             return subprocess.CompletedProcess(

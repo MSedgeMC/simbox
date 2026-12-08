@@ -122,7 +122,8 @@ def parse_and_validate_png_bytes(data: bytes) -> tuple[ParsedPng | None, dict[st
     trns_palette: bytes | None = None
     trns_gray: int | None = None
     trns_rgb: tuple[int, int, int] | None = None
-    idat_parts: list[memoryview] = []
+    first_idat: memoryview | None = None
+    idat_buf: bytearray | None = None
     seen_idat = False
     idat_finished = False
     saw_iend = False
@@ -202,7 +203,15 @@ def parse_and_validate_png_bytes(data: bytes) -> tuple[ParsedPng | None, dict[st
                 return None, {"reason": "non_consecutive_idat", "file_size": len(data)}
             seen_idat = True
             if chunk_len > 0:
-                idat_parts.append(mv[data_start:data_end])
+                chunk_view = mv[data_start:data_end]
+                if idat_buf is not None:
+                    idat_buf.extend(chunk_view)
+                elif first_idat is None:
+                    first_idat = chunk_view
+                else:
+                    idat_buf = bytearray(first_idat)
+                    idat_buf.extend(chunk_view)
+                    first_idat = None
         elif chunk_type == b"IEND":
             if chunk_len != 0:
                 return None, {"reason": "invalid_iend_length", "file_size": len(data)}
@@ -274,12 +283,13 @@ def parse_and_validate_png_bytes(data: bytes) -> tuple[ParsedPng | None, dict[st
     if expected_raw_bytes <= 0 or expected_raw_bytes > MAX_DECOMPRESSED_BYTES:
         return None, {**meta, "reason": "decompressed_size_exceeded"}
 
-    if not idat_parts:
-        compressed: bytes | memoryview = b""
-    elif len(idat_parts) == 1:
-        compressed = idat_parts[0]
+    compressed: bytes | bytearray | memoryview
+    if idat_buf is not None:
+        compressed = idat_buf
+    elif first_idat is not None:
+        compressed = first_idat
     else:
-        compressed = b"".join(idat_parts)
+        compressed = b""
 
     try:
         decomp = zlib.decompressobj()

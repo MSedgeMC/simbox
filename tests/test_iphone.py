@@ -33,7 +33,6 @@ from simbox.iphone import (
     IphoneBridge,
     SshConfig,
     _close_or_unlink_control_socket,
-    _CountingBinaryWriter,
     _ensure_control_dir,
     _ssh_host_tag,
     _validate_app_bundle_tree,
@@ -355,7 +354,7 @@ class TestSshConfigAndArgvSafety:
         client = GuestSshClient(
             SshConfig(port=2247, known_hosts_file=tmp_path / "kh", multiplex=False)
         )
-        for huge in (10**400, -(10**400)):
+        for huge in (10**400, -(10**400), 10**5000, -(10**5000)):
             with pytest.raises(SshError, match="finite number > 0"):
                 client.run("true", timeout=huge)
             with pytest.raises(SshError, match="finite number > 0"):
@@ -379,6 +378,52 @@ class TestSshConfigAndArgvSafety:
         with patch("simbox.iphone.subprocess.run", return_value=_completed(stdout="ok\n")):
             assert client.run("true", timeout=5).stdout == "ok\n"
             assert client.run("true", timeout=0.25).stdout == "ok\n"
+
+    def test_relative_credential_paths_normalize_to_absolute_for_control_path_scoping(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        dir_a = tmp_path / "env_a"
+        dir_b = tmp_path / "env_b"
+        dir_c = tmp_path / "env_c"
+        dir_a.mkdir()
+        dir_b.mkdir()
+        dir_c.mkdir()
+
+        monkeypatch.chdir(dir_a)
+        client_a = GuestSshClient(
+            SshConfig(
+                port=2248,
+                identity_file=Path("id_ed25519"),
+                known_hosts_file=Path("known_hosts"),
+            )
+        )
+
+        monkeypatch.chdir(dir_b)
+        client_b = GuestSshClient(
+            SshConfig(
+                port=2248,
+                identity_file=Path("id_ed25519"),
+                known_hosts_file=Path("known_hosts"),
+            )
+        )
+
+        # Moving to a third CWD afterwards must not alter either client's pinned paths or mux key.
+        monkeypatch.chdir(dir_c)
+        assert client_a.config.identity_file == dir_a / "id_ed25519"
+        assert client_a.config.known_hosts_file == dir_a / "known_hosts"
+        assert client_b.config.identity_file == dir_b / "id_ed25519"
+        assert client_b.config.known_hosts_file == dir_b / "known_hosts"
+
+        assert client_a.control_path is not None
+        assert client_b.control_path is not None
+        assert client_a.control_path != client_b.control_path
+
+        argv_a = client_a.build_ssh_argv("true")
+        argv_b = client_b.build_ssh_argv("true")
+        assert f'UserKnownHostsFile="{dir_a / "known_hosts"}"' in argv_a
+        assert argv_a[argv_a.index("-i") + 1] == str(dir_a / "id_ed25519")
+        assert f'UserKnownHostsFile="{dir_b / "known_hosts"}"' in argv_b
+        assert argv_b[argv_b.index("-i") + 1] == str(dir_b / "id_ed25519")
 
 
 class TestParsersAndValidators:
@@ -1706,25 +1751,40 @@ class TestControlMasterMultiplexing:
             assert os.path.lexists(ctrl_path)
 
             # 2. If the lock is released mid-wait, _recover_stale_control_socket deducts lock wait
-            # time from the subprocess.run probe timeout.
-            def _release_soon() -> None:
-                time.sleep(0.08)
-                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            # time deterministically from the subprocess.run probe timeout (no scheduling race).
+            clock = {"t": 100.0}
+            contention_count = {"n": 0}
+            real_flock = fcntl.flock
 
-            releaser = threading.Thread(target=_release_soon, daemon=True)
-            releaser.start()
+            def fake_sleep(seconds: float) -> None:
+                clock["t"] += seconds
+
+            def deterministic_flock(fd: int, op: int) -> None:
+                try:
+                    real_flock(fd, op)
+                except BlockingIOError:
+                    contention_count["n"] += 1
+                    if contention_count["n"] == 5:
+                        real_flock(lock_fd, fcntl.LOCK_UN)
+                    raise
+
             seen_probe_timeouts: list[float] = []
 
             def spy_probe(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
                 seen_probe_timeouts.append(float(kwargs["timeout"]))  # type: ignore[arg-type]
                 return _completed(returncode=255, stderr="dead")
 
-            with patch("simbox.iphone.subprocess.run", side_effect=spy_probe):
+            with (
+                patch("simbox.iphone.time.monotonic", side_effect=lambda: clock["t"]),
+                patch("simbox.iphone.time.sleep", side_effect=fake_sleep),
+                patch("simbox.iphone.fcntl.flock", side_effect=deterministic_flock),
+                patch("simbox.iphone.subprocess.run", side_effect=spy_probe),
+            ):
                 recovered = client._recover_stale_control_socket(timeout=0.5)
-            releaser.join(timeout=1.0)
             assert recovered is True
+            assert contention_count["n"] == 5
             assert len(seen_probe_timeouts) == 1
-            assert 0.0 < seen_probe_timeouts[0] <= 0.45
+            assert seen_probe_timeouts[0] == pytest.approx(0.40)
             assert not os.path.lexists(ctrl_path)
         finally:
             with contextlib.suppress(OSError):
@@ -2031,63 +2091,13 @@ class TestControlMasterMultiplexing:
                 srv_new2.close()
             ctrl_path.unlink(missing_ok=True)
 
-    def test_counting_binary_writer_tracks_partial_broken_pipe_writelines_and_blocks_raw_attrs(
+    def test_run_stream_stdin_passes_raw_io_and_never_replays_after_partial_broken_pipe(
         self, tmp_path: Path
     ) -> None:
-        # 1. Direct unit checks on _CountingBinaryWriter: empty writes, buffer types, writelines,
-        # BrokenPipeError partial writes, and blocked raw-stream bypass attributes.
-        buf = io.BytesIO()
-        writer = _CountingBinaryWriter(buf)
-        assert writer.bytes_written == 0
-        assert writer.write_attempted is False
-
-        # Empty write does not mark write_attempted.
-        writer.write(b"")
-        assert writer.bytes_written == 0
-        assert writer.write_attempted is False
-
-        # bytes, bytearray, memoryview all mark write_attempted and accumulate bytes_written.
-        writer.write(b"abc")
-        assert writer.write_attempted is True
-        assert writer.bytes_written == 3
-        writer.write(bytearray(b"de"))
-        assert writer.bytes_written == 5
-        writer.write(memoryview(b"fghij")[1:4])
-        assert writer.bytes_written == 8
-
-        # writelines delegates through write() so every chunk marks write_attempted & counts bytes.
-        buf2 = io.BytesIO()
-        writer2 = _CountingBinaryWriter(buf2)
-        writer2.writelines([b"", bytearray(b"12"), memoryview(b"3456")[1:3]])
-        assert writer2.write_attempted is True
-        assert writer2.bytes_written == 4
-        assert buf2.getvalue() == b"1245"
-
-        # BrokenPipeError raised inside write() still leaves write_attempted=True.
-        class _FailingPipe:
-            def write(self, data: bytes) -> int:
-                if not data:
-                    return 0
-                raise BrokenPipeError("pipe closed mid-write")
-
-            def flush(self) -> None:
-                pass
-
-        writer_err = _CountingBinaryWriter(_FailingPipe())  # type: ignore[arg-type]
-        with pytest.raises(BrokenPipeError):
-            writer_err.writelines([b"", b"payload"])
-        assert writer_err.write_attempted is True
-        assert writer_err.bytes_written == 0
-
-        # Raw bypass attributes are explicitly blocked.
-        for blocked in ("raw", "detach", "fileno", "buffer", "write1"):
-            assert not hasattr(writer, blocked)
-            with pytest.raises(AttributeError, match=blocked):
-                getattr(writer, blocked)
-
-        # 2. End-to-end subprocess regression: child reads 16384 bytes from stdin and exits 255
-        # with "Control socket connect: read=16384" while writer performs a single large 512 KiB
-        # write hitting BrokenPipeError -> writer MUST be called ONLY ONCE (no retry).
+        # End-to-end subprocess regression: writer receives proc.stdin directly (real IO[bytes]),
+        # and when the child reads 16384 bytes from stdin and exits 255 with
+        # "Control socket connect: read=16384" while writer performs a single large 512 KiB
+        # write hitting BrokenPipeError, writer MUST be called ONLY ONCE (no retry).
         client = GuestSshClient(SshConfig(port=2250, known_hosts_file=tmp_path / "kh"))
         ctrl_path = client.control_path
         assert ctrl_path is not None
@@ -2098,10 +2108,12 @@ class TestControlMasterMultiplexing:
             srv.bind(str(ctrl_path))
             srv.listen(1)
             writer_calls = {"n": 0}
+            seen_streams: list[object] = []
 
             def large_single_write(fh: object) -> None:
                 writer_calls["n"] += 1
-                assert hasattr(fh, "write")
+                seen_streams.append(fh)
+                assert isinstance(fh, io.IOBase)
                 fh.write(b"X" * (512 * 1024))  # type: ignore[attr-defined]
 
             py_partial_read = (
@@ -2131,6 +2143,8 @@ class TestControlMasterMultiplexing:
                 client.run_stream_stdin("ignored", large_single_write, timeout=10.0)
 
             assert writer_calls["n"] == 1
+            assert len(seen_streams) == 1
+            assert isinstance(seen_streams[0], io.IOBase)
             mock_partial_recover.assert_not_called()
             assert os.path.lexists(ctrl_path)
         finally:
@@ -2532,7 +2546,8 @@ class TestControlMasterMultiplexing:
         assert existing.read_bytes() == b"original-content"
         assert list(tmp_path.glob(".simbox-out-*.tmp")) == []
 
-        # (b) SIGTERM-ignoring child stalling on stdout -> killed promptly via SIGKILL and reaped.
+        # (b) SIGTERM-ignoring child stalling on stdout -> killed promptly via SIGKILL and reaped,
+        # synchronized on child readiness so interpreter startup latency cannot eat the timeout.
         pid_file = tmp_path / "out_sigign.pid"
         pid_tmp = tmp_path / "out_sigign.pid.tmp"
         py_sigign = (
@@ -2545,13 +2560,33 @@ class TestControlMasterMultiplexing:
             f"os.replace({str(pid_tmp)!r}, {str(pid_file)!r})\n"
             "time.sleep(30)\n"
         )
-        t0 = time.monotonic()
+        real_popen = subprocess.Popen
+        real_monotonic = time.monotonic
+        clock_shift = {"delta": 0.0}
+
+        def shifted_monotonic() -> float:
+            return real_monotonic() - clock_shift["delta"]
+
+        def wait_ready_popen(*args: object, **kwargs: object) -> subprocess.Popen[bytes]:
+            launch_t0 = real_monotonic()
+            proc = real_popen(*args, **kwargs)  # type: ignore[call-overload]
+            ready_deadline = launch_t0 + 5.0
+            while not pid_file.is_file() and proc.poll() is None:
+                if real_monotonic() >= ready_deadline:
+                    break
+                time.sleep(0.01)
+            clock_shift["delta"] += real_monotonic() - launch_t0
+            return proc
+
+        t0_shifted = shifted_monotonic()
         with (
             patch.object(client, "build_ssh_argv", return_value=[sys.executable, "-c", py_sigign]),
+            patch("simbox.iphone.subprocess.Popen", side_effect=wait_ready_popen),
+            patch("simbox.iphone.time.monotonic", side_effect=shifted_monotonic),
             pytest.raises(SshError, match="timed out"),
         ):
             client.run_stdout_to_file("ignored", existing, max_bytes=4096, timeout=0.35)
-        elapsed = time.monotonic() - t0
+        elapsed = shifted_monotonic() - t0_shifted
         assert elapsed < 2.5, f"SIGTERM-ignoring stdout child took {elapsed:.2f}s to abort"
         assert existing.read_bytes() == b"original-content"
         assert pid_file.is_file()
@@ -2659,6 +2694,125 @@ class TestControlMasterMultiplexing:
             )
         assert nbytes == len(b"tilde-ok")
         assert (tmp_path / "sub" / "tilde-out.bin").read_bytes() == b"tilde-ok"
+
+    def test_streaming_timeout_with_grandchild_holding_pipes_leaks_zero_threads_and_fds(
+        self, tmp_path: Path
+    ) -> None:
+        client = GuestSshClient(
+            SshConfig(port=2254, known_hosts_file=tmp_path / "kh", multiplex=False)
+        )
+        real_popen = subprocess.Popen
+        real_monotonic = time.monotonic
+
+        def _make_sync_hooks(
+            pid_file: Path,
+        ) -> tuple[object, object]:
+            clock_shift = {"delta": 0.0}
+
+            def shifted_monotonic() -> float:
+                return real_monotonic() - clock_shift["delta"]
+
+            def wait_ready_popen(*args: object, **kwargs: object) -> subprocess.Popen[bytes]:
+                launch_t0 = real_monotonic()
+                proc = real_popen(*args, **kwargs)  # type: ignore[call-overload]
+                ready_deadline = launch_t0 + 5.0
+                while not (pid_file.is_file() and proc.poll() is not None):
+                    if real_monotonic() >= ready_deadline:
+                        break
+                    time.sleep(0.01)
+                clock_shift["delta"] += real_monotonic() - launch_t0
+                return proc
+
+            return wait_ready_popen, shifted_monotonic
+
+        # 1. run_stdout_to_file: child writes stdout & exits 0 while a grandchild keeps stderr open
+        # -> times out cleanly and stops t_err without leaking any thread or pipe/selector FD
+        # EVEN WHILE the grandchild is still alive!
+        dest = tmp_path / "stderr_holder_out.bin"
+        dest.write_bytes(b"keep-me")
+        bg_err_pid_file = tmp_path / "bg_stderr_holder.pid"
+        bg_err_pid_tmp = tmp_path / "bg_stderr_holder.pid.tmp"
+        py_bg_stderr = (
+            "import os, subprocess, sys\n"
+            "sys.stdout.buffer.write(b'ok-stdout')\n"
+            "sys.stdout.buffer.flush()\n"
+            "bg = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(15)'], "
+            "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=sys.stderr, "
+            "close_fds=True)\n"
+            f"with open({str(bg_err_pid_tmp)!r}, 'w') as f:\n"
+            "    f.write(str(bg.pid))\n"
+            f"os.replace({str(bg_err_pid_tmp)!r}, {str(bg_err_pid_file)!r})\n"
+            "sys.exit(0)\n"
+        )
+        wait_err_popen, shifted_err_monotonic = _make_sync_hooks(bg_err_pid_file)
+        fds_before = len(os.listdir("/proc/self/fd"))
+        threads_before = threading.active_count()
+        try:
+            with (
+                patch.object(
+                    client, "build_ssh_argv", return_value=[sys.executable, "-c", py_bg_stderr]
+                ),
+                patch("simbox.iphone.subprocess.Popen", side_effect=wait_err_popen),
+                patch("simbox.iphone.time.monotonic", side_effect=shifted_err_monotonic),
+                pytest.raises(SshError, match="timed out"),
+            ):
+                client.run_stdout_to_file("ignored", dest, max_bytes=4096, timeout=0.25)
+
+            assert bg_err_pid_file.is_file()
+            bg_err_pid = int(bg_err_pid_file.read_text(encoding="utf-8").strip())
+            os.kill(bg_err_pid, 0)  # Prove grandchild is still alive holding stderr open.
+            assert threading.active_count() == threads_before
+            assert len(os.listdir("/proc/self/fd")) == fds_before
+            assert dest.read_bytes() == b"keep-me"
+        finally:
+            if bg_err_pid_file.is_file():
+                with contextlib.suppress(OSError, ValueError):
+                    bg_pid = int(bg_err_pid_file.read_text(encoding="utf-8").strip())
+                    os.kill(bg_pid, 9)
+
+        # 2. run_stream_stdin: child exits 0 while a grandchild keeps BOTH stdout and stderr open
+        # -> times out cleanly and stops BOTH t_out & t_err with zero leaked threads or FDs
+        # EVEN WHILE the grandchild is still alive!
+        bg_both_pid_file = tmp_path / "bg_both_holder.pid"
+        bg_both_pid_tmp = tmp_path / "bg_both_holder.pid.tmp"
+        py_bg_both = (
+            "import os, subprocess, sys\n"
+            "sys.stdout.write('partial-out\\n')\n"
+            "sys.stdout.flush()\n"
+            "sys.stderr.write('partial-err\\n')\n"
+            "sys.stderr.flush()\n"
+            "bg = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(15)'], "
+            "stdin=subprocess.DEVNULL, stdout=sys.stdout, stderr=sys.stderr, "
+            "close_fds=True)\n"
+            f"with open({str(bg_both_pid_tmp)!r}, 'w') as f:\n"
+            "    f.write(str(bg.pid))\n"
+            f"os.replace({str(bg_both_pid_tmp)!r}, {str(bg_both_pid_file)!r})\n"
+            "sys.exit(0)\n"
+        )
+        wait_both_popen, shifted_both_monotonic = _make_sync_hooks(bg_both_pid_file)
+        fds_before = len(os.listdir("/proc/self/fd"))
+        threads_before = threading.active_count()
+        try:
+            with (
+                patch.object(
+                    client, "build_ssh_argv", return_value=[sys.executable, "-c", py_bg_both]
+                ),
+                patch("simbox.iphone.subprocess.Popen", side_effect=wait_both_popen),
+                patch("simbox.iphone.time.monotonic", side_effect=shifted_both_monotonic),
+                pytest.raises(SshError, match="timed out"),
+            ):
+                client.run_stream_stdin("ignored", lambda _fh: None, timeout=0.25)
+
+            assert bg_both_pid_file.is_file()
+            bg_both_pid = int(bg_both_pid_file.read_text(encoding="utf-8").strip())
+            os.kill(bg_both_pid, 0)  # Prove grandchild is still alive holding pipes open.
+            assert threading.active_count() == threads_before
+            assert len(os.listdir("/proc/self/fd")) == fds_before
+        finally:
+            if bg_both_pid_file.is_file():
+                with contextlib.suppress(OSError, ValueError):
+                    bg_pid = int(bg_both_pid_file.read_text(encoding="utf-8").strip())
+                    os.kill(bg_pid, 9)
 
 
 class TestCompoundProbeFastXcodeAndDebloat:

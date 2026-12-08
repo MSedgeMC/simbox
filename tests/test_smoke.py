@@ -1552,6 +1552,84 @@ class TestPngOptimizerEquivalenceAndPerformance:
         assert ok_empty is False
         assert meta_empty["reason"] == "truncated_zlib_stream"
 
+    def test_many_tiny_and_empty_idat_chunks_coalesce_without_view_list(
+        self, tmp_path: Path
+    ) -> None:
+        from simbox._png import parse_and_validate_png_bytes
+
+        # 16x16 pseudo-random RGB image produces hundreds of compressed bytes.
+        rng = random.Random(2083)
+        w, h = 16, 16
+        ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+        raw_rows = b"".join(b"\x00" + rng.randbytes(w * 3) for _ in range(h))
+        zdata = zlib.compress(raw_rows)
+        assert len(zdata) > 400
+
+        seen_payload_types: list[type[object]] = []
+        real_decompressobj = zlib.decompressobj
+
+        class _SpyDecomp:
+            def __init__(self) -> None:
+                self._inner = real_decompressobj()
+
+            def decompress(self, data: object, max_length: int = 0) -> bytes:
+                seen_payload_types.append(type(data))
+                return self._inner.decompress(data, max_length)  # type: ignore[arg-type]
+
+            def flush(self) -> bytes:
+                return self._inner.flush()
+
+            @property
+            def eof(self) -> bool:
+                return self._inner.eof
+
+            @property
+            def unconsumed_tail(self) -> bytes:
+                return self._inner.unconsumed_tail
+
+            @property
+            def unused_data(self) -> bytes:
+                return self._inner.unused_data
+
+        # 1. Single non-empty IDAT (even surrounded by empty IDATs) stays zero-copy memoryview.
+        single_png = (
+            b"\x89PNG\r\n\x1a\n"
+            + _make_png_chunk(b"IHDR", ihdr)
+            + _make_png_chunk(b"IDAT", b"")
+            + _make_png_chunk(b"IDAT", zdata)
+            + _make_png_chunk(b"IDAT", b"")
+            + _make_png_chunk(b"IEND", b"")
+        )
+        with patch("simbox._png.zlib.decompressobj", side_effect=_SpyDecomp):
+            parsed_single, err_single = parse_and_validate_png_bytes(single_png)
+        assert err_single == {}
+        assert parsed_single is not None
+        assert parsed_single.raw_pixels == raw_rows
+        assert seen_payload_types[-1] is memoryview
+
+        # 2. Hundreds of consecutive 1-byte + empty IDAT chunks coalesce into a single bytearray.
+        tiny_chunks = [b"\x89PNG\r\n\x1a\n", _make_png_chunk(b"IHDR", ihdr)]
+        for idx in range(len(zdata)):
+            tiny_chunks.append(_make_png_chunk(b"IDAT", b""))
+            tiny_chunks.append(_make_png_chunk(b"IDAT", zdata[idx : idx + 1]))
+        tiny_chunks.append(_make_png_chunk(b"IDAT", b""))
+        tiny_chunks.append(_make_png_chunk(b"IEND", b""))
+        many_tiny_png = b"".join(tiny_chunks)
+
+        with patch("simbox._png.zlib.decompressobj", side_effect=_SpyDecomp):
+            parsed_tiny, err_tiny = parse_and_validate_png_bytes(many_tiny_png)
+        assert err_tiny == {}
+        assert parsed_tiny is not None
+        assert parsed_tiny.raw_pixels == raw_rows
+        assert seen_payload_types[-1] is bytearray
+
+        tiny_file = tmp_path / "many-tiny-idats.png"
+        tiny_file.write_bytes(many_tiny_png)
+        ok, meta = is_png_non_blank(tiny_file)
+        assert ok is True
+        assert meta["width"] == w
+        assert meta["height"] == h
+
     def test_large_1206x2622_blank_paeth_sub_average_png_fast_path(self, tmp_path: Path) -> None:
         # Realistic iPhone 16 Pro / iPhone Duo resolution (1206x2622 RGBA, 12.6 MB raw).
         w, h = 1206, 2622
