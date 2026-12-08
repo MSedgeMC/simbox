@@ -3,12 +3,14 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import json
+import logging
 import os
 import re
 import shutil
 import subprocess
 import tomllib
 from collections.abc import Iterator
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -25,7 +27,9 @@ from simbox.paths import (
     reims_data_dir,
 )
 from simbox.profiles import Architecture, VmProfile, get_profile, validate_profile_ports
-from simbox.qmp import QmpClient, discover_qmp_socket
+from simbox.qmp import DEFAULT_QMP_TIMEOUT, QmpClient, discover_qmp_socket
+
+logger = logging.getLogger(__name__)
 
 _VM_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 _SNAPSHOT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._ -]{0,63}\Z")
@@ -817,6 +821,73 @@ class VmManager:
         proc = self._run_cmd(argv, timeout=120.0, action=f"reims-ctl start {clean_name}")
         return proc.stdout
 
+    def _resolve_vm_ssh_port(self, clean_name: str) -> int | None:
+        """Resolve a VM's SSH port from state.json, falling back to `<vm_dir>/vm.toml`."""
+        try:
+            record = get_vm_record(self.paths, clean_name)
+        except VmError:
+            record = None
+        if record is not None:
+            return record.ssh_port
+
+        try:
+            toml_path = self.vm_dir(clean_name) / "vm.toml"
+        except VmError:
+            return None
+
+        try:
+            with toml_path.open("rb") as fh:
+                parsed = tomllib.load(fh)
+        except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError, ValueError):
+            return None
+
+        network = parsed.get("network")
+        if not isinstance(network, dict):
+            return None
+        raw_port = network.get("ssh_port")
+        if isinstance(raw_port, bool) or not isinstance(raw_port, int):
+            return None
+        if not (1 <= raw_port <= 65535):
+            return None
+        return raw_port
+
+    def _close_vm_ssh_masters(self, name: str, *, ssh_port: int | None = None) -> None:
+        """Best-effort cleanup of persistent OpenSSH ControlMaster sockets for a VM's SSH port."""
+        try:
+            resolved_port = ssh_port if ssh_port is not None else self._resolve_vm_ssh_port(name)
+            if resolved_port is None:
+                return
+            from simbox.iphone import close_ssh_masters_for_port
+
+            close_ssh_masters_for_port(resolved_port)
+        except Exception as exc:
+            logger.debug("Best-effort SSH ControlMaster cleanup for %s failed: %s", name, exc)
+
+    @contextlib.contextmanager
+    def _open_qmp_session(
+        self,
+        name: str,
+        *,
+        timeout: float = DEFAULT_QMP_TIMEOUT,
+    ) -> Iterator[QmpClient]:
+        clean_name = validate_vm_name(name)
+        sock_path = discover_qmp_socket(
+            clean_name,
+            self.reims_data_dir(),
+            reims_config_dir=self.reims_config_dir(),
+        )
+        with QmpClient(sock_path, timeout=timeout) as qmp:
+            yield qmp
+
+    def qmp_session(
+        self,
+        name: str,
+        *,
+        timeout: float = DEFAULT_QMP_TIMEOUT,
+    ) -> AbstractContextManager[QmpClient]:
+        """Resolve a VM's QMP socket once and yield a connected QmpClient (closed on exit)."""
+        return self._open_qmp_session(name, timeout=timeout)
+
     def stop_vm(
         self,
         name: str,
@@ -841,6 +912,7 @@ class VmManager:
             subproc_timeout = 180.0
         argv.append(clean_name)
         proc = self._run_cmd(argv, timeout=subproc_timeout, action=f"reims-ctl stop {clean_name}")
+        self._close_vm_ssh_masters(clean_name)
         return proc.stdout
 
     def resume_vm(self, name: str) -> str:
@@ -857,24 +929,16 @@ class VmManager:
     def pause_vm_qmp(self, name: str) -> dict[str, Any]:
         """Pause a running VM via QMP `stop` (0% host CPU) and return its QMP status."""
         clean_name = validate_vm_name(name)
-        sock_path = discover_qmp_socket(
-            clean_name,
-            self.reims_data_dir(),
-            reims_config_dir=self.reims_config_dir(),
-        )
-        with QmpClient(sock_path) as qmp:
+        with self.qmp_session(clean_name) as qmp:
             qmp.pause()
-            return qmp.query_status()
+            status = qmp.query_status()
+        self._close_vm_ssh_masters(clean_name)
+        return status
 
     def resume_vm_qmp(self, name: str) -> dict[str, Any]:
         """Resume a paused VM via QMP `cont` and return its QMP status."""
         clean_name = validate_vm_name(name)
-        sock_path = discover_qmp_socket(
-            clean_name,
-            self.reims_data_dir(),
-            reims_config_dir=self.reims_config_dir(),
-        )
-        with QmpClient(sock_path) as qmp:
+        with self.qmp_session(clean_name) as qmp:
             qmp.resume()
             return qmp.query_status()
 
@@ -889,23 +953,24 @@ class VmManager:
     ) -> Path:
         """Capture a running VM's framebuffer via QMP screendump."""
         clean_name = validate_vm_name(name)
-        sock_path = discover_qmp_socket(
-            clean_name,
-            self.reims_data_dir(),
-            reims_config_dir=self.reims_config_dir(),
-        )
-        with QmpClient(sock_path) as qmp:
+        with self.qmp_session(clean_name) as qmp:
             return qmp.screendump(out_path, fmt=fmt, device=device, head=head)
 
     def delete_vm(self, name: str, *, keep_files: bool = False) -> str:
         """Delete a VM via `reims-ctl delete --yes` and unregister it from state.json."""
         clean_name = validate_vm_name(name)
         reims_ctl = self._require_reims_ctl()
+        try:
+            ssh_port = self._resolve_vm_ssh_port(clean_name)
+        except Exception as exc:
+            logger.debug("Best-effort SSH port resolution for %s failed: %s", clean_name, exc)
+            ssh_port = None
         argv = [str(reims_ctl), "delete", "--yes"]
         if keep_files:
             argv.append("--keep-files")
         argv.append(clean_name)
         proc = self._run_cmd(argv, timeout=120.0, action=f"reims-ctl delete {clean_name}")
+        self._close_vm_ssh_masters(clean_name, ssh_port=ssh_port)
         unregister_vm(self.paths, clean_name)
         return proc.stdout
 
@@ -1006,6 +1071,7 @@ class VmManager:
             timeout=600.0,
             action=f"reims-ctl snapshot take {clean_name} {clean_snap!r}",
         )
+        self._close_vm_ssh_masters(clean_name)
         return proc.stdout
 
     def snapshot_restore(self, name: str, snap_name: str) -> str:
@@ -1018,6 +1084,7 @@ class VmManager:
             timeout=600.0,
             action=f"reims-ctl snapshot restore {clean_name} {clean_snap!r}",
         )
+        self._close_vm_ssh_masters(clean_name)
         return proc.stdout
 
     def snapshot_delete(self, name: str, snap_name: str) -> str:

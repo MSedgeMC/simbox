@@ -2,8 +2,30 @@
 set -euo pipefail
 
 # simbox guest optimizer for macOS VMs (idempotent, non-destructive).
-# Tunes Spotlight, Siri, animations/transparency, screensaver, and power sleep
-# so Xcode and the iOS Simulator stay snappy under virtualized vGPU/TCG/KVM.
+# Default mode is 100% lossless visually (preserves Liquid Glass transparency,
+# motion, and animations) while disabling Spotlight indexing, Siri prompts,
+# Dock autohide delay, screensaver, and power sleep.
+# Pass --minimal-ui to also opt in to reduceMotion, reduceTransparency, and
+# disabling automatic window animations.
+
+MINIMAL_UI=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --minimal-ui)
+      MINIMAL_UI=1
+      shift
+      ;;
+    -h|--help)
+      echo "Usage: debloat-macos.sh [--minimal-ui]"
+      exit 0
+      ;;
+    *)
+      echo "error: unknown option: $1" >&2
+      exit 2
+      ;;
+  esac
+done
 
 APPLIED=()
 SKIPPED=()
@@ -11,14 +33,14 @@ SKIPPED=()
 run_privileged() {
   local label="$1"
   shift
-  if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
-    if "$@" >/dev/null 2>&1; then
+  if [[ "${EUID:-$(id -u </dev/null)}" -eq 0 ]]; then
+    if "$@" </dev/null >/dev/null 2>&1; then
       APPLIED+=("$label")
     else
       SKIPPED+=("$label (command failed)")
     fi
-  elif command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then
-    if sudo -n "$@" >/dev/null 2>&1; then
+  elif command -v sudo >/dev/null 2>&1 && sudo -n true </dev/null >/dev/null 2>&1; then
+    if sudo -n "$@" </dev/null >/dev/null 2>&1; then
       APPLIED+=("$label")
     else
       SKIPPED+=("$label (sudo command failed)")
@@ -32,7 +54,7 @@ run_user_default() {
   local label="$1"
   shift
   if command -v defaults >/dev/null 2>&1; then
-    if "$@" >/dev/null 2>&1; then
+    if "$@" </dev/null >/dev/null 2>&1; then
       APPLIED+=("$label")
     else
       SKIPPED+=("$label (defaults write failed)")
@@ -54,11 +76,13 @@ run_user_default "siri:assistant-off" defaults write com.apple.assistant.support
 run_user_default "siri:menu-hidden" defaults write com.apple.Siri StatusMenuVisible -bool false
 run_user_default "siri:declined" defaults write com.apple.Siri UserHasDeclinedEnable -bool true
 
-# 3. Reduce motion, transparency, and window animations for fast vGPU frame pacing.
-run_user_default "ui:reduce-motion" defaults write com.apple.universalaccess reduceMotion -bool true
-run_user_default "ui:reduce-transparency" defaults write com.apple.universalaccess reduceTransparency -bool true
-run_user_default "ui:disable-window-anim" defaults write NSGlobalDomain NSAutomaticWindowAnimationsEnabled -bool false
+# 3. Remove Dock autohide delay; only disable motion/transparency/animations with --minimal-ui.
 run_user_default "ui:dock-no-delay" defaults write com.apple.dock autohide-time-modifier -float 0
+if [[ "$MINIMAL_UI" -eq 1 ]]; then
+  run_user_default "ui:reduce-motion" defaults write com.apple.universalaccess reduceMotion -bool true
+  run_user_default "ui:reduce-transparency" defaults write com.apple.universalaccess reduceTransparency -bool true
+  run_user_default "ui:disable-window-anim" defaults write NSGlobalDomain NSAutomaticWindowAnimationsEnabled -bool false
+fi
 
 # 4. Disable idle screensaver and system/display sleep.
 run_user_default "screensaver:off" defaults -currentHost write com.apple.screensaver idleTime -int 0
