@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import hashlib
 import ipaddress
 import json
@@ -9,17 +10,19 @@ import math
 import os
 import re
 import secrets
+import selectors
 import shlex
 import stat
 import subprocess
 import tarfile
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any
 
+from simbox._png import MAX_PNG_FILE_BYTES, validate_png_file
 from simbox.errors import IphoneBridgeError, SshError
 from simbox.paths import SimboxPaths
 from simbox.vm import validate_vm_name
@@ -42,9 +45,6 @@ _CONTROL_SOCKET_ERROR_MARKERS: tuple[str, ...] = (
     "control socket connect",
     "mux_client_hello_exchange",
 )
-_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
-_PNG_IEND_CHUNK = b"\x00\x00\x00\x00IEND\xaeB\x60\x82"
-_PNG_MIN_BYTES = 67
 
 _XCODE_VER_SHELL_SNIPPET = (
     "XDP=$(xcode-select -p 2>/dev/null || true); "
@@ -184,14 +184,27 @@ def _validate_timeout_int(timeout: int) -> int:
 
 
 def _validate_timeout_float(timeout: float, label: str = "timeout") -> float:
-    if (
-        isinstance(timeout, bool)
-        or not isinstance(timeout, (int, float))
-        or not math.isfinite(timeout)
-        or timeout <= 0
-    ):
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
         raise SshError(f"{label} must be a finite number > 0, got {timeout!r}")
-    return float(timeout)
+    try:
+        val = float(timeout)
+    except OverflowError as exc:
+        raise SshError(f"{label} must be a finite number > 0, got {timeout!r}") from exc
+    if not math.isfinite(val) or val <= 0:
+        raise SshError(f"{label} must be a finite number > 0, got {timeout!r}")
+    return val
+
+
+def _validate_non_negative_float(value: float, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise SshError(f"{label} must be a finite number >= 0, got {value!r}")
+    try:
+        val = float(value)
+    except OverflowError as exc:
+        raise SshError(f"{label} must be a finite number >= 0, got {value!r}") from exc
+    if not math.isfinite(val) or val < 0:
+        raise SshError(f"{label} must be a finite number >= 0, got {value!r}")
+    return val
 
 
 def _validate_control_persist(value: int) -> int:
@@ -272,15 +285,12 @@ def _candidate_control_dir_is_safe(base_dir: Path) -> bool:
         os.close(fd)
 
 
-def _resolve_control_path(filename: str, *, ensure_dir: bool = False) -> Path:
-    """Resolve a deterministic ControlPath strictly < 86 bytes that passes SSH path validation.
-
-    When ``ensure_dir`` is True, also create/verify the 0o700 mux directory for the chosen
-    candidate, falling back to subsequent candidates if directory preparation fails.
-    """
-    last_error: SshError | None = None
+def _iter_eligible_control_dirs(sample_filename: str) -> list[Path]:
+    """Return all validated candidate mux dirs (<86-byte socket path) in priority order."""
+    eligible: list[Path] = []
+    seen: set[Path] = set()
     for base_dir in _ssh_control_dir_candidates():
-        sock_path = base_dir / filename
+        sock_path = base_dir / sample_filename
         if len(os.fsencode(sock_path)) >= _CONTROL_SOCKET_PATH_LIMIT:
             continue
         try:
@@ -290,6 +300,45 @@ def _resolve_control_path(filename: str, *, ensure_dir: bool = False) -> Path:
             continue
         if len(os.fsencode(valid_sock)) >= _CONTROL_SOCKET_PATH_LIMIT:
             continue
+        if valid_dir not in seen:
+            seen.add(valid_dir)
+            eligible.append(valid_dir)
+    return eligible
+
+
+def _open_verified_existing_control_dir(control_dir: Path) -> tuple[int, os.stat_result] | None:
+    """Open an existing 0o700 uid-owned non-symlink mux directory, returning (fd, fstat) or None."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_DIRECTORY", 0)
+    try:
+        dir_fd = os.open(control_dir, flags)
+    except OSError:
+        return None
+    uid = os.getuid()
+    try:
+        dir_st = os.fstat(dir_fd)
+        if (
+            not stat.S_ISDIR(dir_st.st_mode)
+            or dir_st.st_uid != uid
+            or stat.S_IMODE(dir_st.st_mode) != 0o700
+        ):
+            os.close(dir_fd)
+            return None
+        return dir_fd, dir_st
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.close(dir_fd)
+        return None
+
+
+def _resolve_control_path(filename: str, *, ensure_dir: bool = False) -> Path:
+    """Resolve a deterministic ControlPath strictly < 86 bytes that passes SSH path validation.
+
+    When ``ensure_dir`` is True, also create/verify the 0o700 mux directory for the chosen
+    candidate, falling back to subsequent candidates if directory preparation fails.
+    """
+    last_error: SshError | None = None
+    for valid_dir in _iter_eligible_control_dirs(filename):
+        valid_sock = valid_dir / filename
         if ensure_dir:
             try:
                 _ensure_control_dir(valid_dir)
@@ -348,6 +397,78 @@ def _is_control_socket_error(stderr_text: str) -> bool:
     return any(marker in lowered for marker in _CONTROL_SOCKET_ERROR_MARKERS)
 
 
+@contextlib.contextmanager
+def _control_dir_lock(control_dir: Path, *, deadline: float | None = None) -> Iterator[int]:
+    """Acquire a per-control-dir advisory flock on `.simbox-mux.lock` inside a 0o700 mux dir."""
+    uid = os.getuid()
+    opened = _open_verified_existing_control_dir(control_dir)
+    if opened is None:
+        raise OSError(f"Refusing to lock missing or untrusted SSH control directory: {control_dir}")
+    dir_fd, _ = opened
+    lock_fd = -1
+    try:
+        lock_flags = (
+            os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        )
+        lock_fd = os.open(".simbox-mux.lock", lock_flags, 0o600, dir_fd=dir_fd)
+        lock_st = os.fstat(lock_fd)
+        if not stat.S_ISREG(lock_st.st_mode) or lock_st.st_uid != uid:
+            raise OSError(f"Refusing to lock invalid mux lock file in {control_dir}")
+        if deadline is None:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        else:
+            while True:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError as exc:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        raise TimeoutError("Timed out acquiring mux lock") from exc
+                    time.sleep(min(0.02, rem))
+    except BaseException:
+        if lock_fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(lock_fd)
+        with contextlib.suppress(OSError):
+            os.close(dir_fd)
+        raise
+
+    try:
+        yield dir_fd
+    finally:
+        with contextlib.suppress(OSError):
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        with contextlib.suppress(OSError):
+            os.close(lock_fd)
+        with contextlib.suppress(OSError):
+            os.close(dir_fd)
+
+
+def _unlink_if_same_socket(
+    dir_fd: int,
+    socket_name: str,
+    expected_dev: int,
+    expected_ino: int,
+) -> bool:
+    """Unlink socket_name in dir_fd ONLY if it is still the exact same uid-owned socket inode."""
+    try:
+        st_after = os.lstat(socket_name, dir_fd=dir_fd)
+    except OSError:
+        return False
+    if (
+        not stat.S_ISSOCK(st_after.st_mode)
+        or st_after.st_uid != os.getuid()
+        or (st_after.st_dev, st_after.st_ino) != (expected_dev, expected_ino)
+    ):
+        return False
+    try:
+        os.unlink(socket_name, dir_fd=dir_fd)
+        return True
+    except OSError:
+        return False
+
+
 def _close_or_unlink_control_socket(
     control_path: Path,
     *,
@@ -356,9 +477,10 @@ def _close_or_unlink_control_socket(
     timeout: float = 5.0,
 ) -> bool:
     """Ask an OpenSSH ControlMaster to exit, or unlink the socket if `-O check` confirms dead."""
-    if not os.path.lexists(control_path):
+    if timeout <= 0 or not os.path.lexists(control_path):
         return False
     valid_path = _validate_ssh_config_path(control_path, "control_path")
+    socket_name = valid_path.name
     base_opts = [
         "ssh",
         "-F",
@@ -371,48 +493,63 @@ def _close_or_unlink_control_socket(
     port_args = ["-p", str(port)] if port is not None else []
     env = {**os.environ, "LC_ALL": "C"}
     deadline = time.monotonic() + timeout
+    uid = os.getuid()
 
-    rem_exit = deadline - time.monotonic()
-    if rem_exit <= 0:
-        return False
     try:
-        exit_proc = subprocess.run(
-            [*base_opts, "-O", "exit", *port_args, "--", target],
-            capture_output=True,
-            text=True,
-            env=env,
-            timeout=rem_exit,
-            check=False,
-        )
-        if exit_proc.returncode == 0:
-            return True
-    except (subprocess.TimeoutExpired, OSError):
-        pass
+        with _control_dir_lock(valid_path.parent, deadline=deadline) as dir_fd:
+            try:
+                st_init = os.lstat(socket_name, dir_fd=dir_fd)
+            except OSError:
+                return False
+            if not stat.S_ISSOCK(st_init.st_mode) or st_init.st_uid != uid:
+                return False
 
-    rem_check = deadline - time.monotonic()
-    if rem_check <= 0:
-        return False
-    try:
-        check_proc = subprocess.run(
-            [*base_opts, "-O", "check", *port_args, "--", target],
-            capture_output=True,
-            text=True,
-            env=env,
-            timeout=rem_check,
-            check=False,
-        )
-    except (subprocess.TimeoutExpired, OSError):
-        return False
+            rem_exit = deadline - time.monotonic()
+            if rem_exit <= 0:
+                return False
+            try:
+                exit_proc = subprocess.run(
+                    [*base_opts, "-O", "exit", *port_args, "--", target],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=rem_exit,
+                    check=False,
+                )
+                if exit_proc.returncode == 0:
+                    return True
+            except (subprocess.TimeoutExpired, OSError):
+                pass
 
-    if check_proc.returncode != 0:
-        try:
-            st = os.lstat(valid_path)
-            if stat.S_ISSOCK(st.st_mode) and st.st_uid == os.getuid():
-                valid_path.unlink(missing_ok=True)
-                return True
-        except OSError:
+            try:
+                st_before = os.lstat(socket_name, dir_fd=dir_fd)
+            except OSError:
+                return False
+            if not stat.S_ISSOCK(st_before.st_mode) or st_before.st_uid != uid:
+                return False
+
+            rem_check = deadline - time.monotonic()
+            if rem_check <= 0:
+                return False
+            try:
+                check_proc = subprocess.run(
+                    [*base_opts, "-O", "check", *port_args, "--", target],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=rem_check,
+                    check=False,
+                )
+            except (subprocess.TimeoutExpired, OSError):
+                return False
+
+            if check_proc.returncode != 0:
+                return _unlink_if_same_socket(
+                    dir_fd, socket_name, st_before.st_dev, st_before.st_ino
+                )
             return False
-    return False
+    except OSError:
+        return False
 
 
 def close_ssh_masters_for_port(
@@ -426,52 +563,57 @@ def close_ssh_masters_for_port(
     clean_host = _validate_ssh_host(host)
     clean_timeout = _validate_timeout_float(timeout, "timeout")
     host_tag = _ssh_host_tag(clean_host)
-    control_dir = _resolve_control_path(f"m-{host_tag}-{clean_port}-{'0' * 12}.sock").parent
-
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_DIRECTORY", 0)
-    try:
-        dir_fd = os.open(control_dir, flags)
-    except OSError:
-        return 0
+    sample_filename = f"m-{host_tag}-{clean_port}-{'0' * 12}.sock"
     uid = os.getuid()
-    try:
-        dir_st = os.fstat(dir_fd)
-        if (
-            not stat.S_ISDIR(dir_st.st_mode)
-            or dir_st.st_uid != uid
-            or stat.S_IMODE(dir_st.st_mode) != 0o700
-        ):
-            return 0
-        names = sorted(os.listdir(dir_fd))
-    except OSError:
-        return 0
-    finally:
-        os.close(dir_fd)
-
     prefix = f"m-{host_tag}-{clean_port}-"
     target = f"simbox@{clean_host}"
+    deadline = time.monotonic() + clean_timeout
     closed = 0
-    for name in names:
-        if not (name.startswith(prefix) and name.endswith(".sock")):
+    visited_dirs: set[tuple[int, int]] = set()
+
+    for control_dir in _iter_eligible_control_dirs(sample_filename):
+        if deadline - time.monotonic() <= 0:
+            return closed
+        opened = _open_verified_existing_control_dir(control_dir)
+        if opened is None:
             continue
-        entry = control_dir / name
+        dir_fd, dir_st = opened
+        dir_key = (dir_st.st_dev, dir_st.st_ino)
+        matching_names: list[str] = []
         try:
-            st = os.lstat(entry)
+            if dir_key in visited_dirs:
+                continue
+            visited_dirs.add(dir_key)
+            for name in sorted(os.listdir(dir_fd)):
+                if not (name.startswith(prefix) and name.endswith(".sock")):
+                    continue
+                try:
+                    st = os.lstat(name, dir_fd=dir_fd)
+                except OSError:
+                    continue
+                if stat.S_ISSOCK(st.st_mode) and st.st_uid == uid:
+                    matching_names.append(name)
         except OSError:
             continue
-        if not stat.S_ISSOCK(st.st_mode) or st.st_uid != uid:
-            continue
-        try:
-            valid_entry = _validate_ssh_config_path(entry, "control_path")
-        except SshError:
-            continue
-        if _close_or_unlink_control_socket(
-            valid_entry,
-            target=target,
-            port=clean_port,
-            timeout=clean_timeout,
-        ):
-            closed += 1
+        finally:
+            os.close(dir_fd)
+
+        for name in matching_names:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return closed
+            entry = control_dir / name
+            try:
+                valid_entry = _validate_ssh_config_path(entry, "control_path")
+            except SshError:
+                continue
+            if _close_or_unlink_control_socket(
+                valid_entry,
+                target=target,
+                port=clean_port,
+                timeout=rem,
+            ):
+                closed += 1
     return closed
 
 
@@ -815,17 +957,52 @@ class GuestSshClient:
         return _resolve_control_path(self._control_socket_filename(), ensure_dir=True)
 
     def close_master(self, timeout: float = 5.0) -> bool:
-        """Close the active OpenSSH ControlMaster for this client, or unlink if stale."""
+        """Close active/stale OpenSSH ControlMaster sockets across all eligible mux dirs."""
         clean_timeout = _validate_timeout_float(timeout, "timeout")
-        ctrl_path = self.control_path
-        if ctrl_path is None or not os.path.lexists(ctrl_path):
+        if not self.config.multiplex:
             return False
-        return _close_or_unlink_control_socket(
-            ctrl_path,
-            target=self._target(),
-            port=self.config.port,
-            timeout=clean_timeout,
-        )
+        filename = self._control_socket_filename()
+        uid = os.getuid()
+        deadline = time.monotonic() + clean_timeout
+        visited_dirs: set[tuple[int, int]] = set()
+        closed_any = False
+
+        for control_dir in _iter_eligible_control_dirs(filename):
+            if deadline - time.monotonic() <= 0:
+                break
+            opened = _open_verified_existing_control_dir(control_dir)
+            if opened is None:
+                continue
+            dir_fd, dir_st = opened
+            dir_key = (dir_st.st_dev, dir_st.st_ino)
+            try:
+                if dir_key in visited_dirs:
+                    continue
+                visited_dirs.add(dir_key)
+                try:
+                    st = os.lstat(filename, dir_fd=dir_fd)
+                except OSError:
+                    continue
+            finally:
+                os.close(dir_fd)
+            if not stat.S_ISSOCK(st.st_mode) or st.st_uid != uid:
+                continue
+            entry = control_dir / filename
+            try:
+                valid_entry = _validate_ssh_config_path(entry, "control_path")
+            except SshError:
+                continue
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            if _close_or_unlink_control_socket(
+                valid_entry,
+                target=self._target(),
+                port=self.config.port,
+                timeout=rem,
+            ):
+                closed_any = True
+        return closed_any
 
     def _recover_stale_control_socket(
         self,
@@ -840,42 +1017,54 @@ class GuestSshClient:
         if ctrl_path is None or not os.path.lexists(ctrl_path):
             return False
         valid_path = _validate_ssh_config_path(ctrl_path, "control_path")
+        socket_name = valid_path.name
         probe_timeout = min(5.0, float(timeout))
+        deadline = time.monotonic() + probe_timeout
+        uid = os.getuid()
+
         try:
-            check_proc = subprocess.run(
-                [
-                    "ssh",
-                    "-F",
-                    "/dev/null",
-                    "-o",
-                    "BatchMode=yes",
-                    "-o",
-                    f"ControlPath={_format_ssh_config_path(valid_path)}",
-                    "-O",
-                    "check",
-                    "-p",
-                    str(self.config.port),
-                    "--",
-                    self._target(),
-                ],
-                capture_output=True,
-                text=True,
-                env={**os.environ, "LC_ALL": "C"},
-                timeout=probe_timeout,
-                check=False,
-            )
-        except (subprocess.TimeoutExpired, OSError):
-            return False
-        if check_proc.returncode == 0:
-            return False
-        try:
-            st = os.lstat(valid_path)
-            if stat.S_ISSOCK(st.st_mode) and st.st_uid == os.getuid():
-                valid_path.unlink(missing_ok=True)
-                return True
+            with _control_dir_lock(valid_path.parent, deadline=deadline) as dir_fd:
+                try:
+                    st_before = os.lstat(socket_name, dir_fd=dir_fd)
+                except OSError:
+                    return False
+                if not stat.S_ISSOCK(st_before.st_mode) or st_before.st_uid != uid:
+                    return False
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return False
+                try:
+                    check_proc = subprocess.run(
+                        [
+                            "ssh",
+                            "-F",
+                            "/dev/null",
+                            "-o",
+                            "BatchMode=yes",
+                            "-o",
+                            f"ControlPath={_format_ssh_config_path(valid_path)}",
+                            "-O",
+                            "check",
+                            "-p",
+                            str(self.config.port),
+                            "--",
+                            self._target(),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        env={**os.environ, "LC_ALL": "C"},
+                        timeout=rem,
+                        check=False,
+                    )
+                except (subprocess.TimeoutExpired, OSError):
+                    return False
+                if check_proc.returncode == 0:
+                    return False
+                return _unlink_if_same_socket(
+                    dir_fd, socket_name, st_before.st_dev, st_before.st_ino
+                )
         except OSError:
             return False
-        return False
 
     def _format_timeout_error(self, action: str, timeout: float) -> SshError:
         formatted_timeout = f"{timeout:.2f}s" if timeout < 1 else f"{timeout:.0f}s"
@@ -893,6 +1082,7 @@ class GuestSshClient:
         *,
         timeout: float,
         action: str,
+        retry_on_stale_mux: bool = False,
         _control_path: Path | None | _UnsetType = _UNSET,
     ) -> subprocess.CompletedProcess[str]:
         clean_timeout = _validate_timeout_float(timeout, "timeout")
@@ -930,7 +1120,8 @@ class GuestSshClient:
 
             recover_budget = deadline - time.monotonic()
             if (
-                attempt == 0
+                retry_on_stale_mux
+                and attempt == 0
                 and proc.returncode == 255
                 and self.config.multiplex
                 and _is_control_socket_error(proc.stderr)
@@ -953,7 +1144,13 @@ class GuestSshClient:
             )
         raise AssertionError("unreachable")  # pragma: no cover
 
-    def run(self, remote_cmd: str, *, timeout: float = 60.0) -> subprocess.CompletedProcess[str]:
+    def run(
+        self,
+        remote_cmd: str,
+        *,
+        timeout: float = 60.0,
+        retry_on_stale_mux: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
         """Run a command inside the guest over SSH."""
         clean_timeout = _validate_timeout_float(timeout, "timeout")
         clean_cmd = self._validate_remote_cmd(remote_cmd)
@@ -963,6 +1160,7 @@ class GuestSshClient:
             argv,
             timeout=clean_timeout,
             action="SSH command",
+            retry_on_stale_mux=retry_on_stale_mux,
             _control_path=ctrl_path,
         )
 
@@ -972,8 +1170,9 @@ class GuestSshClient:
         *,
         stdin_bytes: bytes | None = None,
         timeout: float = 60.0,
+        retry_on_stale_mux: bool = False,
     ) -> subprocess.CompletedProcess[bytes]:
-        """Run an SSH command with raw binary stdin/stdout and stale-mux recovery."""
+        """Run an SSH command with raw binary stdin/stdout and optional stale-mux recovery."""
         clean_timeout = _validate_timeout_float(timeout, "timeout")
         clean_cmd = self._validate_remote_cmd(remote_cmd)
         ctrl_path = self._prepare_control_path()
@@ -1011,7 +1210,8 @@ class GuestSshClient:
             stderr_text = proc.stderr.decode("utf-8", errors="replace")
             recover_budget = deadline - time.monotonic()
             if (
-                attempt == 0
+                retry_on_stale_mux
+                and attempt == 0
                 and proc.returncode == 255
                 and self.config.multiplex
                 and _is_control_socket_error(stderr_text)
@@ -1034,6 +1234,222 @@ class GuestSshClient:
                 ),
             )
         raise AssertionError("unreachable")  # pragma: no cover
+
+    def run_stdout_to_file(
+        self,
+        remote_cmd: str,
+        dest_path: Path,
+        *,
+        max_bytes: int,
+        timeout: float = 60.0,
+    ) -> int:
+        """Run an SSH command streaming raw stdout directly to dest_path up to max_bytes."""
+        action = "SSH command"
+        clean_timeout = _validate_timeout_float(timeout, "timeout")
+        if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
+            raise SshError(f"max_bytes must be a positive integer, got {max_bytes!r}")
+        clean_cmd = self._validate_remote_cmd(remote_cmd)
+        raw_dest = _validate_local_path_raw(dest_path, "dest_path", err_cls=SshError)
+        try:
+            clean_dest = raw_dest.expanduser()
+        except (RuntimeError, OSError) as exc:
+            raise SshError(f"Failed to expand dest_path {raw_dest}: {exc}") from exc
+
+        try:
+            dest_st = os.lstat(clean_dest)
+        except FileNotFoundError:
+            dest_st = None
+        except OSError as exc:
+            raise SshError(f"Failed to inspect output path {clean_dest}: {exc}") from exc
+        if dest_st is not None:
+            if stat.S_ISLNK(dest_st.st_mode):
+                raise SshError(f"Output path must not be a symlink: {clean_dest}")
+            if not stat.S_ISREG(dest_st.st_mode):
+                raise SshError(f"Output path is not a regular file: {clean_dest}")
+
+        ctrl_path = self._prepare_control_path()
+        argv = self.build_ssh_argv(clean_cmd, _control_path=ctrl_path)
+        env = {**os.environ, "LC_ALL": "C"}
+        max_stderr_bytes = 64 * 1024
+
+        try:
+            clean_dest.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise SshError(f"Failed to create output directory {clean_dest.parent}: {exc}") from exc
+
+        tmp_path = clean_dest.parent / f".simbox-out-{os.getpid()}-{secrets.token_hex(6)}.tmp"
+        open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            tmp_fd = os.open(tmp_path, open_flags, 0o600)
+        except OSError as exc:
+            raise SshError(f"Failed to create staging output file {tmp_path}: {exc}") from exc
+
+        replaced = False
+        try:
+
+            def _drain_stderr(pipe: IO[bytes] | None, sink: bytearray) -> None:
+                if pipe is None:
+                    return
+                try:
+                    while True:
+                        chunk = pipe.read(65536)
+                        if not chunk:
+                            break
+                        rem = max_stderr_bytes - len(sink)
+                        if rem > 0:
+                            sink.extend(chunk[:rem])
+                except (OSError, ValueError):
+                    pass
+                finally:
+                    with contextlib.suppress(OSError):
+                        pipe.close()
+
+            proc_lock = threading.Lock()
+            stderr_buf = bytearray()
+            t_err: threading.Thread | None = None
+            t_err_started = False
+            total_bytes = 0
+
+            def _terminate_proc(
+                p: subprocess.Popen[bytes],
+                lock: threading.Lock = proc_lock,
+            ) -> None:
+                with lock:
+                    if p.poll() is not None:
+                        return
+                    with contextlib.suppress(OSError):
+                        p.terminate()
+                if _wait_proc_locked(p, lock, 0.5) is None:
+                    with lock:
+                        if p.poll() is None:
+                            with contextlib.suppress(OSError):
+                                p.kill()
+                    _wait_proc_locked(p, lock, 2.0)
+
+            deadline = time.monotonic() + clean_timeout
+            try:
+                proc = subprocess.Popen(
+                    argv,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    bufsize=0,
+                    env=env,
+                )
+            except FileNotFoundError as exc:
+                raise SshError(
+                    f"Failed to run {argv[0]} for {action}: {exc}",
+                    hint="Install the OpenSSH client ('ssh'/'scp') on the host.",
+                ) from exc
+            except OSError as exc:
+                raise SshError(f"Failed to run {argv[0]} for {action}: {exc}") from exc
+
+            try:
+                t_err = threading.Thread(
+                    target=_drain_stderr, args=(proc.stderr, stderr_buf), daemon=True
+                )
+                t_err.start()
+                t_err_started = True
+
+                assert proc.stdout is not None
+                stdout_fd = proc.stdout.fileno()
+                with contextlib.suppress(OSError):
+                    os.set_blocking(stdout_fd, False)
+
+                selector = selectors.DefaultSelector()
+                registered = False
+                try:
+                    selector.register(proc.stdout, selectors.EVENT_READ)
+                    registered = True
+                    with os.fdopen(tmp_fd, "wb") as out_fh:
+                        tmp_fd = -1
+                        while True:
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                raise self._format_timeout_error(action, clean_timeout)
+                            events = selector.select(timeout=max(0.0, remaining))
+                            if not events:
+                                raise self._format_timeout_error(action, clean_timeout)
+                            read_size = min(65536, max_bytes - total_bytes + 1)
+                            try:
+                                chunk = os.read(stdout_fd, read_size)
+                            except BlockingIOError:
+                                if time.monotonic() >= deadline:
+                                    raise self._format_timeout_error(
+                                        action, clean_timeout
+                                    ) from None
+                                continue
+                            if not chunk:
+                                break
+                            total_bytes += len(chunk)
+                            if total_bytes > max_bytes:
+                                raise SshError(
+                                    f"SSH command stdout exceeded maximum size of {max_bytes} bytes"
+                                )
+                            out_fh.write(chunk)
+                except OSError as exc:
+                    raise SshError(
+                        f"Failed to write SSH command stdout to {clean_dest}: {exc}"
+                    ) from exc
+                finally:
+                    if registered:
+                        with contextlib.suppress(Exception):
+                            selector.unregister(proc.stdout)
+                    selector.close()
+
+                with contextlib.suppress(OSError):
+                    proc.stdout.close()
+
+                wait_left = deadline - time.monotonic()
+                if wait_left <= 0:
+                    raise self._format_timeout_error(action, clean_timeout)
+
+                rc = _wait_proc_locked(proc, proc_lock, wait_left)
+                if rc is None:
+                    raise self._format_timeout_error(action, clean_timeout)
+
+                t_err.join(timeout=max(0.0, deadline - time.monotonic()))
+                if t_err.is_alive():
+                    raise self._format_timeout_error(action, clean_timeout)
+
+                if rc != 0:
+                    stderr_text = stderr_buf.decode("utf-8", errors="replace")
+                    detail = stderr_text.strip() or f"exit {rc}"
+                    raise SshError(
+                        f"SSH command failed (exit {rc}): {detail}",
+                        hint=(
+                            f"Verify Remote Login (SSH) is enabled on "
+                            f"{self._target()}:{self.config.port} "
+                            "and key-based auth is configured."
+                        ),
+                    )
+
+                try:
+                    os.replace(tmp_path, clean_dest)
+                except OSError as exc:
+                    raise SshError(f"Failed to replace output file {clean_dest}: {exc}") from exc
+                replaced = True
+                return total_bytes
+            except BaseException:
+                if proc.stdout is not None:
+                    with contextlib.suppress(OSError):
+                        proc.stdout.close()
+                if not t_err_started and proc.stderr is not None:
+                    with contextlib.suppress(OSError):
+                        proc.stderr.close()
+                with proc_lock:
+                    was_running = proc.poll() is None
+                _terminate_proc(proc)
+                if t_err_started and t_err is not None:
+                    t_err.join(timeout=1.0 if was_running else 0.05)
+                raise
+        finally:
+            if tmp_fd >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(tmp_fd)
+            if not replaced:
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink(missing_ok=True)
 
     def run_stream_stdin(
         self,
@@ -1065,188 +1481,160 @@ class GuestSshClient:
                 with contextlib.suppress(OSError):
                     pipe.close()
 
-        for attempt in (0, 1):
-            remaining = clean_timeout if attempt == 0 else deadline - time.monotonic()
-            if remaining <= 0:
+        proc_lock = threading.Lock()
+        timed_out = threading.Event()
+        finished_event = threading.Event()
+        stdout_chunks: list[bytes] = []
+        stderr_chunks: list[bytes] = []
+        t_out: threading.Thread | None = None
+        t_err: threading.Thread | None = None
+        t_out_started = False
+        t_err_started = False
+        timer: threading.Timer | None = None
+        timer_started = False
+
+        def _terminate_proc(
+            p: subprocess.Popen[bytes],
+            lock: threading.Lock = proc_lock,
+            done: threading.Event = finished_event,
+        ) -> None:
+            with lock:
+                if p.poll() is not None:
+                    done.set()
+                    return
+                with contextlib.suppress(OSError):
+                    p.terminate()
+            if _wait_proc_locked(p, lock, 2.0, finished_event=done) is None:
+                with lock:
+                    if p.poll() is None:
+                        with contextlib.suppress(OSError):
+                            p.kill()
+                _wait_proc_locked(p, lock, 2.0, finished_event=done)
+            done.set()
+
+        def _on_deadline(
+            p: subprocess.Popen[bytes],
+            lock: threading.Lock = proc_lock,
+            evt: threading.Event = timed_out,
+            done: threading.Event = finished_event,
+        ) -> None:
+            with lock:
+                if done.is_set() or p.poll() is not None:
+                    return
+                evt.set()
+                with contextlib.suppress(OSError):
+                    p.terminate()
+            done.wait(0.5)
+            with lock:
+                if done.is_set() or p.poll() is not None:
+                    return
+                with contextlib.suppress(OSError):
+                    p.kill()
+
+        try:
+            proc = subprocess.Popen(
+                argv,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+            )
+        except FileNotFoundError as exc:
+            raise SshError(
+                f"Failed to run {argv[0]} for SSH streaming command: {exc}",
+                hint="Install the OpenSSH client ('ssh'/'scp') on the host.",
+            ) from exc
+        except OSError as exc:
+            raise SshError(f"Failed to run {argv[0]} for SSH streaming command: {exc}") from exc
+
+        try:
+            t_out = threading.Thread(target=_drain, args=(proc.stdout, stdout_chunks), daemon=True)
+            t_err = threading.Thread(target=_drain, args=(proc.stderr, stderr_chunks), daemon=True)
+            t_out.start()
+            t_out_started = True
+            t_err.start()
+            t_err_started = True
+
+            timer = threading.Timer(max(0.01, clean_timeout), _on_deadline, args=(proc,))
+            timer.daemon = True
+            timer.start()
+            timer_started = True
+
+            assert proc.stdin is not None
+            counting_stdin = _CountingBinaryWriter(proc.stdin)
+            try:
+                writer(counting_stdin)  # type: ignore[arg-type]
+            except BrokenPipeError:
+                pass
+            finally:
+                with contextlib.suppress(OSError):
+                    proc.stdin.close()
+
+            wait_left = deadline - time.monotonic()
+            if timed_out.is_set() or wait_left <= 0:
                 raise self._format_timeout_error("SSH streaming command", clean_timeout)
 
-            proc_lock = threading.Lock()
-            timed_out = threading.Event()
-            finished_event = threading.Event()
-            stdout_chunks: list[bytes] = []
-            stderr_chunks: list[bytes] = []
-            t_out: threading.Thread | None = None
-            t_err: threading.Thread | None = None
-            t_out_started = False
-            t_err_started = False
-            timer: threading.Timer | None = None
-            timer_started = False
-            counting_stdin: _CountingBinaryWriter | None = None
-
-            def _terminate_proc(
-                p: subprocess.Popen[bytes],
-                lock: threading.Lock = proc_lock,
-                done: threading.Event = finished_event,
-            ) -> None:
-                with lock:
-                    if p.poll() is not None:
-                        done.set()
-                        return
-                    with contextlib.suppress(OSError):
-                        p.terminate()
-                if _wait_proc_locked(p, lock, 2.0, finished_event=done) is None:
-                    with lock:
-                        if p.poll() is None:
-                            with contextlib.suppress(OSError):
-                                p.kill()
-                    _wait_proc_locked(p, lock, 2.0, finished_event=done)
-                done.set()
-
-            def _on_deadline(
-                p: subprocess.Popen[bytes],
-                lock: threading.Lock = proc_lock,
-                evt: threading.Event = timed_out,
-                done: threading.Event = finished_event,
-            ) -> None:
-                with lock:
-                    if done.is_set() or p.poll() is not None:
-                        return
-                    evt.set()
-                    with contextlib.suppress(OSError):
-                        p.terminate()
-                done.wait(0.5)
-                with lock:
-                    if done.is_set() or p.poll() is not None:
-                        return
-                    with contextlib.suppress(OSError):
-                        p.kill()
-
-            try:
-                proc = subprocess.Popen(
-                    argv,
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    env=env,
-                )
-            except FileNotFoundError as exc:
-                raise SshError(
-                    f"Failed to run {argv[0]} for SSH streaming command: {exc}",
-                    hint="Install the OpenSSH client ('ssh'/'scp') on the host.",
-                ) from exc
-            except OSError as exc:
-                raise SshError(f"Failed to run {argv[0]} for SSH streaming command: {exc}") from exc
-
-            try:
-                t_out = threading.Thread(
-                    target=_drain, args=(proc.stdout, stdout_chunks), daemon=True
-                )
-                t_err = threading.Thread(
-                    target=_drain, args=(proc.stderr, stderr_chunks), daemon=True
-                )
-                t_out.start()
-                t_out_started = True
-                t_err.start()
-                t_err_started = True
-
-                timer = threading.Timer(max(0.01, remaining), _on_deadline, args=(proc,))
-                timer.daemon = True
-                timer.start()
-                timer_started = True
-
-                assert proc.stdin is not None
-                counting_stdin = _CountingBinaryWriter(proc.stdin)
-                try:
-                    writer(counting_stdin)  # type: ignore[arg-type]
-                except BrokenPipeError:
-                    pass
-                finally:
-                    with contextlib.suppress(OSError):
-                        proc.stdin.close()
-
-                wait_left = deadline - time.monotonic()
-                if timed_out.is_set() or wait_left <= 0:
-                    raise self._format_timeout_error("SSH streaming command", clean_timeout)
-
-                rc = _wait_proc_locked(
-                    proc,
-                    proc_lock,
-                    wait_left,
-                    wake_event=timed_out,
-                    finished_event=finished_event,
-                )
-                if rc is None or timed_out.is_set():
-                    raise self._format_timeout_error("SSH streaming command", clean_timeout)
-
-                join_budget = max(0.2, min(2.0, deadline - time.monotonic()))
-                t_out.join(timeout=join_budget)
-                t_err.join(timeout=join_budget)
-            except BaseException:
-                if timer is not None:
-                    timer.cancel()
-                if proc.stdin is not None:
-                    with contextlib.suppress(OSError):
-                        proc.stdin.close()
-                if not t_out_started and proc.stdout is not None:
-                    with contextlib.suppress(OSError):
-                        proc.stdout.close()
-                if not t_err_started and proc.stderr is not None:
-                    with contextlib.suppress(OSError):
-                        proc.stderr.close()
-                _terminate_proc(proc)
-                if t_out_started and t_out is not None:
-                    t_out.join(timeout=1.0)
-                if t_err_started and t_err is not None:
-                    t_err.join(timeout=1.0)
-                raise
-            finally:
-                if timer is not None:
-                    timer.cancel()
-                finished_event.set()
-                if timer_started and timer is not None:
-                    timer.join(timeout=1.0)
-
-            stdout_str = b"".join(stdout_chunks).decode("utf-8", errors="replace")
-            stderr_str = b"".join(stderr_chunks).decode("utf-8", errors="replace")
-
-            if proc.returncode == 0:
-                return subprocess.CompletedProcess(
-                    args=argv,
-                    returncode=0,
-                    stdout=stdout_str,
-                    stderr=stderr_str,
-                )
-
-            bytes_written = counting_stdin.bytes_written if counting_stdin is not None else 0
-            write_attempted = (
-                counting_stdin.write_attempted if counting_stdin is not None else False
+            rc = _wait_proc_locked(
+                proc,
+                proc_lock,
+                wait_left,
+                wake_event=timed_out,
+                finished_event=finished_event,
             )
-            recover_budget = deadline - time.monotonic()
-            if (
-                attempt == 0
-                and bytes_written == 0
-                and not write_attempted
-                and proc.returncode == 255
-                and self.config.multiplex
-                and _is_control_socket_error(stderr_str)
-                and recover_budget > 0
-                and self._recover_stale_control_socket(
-                    timeout=min(5.0, recover_budget),
-                    _control_path=ctrl_path,
-                )
-                and (deadline - time.monotonic()) > 0
-            ):
-                continue
+            if rc is None or timed_out.is_set():
+                raise self._format_timeout_error("SSH streaming command", clean_timeout)
 
-            detail = stderr_str.strip() or stdout_str.strip() or f"exit {proc.returncode}"
-            raise SshError(
-                f"SSH streaming command failed (exit {proc.returncode}): {detail}",
-                hint=(
-                    f"Verify Remote Login (SSH) is enabled on {self._target()}:{self.config.port} "
-                    "and key-based auth is configured."
-                ),
+            t_out.join(timeout=max(0.0, deadline - time.monotonic()))
+            t_err.join(timeout=max(0.0, deadline - time.monotonic()))
+            if t_out.is_alive() or t_err.is_alive() or timed_out.is_set():
+                raise self._format_timeout_error("SSH streaming command", clean_timeout)
+        except BaseException:
+            if timer is not None:
+                timer.cancel()
+            if proc.stdin is not None:
+                with contextlib.suppress(OSError):
+                    proc.stdin.close()
+            if not t_out_started and proc.stdout is not None:
+                with contextlib.suppress(OSError):
+                    proc.stdout.close()
+            if not t_err_started and proc.stderr is not None:
+                with contextlib.suppress(OSError):
+                    proc.stderr.close()
+            with proc_lock:
+                was_running = proc.poll() is None
+            _terminate_proc(proc)
+            post_join = 1.0 if was_running else 0.05
+            if t_out_started and t_out is not None:
+                t_out.join(timeout=post_join)
+            if t_err_started and t_err is not None:
+                t_err.join(timeout=post_join)
+            raise
+        finally:
+            if timer is not None:
+                timer.cancel()
+            finished_event.set()
+            if timer_started and timer is not None:
+                timer.join(timeout=1.0)
+
+        stdout_str = b"".join(stdout_chunks).decode("utf-8", errors="replace")
+        stderr_str = b"".join(stderr_chunks).decode("utf-8", errors="replace")
+
+        if proc.returncode == 0:
+            return subprocess.CompletedProcess(
+                args=argv,
+                returncode=0,
+                stdout=stdout_str,
+                stderr=stderr_str,
             )
-        raise AssertionError("unreachable")  # pragma: no cover
+
+        detail = stderr_str.strip() or stdout_str.strip() or f"exit {proc.returncode}"
+        raise SshError(
+            f"SSH streaming command failed (exit {proc.returncode}): {detail}",
+            hint=(
+                f"Verify Remote Login (SSH) is enabled on {self._target()}:{self.config.port} "
+                "and key-based auth is configured."
+            ),
+        )
 
     def copy_to_guest(
         self,
@@ -1301,38 +1689,26 @@ class GuestSshClient:
 
     def wait_ready(self, timeout_seconds: float = 120.0, poll_interval: float = 2.0) -> bool:
         """Poll SSH until the guest accepts a command or timeout_seconds elapses."""
-        if (
-            isinstance(timeout_seconds, bool)
-            or not isinstance(timeout_seconds, (int, float))
-            or not math.isfinite(timeout_seconds)
-            or timeout_seconds <= 0
-        ):
-            raise SshError(f"timeout_seconds must be > 0, got {timeout_seconds!r}")
-        if (
-            isinstance(poll_interval, bool)
-            or not isinstance(poll_interval, (int, float))
-            or not math.isfinite(poll_interval)
-            or poll_interval < 0
-        ):
-            raise SshError(f"poll_interval must be >= 0, got {poll_interval!r}")
+        clean_timeout_seconds = _validate_timeout_float(timeout_seconds, "timeout_seconds")
+        clean_poll_interval = _validate_non_negative_float(poll_interval, "poll_interval")
 
         self._ensure_known_hosts_dir()
 
-        deadline = time.monotonic() + float(timeout_seconds)
+        deadline = time.monotonic() + clean_timeout_seconds
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return False
             probe_timeout = min(float(self.config.connect_timeout), remaining)
             try:
-                self.run("true", timeout=probe_timeout)
+                self.run("true", timeout=probe_timeout, retry_on_stale_mux=True)
                 return True
             except SshError:
                 remaining_after = deadline - time.monotonic()
                 if remaining_after <= 0:
                     return False
-                if poll_interval > 0:
-                    time.sleep(min(float(poll_interval), remaining_after))
+                if clean_poll_interval > 0:
+                    time.sleep(min(clean_poll_interval, remaining_after))
 
 
 @dataclass(frozen=True)
@@ -1774,19 +2150,21 @@ class IphoneBridge:
 
     def check_environment(self) -> GuestEnvironmentInfo:
         """Inspect macOS version, architecture, Xcode, and iOS Simulator runtimes."""
-        proc = self.ssh.run(_ENV_PROBE_CMD, timeout=30.0)
+        proc = self.ssh.run(_ENV_PROBE_CMD, timeout=30.0, retry_on_stale_mux=True)
         return parse_guest_environment(proc.stdout)
 
     def probe_environment_and_devices(
         self,
     ) -> tuple[GuestEnvironmentInfo, list[SimulatorDevice]]:
         """Collect guest macOS/Xcode environment and simulator device list in a single SSH call."""
-        proc = self.ssh.run(_ENV_AND_DEVICES_PROBE_CMD, timeout=30.0)
+        proc = self.ssh.run(_ENV_AND_DEVICES_PROBE_CMD, timeout=30.0, retry_on_stale_mux=True)
         return parse_guest_environment_and_devices(proc.stdout)
 
     def list_devices(self) -> list[SimulatorDevice]:
         """List iOS Simulator devices on the macOS guest."""
-        proc = self.ssh.run("xcrun simctl list devices --json", timeout=30.0)
+        proc = self.ssh.run(
+            "xcrun simctl list devices --json", timeout=30.0, retry_on_stale_mux=True
+        )
         return parse_simctl_devices(proc.stdout)
 
     def _resolve_target(self, target: str) -> str:
@@ -1948,7 +2326,7 @@ class IphoneBridge:
         return proc.stdout.strip() or f"Opened {clean_url} on {udid}"
 
     def screenshot(self, target: str, local_out_path: Path) -> Path:
-        """Capture a simulator screenshot in a single streaming SSH call and save atomically."""
+        """Capture a simulator screenshot in a bounded streaming SSH call and save atomically."""
         raw_out = _validate_local_path_raw(
             local_out_path, "screenshot output path", err_cls=IphoneBridgeError
         )
@@ -1971,31 +2349,32 @@ class IphoneBridge:
         )
 
         try:
-            proc = self.ssh.run_bytes(cmd, timeout=60.0)
-        except SshError:
             try:
-                self.ssh.run(f"rm -f -- {q_tmp}", timeout=30.0)
-            except SshError as cleanup_exc:
-                logger.warning(
-                    "Failed to remove temporary guest path %s: %s", remote_tmp, cleanup_exc
+                self.ssh.run_stdout_to_file(
+                    cmd,
+                    local_tmp,
+                    max_bytes=MAX_PNG_FILE_BYTES,
+                    timeout=60.0,
                 )
-            raise
+            except SshError:
+                try:
+                    self.ssh.run(f"rm -f -- {q_tmp}", timeout=30.0)
+                except SshError as cleanup_exc:
+                    logger.warning(
+                        "Failed to remove temporary guest path %s: %s", remote_tmp, cleanup_exc
+                    )
+                raise
 
-        png_bytes = proc.stdout
-        if (
-            not isinstance(png_bytes, (bytes, bytearray))
-            or len(png_bytes) < _PNG_MIN_BYTES
-            or not png_bytes.startswith(_PNG_SIGNATURE)
-            or not png_bytes.endswith(_PNG_IEND_CHUNK)
-        ):
-            raise IphoneBridgeError(
-                "Simulator screenshot stream returned empty or non-PNG/truncated output",
-                hint="Verify the target simulator is booted and responsive.",
-            )
+            is_valid, png_meta = validate_png_file(local_tmp)
+            if not is_valid:
+                reason = png_meta.get("reason", "invalid_png")
+                raise IphoneBridgeError(
+                    f"Simulator screenshot stream returned empty, non-PNG, or corrupted PNG "
+                    f"({reason})",
+                    hint="Verify the target simulator is booted and responsive.",
+                )
 
-        try:
             try:
-                local_tmp.write_bytes(png_bytes)
                 os.replace(local_tmp, dest)
             except OSError as exc:
                 raise IphoneBridgeError(f"Failed to save screenshot to {dest}: {exc}") from exc

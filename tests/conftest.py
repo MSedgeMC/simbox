@@ -32,6 +32,7 @@ def _isolate_host_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iter
         monkeypatch.setenv("XDG_CONFIG_HOME", str(fake_xdg_config))
         monkeypatch.setenv("XDG_RUNTIME_DIR", str(fake_xdg_runtime))
         monkeypatch.setenv("TMPDIR", str(fake_tmpdir))
+        monkeypatch.setattr(tempfile, "tempdir", str(fake_tmpdir))
         monkeypatch.delenv("SIMBOX_HOME", raising=False)
         monkeypatch.delenv("REIMS_CTL_DATA_DIR", raising=False)
         monkeypatch.delenv("REIMS_CTL_CONFIG_DIR", raising=False)

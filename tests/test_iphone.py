@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import importlib.resources
 import io
 import json
@@ -14,6 +16,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import zlib
 from pathlib import Path
@@ -321,7 +324,10 @@ class TestSshConfigAndArgvSafety:
         client = GuestSshClient(SshConfig(known_hosts_file=tmp_path / "kh", connect_timeout=10))
         attempts = {"n": 0}
 
-        def flaky_run(_cmd: str, *, timeout: float = 60.0) -> subprocess.CompletedProcess[str]:
+        def flaky_run(
+            _cmd: str, *, timeout: float = 60.0, retry_on_stale_mux: bool = False
+        ) -> subprocess.CompletedProcess[str]:
+            assert retry_on_stale_mux is True
             attempts["n"] += 1
             if attempts["n"] < 3:
                 raise SshError("connection refused")
@@ -333,7 +339,10 @@ class TestSshConfigAndArgvSafety:
 
         seen_timeouts: list[float] = []
 
-        def record_timeout(_cmd: str, *, timeout: float = 60.0) -> subprocess.CompletedProcess[str]:
+        def record_timeout(
+            _cmd: str, *, timeout: float = 60.0, retry_on_stale_mux: bool = False
+        ) -> subprocess.CompletedProcess[str]:
+            assert retry_on_stale_mux is True
             seen_timeouts.append(timeout)
             raise SshError("down")
 
@@ -341,6 +350,35 @@ class TestSshConfigAndArgvSafety:
             assert client.wait_ready(timeout_seconds=0.08, poll_interval=0.01) is False
         assert seen_timeouts
         assert all(0.0 < t <= 0.08 for t in seen_timeouts)
+
+    def test_huge_integer_timeout_raises_ssh_error_not_overflow_error(self, tmp_path: Path) -> None:
+        client = GuestSshClient(
+            SshConfig(port=2247, known_hosts_file=tmp_path / "kh", multiplex=False)
+        )
+        for huge in (10**400, -(10**400)):
+            with pytest.raises(SshError, match="finite number > 0"):
+                client.run("true", timeout=huge)
+            with pytest.raises(SshError, match="finite number > 0"):
+                client.run_bytes("true", timeout=huge)
+            with pytest.raises(SshError, match="finite number > 0"):
+                client.run_stream_stdin("true", lambda _fh: None, timeout=huge)
+            with pytest.raises(SshError, match="finite number > 0"):
+                client.run_stdout_to_file(
+                    "true", tmp_path / "out.bin", max_bytes=1024, timeout=huge
+                )
+            with pytest.raises(SshError, match="finite number > 0"):
+                client.wait_ready(timeout_seconds=huge, poll_interval=0.0)
+            with pytest.raises(SshError, match="finite number >= 0"):
+                client.wait_ready(timeout_seconds=1.0, poll_interval=huge)
+            with pytest.raises(SshError, match="finite number > 0"):
+                client.close_master(timeout=huge)
+            with pytest.raises(SshError, match="finite number > 0"):
+                close_ssh_masters_for_port(2247, timeout=huge)
+
+        # Positive ints and subsecond floats remain valid.
+        with patch("simbox.iphone.subprocess.run", return_value=_completed(stdout="ok\n")):
+            assert client.run("true", timeout=5).stdout == "ok\n"
+            assert client.run("true", timeout=0.25).stdout == "ok\n"
 
 
 class TestParsersAndValidators:
@@ -680,8 +718,18 @@ class TestIphoneBridge:
         with pytest.raises(IphoneBridgeError, match="Invalid screenshot output path"):
             bridge.screenshot("booted", Path("/tmp/bad\x00.png"))
 
+        def _make_writer(payload: bytes) -> object:
+            def _writer(
+                _cmd: str, dest_path: Path, *, max_bytes: int, timeout: float = 60.0
+            ) -> int:
+                assert max_bytes == 100 * 1024 * 1024
+                dest_path.write_bytes(payload)
+                return len(payload)
+
+            return _writer
+
         # Long filename (>240 bytes) must still succeed using a short independent staging name
-        # in a single streaming SSH call.
+        # in a single bounded streaming SSH call.
         long_name = f"{'s' * 240}.png"
         out_png = tmp_path / "screens" / long_name
         seen_local_tmp: list[Path] = []
@@ -692,7 +740,7 @@ class TestIphoneBridge:
             orig_replace(src, dst)
 
         valid_png = _minimal_valid_png()
-        ssh.run_bytes.return_value = _completed_bytes(stdout=valid_png)
+        ssh.run_stdout_to_file.side_effect = _make_writer(valid_png)
 
         with patch("simbox.iphone.os.replace", side_effect=spy_replace):
             saved = bridge.screenshot("booted", out_png)
@@ -701,8 +749,8 @@ class TestIphoneBridge:
         assert len(seen_local_tmp) == 1
         assert len(seen_local_tmp[0].name) < 64
         assert seen_local_tmp[0].name.startswith(".simbox-shot-")
-        ssh.run_bytes.assert_called_once()
-        shot_cmd = ssh.run_bytes.call_args.args[0]
+        ssh.run_stdout_to_file.assert_called_once()
+        shot_cmd = ssh.run_stdout_to_file.call_args.args[0]
         assert "trap 'rm -f -- /tmp/simbox-shot-" in shot_cmd
         assert "trap 'exit 129' HUP" in shot_cmd
         assert "trap 'exit 130' INT" in shot_cmd
@@ -710,33 +758,64 @@ class TestIphoneBridge:
         assert "xcrun simctl io booted screenshot /tmp/simbox-shot-" in shot_cmd
         assert ">&2 && cat -- /tmp/simbox-shot-" in shot_cmd
         ssh.run.assert_not_called()
+        ssh.run_bytes.assert_not_called()
         ssh.copy_from_guest.assert_not_called()
+
+        # Valid solid-black PNG MUST succeed in IphoneBridge.screenshot() (structural check only).
+        def _png_chunk(ctype: bytes, data: bytes) -> bytes:
+            crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+            return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
+
+        solid_black_png = (
+            b"\x89PNG\r\n\x1a\n"
+            + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 2, 8, 2, 0, 0, 0))
+            + _png_chunk(b"IDAT", zlib.compress((b"\x00" + b"\x00\x00\x00" * 2) * 2))
+            + _png_chunk(b"IEND", b"")
+        )
+        ssh.reset_mock()
+        ssh.run_stdout_to_file.side_effect = _make_writer(solid_black_png)
+        black_out = tmp_path / "screens" / "solid-black.png"
+        assert bridge.screenshot("booted", black_out) == black_out.resolve()
+        assert black_out.read_bytes() == solid_black_png
 
         # Empty or non-PNG output raises IphoneBridgeError without writing destination.
         ssh.reset_mock()
-        ssh.run_bytes.return_value = _completed_bytes(stdout=b"not a png")
+        ssh.run_stdout_to_file.side_effect = _make_writer(b"not a png")
         bad_png = tmp_path / "screens" / "nonpng.png"
-        with pytest.raises(IphoneBridgeError, match="empty or non-PNG"):
+        with pytest.raises(IphoneBridgeError, match="empty, non-PNG, or corrupted PNG"):
             bridge.screenshot("booted", bad_png)
         assert not bad_png.exists()
 
-        # Truncated PNG without mandatory RFC 2083 IEND chunk raises and preserves existing dest.
+        # Corrupted IDAT CRC (with valid signature + IEND + >= 67 bytes) AND truncated PNGs MUST
+        # fail with IphoneBridgeError and preserve any existing destination file.
+        bad_crc_idat = bytearray(
+            _png_chunk(b"IDAT", zlib.compress((b"\x00" + b"\x11\x22\x33" * 2) * 2))
+        )
+        bad_crc_idat[-1] ^= 0xFF
+        corrupt_crc_png = (
+            b"\x89PNG\r\n\x1a\n"
+            + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 2, 8, 2, 0, 0, 0))
+            + bytes(bad_crc_idat)
+            + _png_chunk(b"IEND", b"")
+        )
+        assert len(corrupt_crc_png) >= 67
         existing_dest = tmp_path / "screens" / "existing.png"
         existing_dest.write_bytes(b"original-good-screenshot")
-        for truncated in (
-            b"\x89PNG\r\n\x1a\nshort",
-            valid_png[:-1],
-            b"\x89PNG\r\n\x1a\n" + b"\x00" * 100,
+        for bad_payload, expected_reason in (
+            (b"\x89PNG\r\n\x1a\nshort", "file_too_small"),
+            (valid_png[:-1], "truncated_chunk_header"),
+            (b"\x89PNG\r\n\x1a\n" + b"\x00" * 100, "invalid_chunk_crc"),
+            (corrupt_crc_png, "invalid_chunk_crc"),
         ):
             ssh.reset_mock()
-            ssh.run_bytes.return_value = _completed_bytes(stdout=truncated)
-            with pytest.raises(IphoneBridgeError, match="empty or non-PNG"):
+            ssh.run_stdout_to_file.side_effect = _make_writer(bad_payload)
+            with pytest.raises(IphoneBridgeError, match=expected_reason):
                 bridge.screenshot("booted", existing_dest)
             assert existing_dest.read_bytes() == b"original-good-screenshot"
 
-        # On run_bytes SshError, defensive remote cleanup runs and logs warning without masking.
+        # On run_stdout_to_file SshError, defensive remote cleanup runs and logs warning cleanly.
         ssh.reset_mock()
-        ssh.run_bytes.side_effect = SshError("stream failed")
+        ssh.run_stdout_to_file.side_effect = SshError("stream failed")
         ssh.run.side_effect = SshError("remote rm failed")
         bad_out = tmp_path / "screens" / "failed.png"
         with (
@@ -750,6 +829,48 @@ class TestIphoneBridge:
             "Failed to remove temporary guest path /tmp/simbox-shot-" in rec.message
             for rec in caplog.records
         )
+
+    def test_run_stdout_to_file_aborts_on_oversized_stream_and_preserves_existing_dest(
+        self, tmp_path: Path
+    ) -> None:
+        client = GuestSshClient(
+            SshConfig(port=2252, known_hosts_file=tmp_path / "kh", multiplex=False)
+        )
+        out_path = tmp_path / "bounded.bin"
+        py_flood = (
+            "import sys\n"
+            "chunk = b'X' * 65536\n"
+            "for _ in range(200):\n"
+            "    try:\n"
+            "        sys.stdout.buffer.write(chunk)\n"
+            "        sys.stdout.buffer.flush()\n"
+            "    except BrokenPipeError:\n"
+            "        break\n"
+        )
+        with (
+            patch.object(client, "build_ssh_argv", return_value=[sys.executable, "-c", py_flood]),
+            pytest.raises(SshError, match="exceeded maximum size of 131072 bytes"),
+        ):
+            client.run_stdout_to_file("ignored", out_path, max_bytes=131072, timeout=10.0)
+        assert not out_path.exists()
+
+        # Verify IphoneBridge.screenshot preserves existing dest and runs remote cleanup on
+        # oversized stdout abort.
+        existing_dest = tmp_path / "existing-shot.png"
+        existing_dest.write_bytes(b"keep-existing-png")
+        bridge = IphoneBridge(client)
+        with (
+            patch("simbox.iphone.MAX_PNG_FILE_BYTES", 131072),
+            patch.object(client, "build_ssh_argv", return_value=[sys.executable, "-c", py_flood]),
+            patch.object(client, "run", return_value=_completed()) as mock_cleanup,
+            pytest.raises(SshError, match="exceeded maximum size of 131072 bytes"),
+        ):
+            bridge.screenshot("booted", existing_dest)
+        assert existing_dest.read_bytes() == b"keep-existing-png"
+        assert mock_cleanup.call_count == 1
+        assert mock_cleanup.call_args.args[0].startswith("rm -f -- /tmp/simbox-shot-")
+        # No leftover .simbox-shot-*.tmp files in tmp_path.
+        assert list(tmp_path.glob(".simbox-shot-*.tmp")) == []
 
     def test_run_guest_script_streams_over_stdin_and_validates_local_file(
         self, tmp_path: Path
@@ -1487,23 +1608,188 @@ class TestControlMasterMultiplexing:
                 return _completed(returncode=0, stdout="ok\n")
 
             with patch("simbox.iphone.subprocess.run", side_effect=spy_run):
-                assert client.run("true", timeout=0.8).stdout == "ok\n"
+                assert client.run("true", timeout=0.8, retry_on_stale_mux=True).stdout == "ok\n"
             assert len(recorded_timeouts) == 3
             assert recorded_timeouts[1] <= 0.8
         finally:
             srv2.close()
 
-    def test_stale_socket_automatic_recovery_retries_once(self, tmp_path: Path) -> None:
+    def test_close_ssh_masters_for_port_shares_monotonic_deadline_across_dirs_and_sockets(
+        self,
+    ) -> None:
+        uid = os.getuid()
+        with tempfile.TemporaryDirectory(prefix="sbx-bgt-", dir="/tmp") as root_str:
+            root = Path(root_str)
+            xdg_root = root / "xdg"
+            tmp_root = root / "tmp"
+            xdg_root.mkdir(mode=0o700)
+            tmp_root.mkdir(mode=0o700)
+            dir1 = _ensure_control_dir(xdg_root / "simbox-ssh")
+            dir2 = _ensure_control_dir(tmp_root / f"simbox-ssh-{uid}")
+
+            s1 = dir1 / "m-l-2287-aaaaaaaaaaaa.sock"
+            s2 = dir1 / "m-l-2287-bbbbbbbbbbbb.sock"
+            s3 = dir2 / "m-l-2287-cccccccccccc.sock"
+            socks = [socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) for _ in range(3)]
+            try:
+                for srv, path in zip(socks, (s1, s2, s3), strict=True):
+                    srv.bind(str(path))
+                    srv.listen(1)
+
+                clock = {"t": 200.0}
+                calls: list[tuple[Path, float]] = []
+
+                def fake_close(
+                    control_path: Path,
+                    *,
+                    target: str,
+                    port: int | None = None,
+                    timeout: float = 5.0,
+                ) -> bool:
+                    assert target == "simbox@127.0.0.1"
+                    assert port == 2287
+                    calls.append((control_path, timeout))
+                    clock["t"] += 0.6
+                    return True
+
+                with (
+                    patch.dict(
+                        os.environ,
+                        {"XDG_RUNTIME_DIR": str(xdg_root), "TMPDIR": str(tmp_root)},
+                    ),
+                    patch("simbox.iphone.time.monotonic", side_effect=lambda: clock["t"]),
+                    patch("simbox.iphone._close_or_unlink_control_socket", side_effect=fake_close),
+                ):
+                    closed = close_ssh_masters_for_port(2287, timeout=1.0)
+
+                assert closed == 2
+                assert len(calls) == 2
+                assert calls[0][0] == s1
+                assert calls[0][1] == pytest.approx(1.0)
+                assert calls[1][0] == s2
+                assert calls[1][1] == pytest.approx(0.4)
+                # s3 in the second directory must be skipped once budget is exhausted.
+            finally:
+                for srv in socks:
+                    srv.close()
+
+    def test_control_dir_lock_contention_respects_timeout_and_deducts_wait_time(
+        self, tmp_path: Path
+    ) -> None:
+        client = GuestSshClient(SshConfig(port=2288, known_hosts_file=tmp_path / "kh"))
+        ctrl_path = client.control_path
+        assert ctrl_path is not None
+        _ensure_control_dir(ctrl_path.parent)
+        lock_file = ctrl_path.parent / ".simbox-mux.lock"
+
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        lock_fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            srv.bind(str(ctrl_path))
+            srv.listen(1)
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+
+            # 1. Held lock causes both helpers to return False promptly within timeout without
+            # invoking subprocess.run or unlinking the socket.
+            t0 = time.monotonic()
+            with patch("simbox.iphone.subprocess.run") as mock_run:
+                assert (
+                    _close_or_unlink_control_socket(
+                        ctrl_path, target="simbox@127.0.0.1", port=2288, timeout=0.12
+                    )
+                    is False
+                )
+                assert client._recover_stale_control_socket(timeout=0.12) is False
+            elapsed = time.monotonic() - t0
+            assert elapsed < 1.5, f"Lock contention took {elapsed:.2f}s (expected < 1.5s)"
+            mock_run.assert_not_called()
+            assert os.path.lexists(ctrl_path)
+
+            # 2. If the lock is released mid-wait, _recover_stale_control_socket deducts lock wait
+            # time from the subprocess.run probe timeout.
+            def _release_soon() -> None:
+                time.sleep(0.08)
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+
+            releaser = threading.Thread(target=_release_soon, daemon=True)
+            releaser.start()
+            seen_probe_timeouts: list[float] = []
+
+            def spy_probe(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+                seen_probe_timeouts.append(float(kwargs["timeout"]))  # type: ignore[arg-type]
+                return _completed(returncode=255, stderr="dead")
+
+            with patch("simbox.iphone.subprocess.run", side_effect=spy_probe):
+                recovered = client._recover_stale_control_socket(timeout=0.5)
+            releaser.join(timeout=1.0)
+            assert recovered is True
+            assert len(seen_probe_timeouts) == 1
+            assert 0.0 < seen_probe_timeouts[0] <= 0.45
+            assert not os.path.lexists(ctrl_path)
+        finally:
+            with contextlib.suppress(OSError):
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                os.close(lock_fd)
+            srv.close()
+
+    def test_stale_socket_automatic_recovery_requires_opt_in_and_retries_once(
+        self, tmp_path: Path
+    ) -> None:
         client = GuestSshClient(SshConfig(port=2245, known_hosts_file=tmp_path / "kh"))
         ctrl_path = client.control_path
         assert ctrl_path is not None
         _ensure_control_dir(ctrl_path.parent)
 
+        # 1. Default run() and run_bytes() (retry_on_stale_mux=False) MUST NEVER replay or touch
+        # the control socket even on pre-session mux connect diagnostics!
+        srv_default = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            srv_default.bind(str(ctrl_path))
+            srv_default.listen(1)
+            mux_err = f"Control socket connect({ctrl_path}): Connection refused"
+            with (
+                patch(
+                    "simbox.iphone.subprocess.run",
+                    return_value=_completed(returncode=255, stderr=mux_err),
+                ) as mock_run_default,
+                patch.object(
+                    client,
+                    "_recover_stale_control_socket",
+                    wraps=client._recover_stale_control_socket,
+                ) as spy_recover,
+                pytest.raises(SshError, match="Control socket connect"),
+            ):
+                client.run("echo non-idempotent")
+            assert mock_run_default.call_count == 1
+            spy_recover.assert_not_called()
+            assert os.path.lexists(ctrl_path)
+
+            with (
+                patch(
+                    "simbox.iphone.subprocess.run",
+                    return_value=_completed_bytes(returncode=255, stderr=mux_err.encode("utf-8")),
+                ) as mock_bytes_default,
+                patch.object(
+                    client,
+                    "_recover_stale_control_socket",
+                    wraps=client._recover_stale_control_socket,
+                ) as spy_recover_bytes,
+                pytest.raises(SshError, match="Control socket connect"),
+            ):
+                client.run_bytes("echo non-idempotent")
+            assert mock_bytes_default.call_count == 1
+            spy_recover_bytes.assert_not_called()
+            assert os.path.lexists(ctrl_path)
+        finally:
+            srv_default.close()
+            ctrl_path.unlink(missing_ok=True)
+
+        # 2. Explicit opt-in retry_on_stale_mux=True DOES recover dead socket and retry once.
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             srv.bind(str(ctrl_path))
             srv.listen(1)
-            # First ssh call fails (exit 255 + mux stderr) -> -O check fails -> unlinks -> retry!
             with patch(
                 "simbox.iphone.subprocess.run",
                 side_effect=[
@@ -1515,67 +1801,234 @@ class TestControlMasterMultiplexing:
                     _completed(returncode=0, stdout="recovered\n"),
                 ],
             ) as mock_run:
-                proc = client.run("echo hi")
+                proc = client.run("true", retry_on_stale_mux=True)
             assert proc.stdout == "recovered\n"
             assert not os.path.lexists(ctrl_path)
             assert mock_run.call_count == 3
         finally:
             srv.close()
 
-        # Non-mux exit 255 AND mid-session mux_client_read_packet must NEVER retry!
-        for no_retry_stderr in (
-            "Connection closed by remote host",
-            "mux_client_read_packet: read header failed: Broken pipe",
-        ):
-            with (
-                patch(
-                    "simbox.iphone.subprocess.run",
-                    return_value=_completed(returncode=255, stderr=no_retry_stderr),
-                ) as mock_no_retry,
-                pytest.raises(SshError, match=no_retry_stderr),
-            ):
-                client.run("echo hi")
-            assert mock_no_retry.call_count == 1
-
-            with (
-                patch(
-                    "simbox.iphone.subprocess.run",
-                    return_value=_completed_bytes(
-                        returncode=255, stderr=no_retry_stderr.encode("utf-8")
+        srv_b = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            srv_b.bind(str(ctrl_path))
+            srv_b.listen(1)
+            with patch(
+                "simbox.iphone.subprocess.run",
+                side_effect=[
+                    _completed_bytes(
+                        returncode=255,
+                        stderr=f"mux_client_hello_exchange({ctrl_path}): broken".encode(),
                     ),
-                ) as mock_bytes_no_retry,
-                pytest.raises(SshError, match=no_retry_stderr),
-            ):
-                client.run_bytes("echo hi")
-            assert mock_bytes_no_retry.call_count == 1
+                    _completed(returncode=255, stderr="dead"),  # -O check
+                    _completed_bytes(returncode=0, stdout=b"ok-bytes"),
+                ],
+            ) as mock_run_b:
+                proc_b = client.run_bytes("true", retry_on_stale_mux=True)
+            assert proc_b.stdout == b"ok-bytes"
+            assert not os.path.lexists(ctrl_path)
+            assert mock_run_b.call_count == 3
+        finally:
+            srv_b.close()
 
-        # run_stream_stdin must NEVER re-invoke writer if bytes were already written, even when
-        # stderr matches a pre-session control socket error.
+        # 3. Non-mux exit 255 AND mid-session mux_client_read_packet MUST NEVER recover or retry
+        # even when retry_on_stale_mux=True AND a socket exists on disk!
+        srv_neg = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            srv_neg.bind(str(ctrl_path))
+            srv_neg.listen(1)
+            for no_retry_stderr in (
+                "Connection closed by remote host",
+                "mux_client_read_packet: read header failed: Broken pipe",
+            ):
+                with (
+                    patch(
+                        "simbox.iphone.subprocess.run",
+                        return_value=_completed(returncode=255, stderr=no_retry_stderr),
+                    ) as mock_no_retry,
+                    patch.object(
+                        client,
+                        "_recover_stale_control_socket",
+                        wraps=client._recover_stale_control_socket,
+                    ) as mock_recover,
+                    pytest.raises(SshError, match=no_retry_stderr),
+                ):
+                    client.run("true", retry_on_stale_mux=True)
+                assert mock_no_retry.call_count == 1
+                mock_recover.assert_not_called()
+                assert os.path.lexists(ctrl_path)
+
+                with (
+                    patch(
+                        "simbox.iphone.subprocess.run",
+                        return_value=_completed_bytes(
+                            returncode=255, stderr=no_retry_stderr.encode("utf-8")
+                        ),
+                    ) as mock_bytes_no_retry,
+                    patch.object(
+                        client,
+                        "_recover_stale_control_socket",
+                        wraps=client._recover_stale_control_socket,
+                    ) as mock_recover_bytes,
+                    pytest.raises(SshError, match=no_retry_stderr),
+                ):
+                    client.run_bytes("true", retry_on_stale_mux=True)
+                assert mock_bytes_no_retry.call_count == 1
+                mock_recover_bytes.assert_not_called()
+                assert os.path.lexists(ctrl_path)
+        finally:
+            srv_neg.close()
+            ctrl_path.unlink(missing_ok=True)
+
+        # 4. run_stream_stdin must NEVER replay or call _recover_stale_control_socket (whether
+        # 0 bytes or >0 bytes were written).
         srv2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             srv2.bind(str(ctrl_path))
             srv2.listen(1)
-            writer_calls = {"n": 0}
+            for write_payload in (b"", b"already-sent-bytes"):
+                writer_calls = {"n": 0}
 
-            def counting_writer(fh: object) -> None:
-                writer_calls["n"] += 1
-                assert hasattr(fh, "write")
-                fh.write(b"already-sent-bytes")  # type: ignore[attr-defined]
+                def counting_writer(
+                    fh: object,
+                    payload: bytes = write_payload,
+                    calls: dict[str, int] = writer_calls,
+                ) -> None:
+                    calls["n"] += 1
+                    assert hasattr(fh, "write")
+                    if payload:
+                        fh.write(payload)  # type: ignore[attr-defined]
 
-            py_mux_err = (
-                "import sys; sys.stdin.buffer.read(); "
-                "sys.stderr.write('Control socket connect: Connection refused\\n'); sys.exit(255)"
-            )
-            with (
-                patch.object(
-                    client, "build_ssh_argv", return_value=[sys.executable, "-c", py_mux_err]
-                ),
-                pytest.raises(SshError, match="Control socket connect"),
-            ):
-                client.run_stream_stdin("ignored", counting_writer, timeout=5.0)
-            assert writer_calls["n"] == 1
+                py_mux_err = (
+                    "import sys; sys.stdin.buffer.read(); "
+                    "sys.stderr.write('Control socket connect: Connection refused\\n'); "
+                    "sys.exit(255)"
+                )
+                with (
+                    patch.object(
+                        client, "build_ssh_argv", return_value=[sys.executable, "-c", py_mux_err]
+                    ),
+                    patch.object(
+                        client,
+                        "_recover_stale_control_socket",
+                        return_value=True,
+                    ) as mock_stream_recover,
+                    pytest.raises(SshError, match="Control socket connect"),
+                ):
+                    client.run_stream_stdin("ignored", counting_writer, timeout=5.0)
+                assert writer_calls["n"] == 1
+                mock_stream_recover.assert_not_called()
         finally:
             srv2.close()
+            ctrl_path.unlink(missing_ok=True)
+
+        # 5. IphoneBridge opts in ONLY for read-only idempotent probes, never mutating actions.
+        ssh_mock = MagicMock(spec=GuestSshClient)
+        bridge = IphoneBridge(ssh_mock)
+        ssh_mock.run.return_value = _completed(
+            stdout="MACOS_VERSION=27.2\nARCH=arm64\nSIMCTL_AVAILABLE=0\n"
+        )
+        bridge.check_environment()
+        assert ssh_mock.run.call_args.kwargs.get("retry_on_stale_mux") is True
+
+        ssh_mock.run.return_value = _completed(stdout=json.dumps({"devices": {}}))
+        bridge.list_devices()
+        assert ssh_mock.run.call_args.kwargs.get("retry_on_stale_mux") is True
+
+        ssh_mock.run.return_value = _completed(
+            stdout="MACOS_VERSION=27.2\nARCH=arm64\nSIMCTL_AVAILABLE=0\n"
+        )
+        bridge.probe_environment_and_devices()
+        assert ssh_mock.run.call_args.kwargs.get("retry_on_stale_mux") is True
+
+        ssh_mock.run.return_value = _completed(stdout="ok\n")
+        bridge.boot(SAMPLE_UDID)
+        assert not ssh_mock.run.call_args.kwargs.get("retry_on_stale_mux", False)
+        bridge.shutdown(SAMPLE_UDID)
+        assert not ssh_mock.run.call_args.kwargs.get("retry_on_stale_mux", False)
+        bridge.launch_app(SAMPLE_UDID, "com.example.App")
+        assert not ssh_mock.run.call_args.kwargs.get("retry_on_stale_mux", False)
+        bridge.open_url(SAMPLE_UDID, "https://example.com")
+        assert not ssh_mock.run.call_args.kwargs.get("retry_on_stale_mux", False)
+
+    def test_stale_socket_inode_replacement_race_does_not_unlink_replacement(
+        self, tmp_path: Path
+    ) -> None:
+        client = GuestSshClient(SshConfig(port=2253, known_hosts_file=tmp_path / "kh"))
+        ctrl_path = client.control_path
+        assert ctrl_path is not None
+        _ensure_control_dir(ctrl_path.parent)
+
+        # (a) Simulate replacement between -O check and post-check lstat in
+        # _recover_stale_control_socket.
+        srv_old = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv_new: socket.socket | None = None
+        try:
+            srv_old.bind(str(ctrl_path))
+            srv_old.listen(1)
+            old_ino = os.lstat(ctrl_path).st_ino
+            new_ino_holder: dict[str, int] = {}
+
+            def replace_during_check(
+                argv: list[str], **_kwargs: object
+            ) -> subprocess.CompletedProcess[str]:
+                nonlocal srv_new
+                assert "-O" in argv and "check" in argv
+                ctrl_path.unlink()
+                srv_new = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                srv_new.bind(str(ctrl_path))
+                srv_new.listen(1)
+                new_ino_holder["ino"] = os.lstat(ctrl_path).st_ino
+                return _completed(returncode=255, stderr="stale")
+
+            with patch("simbox.iphone.subprocess.run", side_effect=replace_during_check):
+                assert client._recover_stale_control_socket(timeout=2.0) is False
+
+            assert os.path.lexists(ctrl_path)
+            assert new_ino_holder["ino"] != old_ino
+            assert os.lstat(ctrl_path).st_ino == new_ino_holder["ino"]
+        finally:
+            srv_old.close()
+            if srv_new is not None:
+                srv_new.close()
+            ctrl_path.unlink(missing_ok=True)
+
+        # (b) Same replacement race in _close_or_unlink_control_socket must keep the live socket.
+        srv_old2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv_new2: socket.socket | None = None
+        try:
+            srv_old2.bind(str(ctrl_path))
+            srv_old2.listen(1)
+            old_ino2 = os.lstat(ctrl_path).st_ino
+            new_ino2_holder: dict[str, int] = {}
+
+            def replace_during_close_check(
+                argv: list[str], **_kwargs: object
+            ) -> subprocess.CompletedProcess[str]:
+                nonlocal srv_new2
+                if "exit" in argv:
+                    return _completed(returncode=255, stderr="exit failed")
+                assert "check" in argv
+                ctrl_path.unlink()
+                srv_new2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                srv_new2.bind(str(ctrl_path))
+                srv_new2.listen(1)
+                new_ino2_holder["ino"] = os.lstat(ctrl_path).st_ino
+                return _completed(returncode=255, stderr="stale")
+
+            with patch("simbox.iphone.subprocess.run", side_effect=replace_during_close_check):
+                assert (
+                    _close_or_unlink_control_socket(
+                        ctrl_path, target="simbox@127.0.0.1", port=2253, timeout=2.0
+                    )
+                    is False
+                )
+            assert os.path.lexists(ctrl_path)
+            assert new_ino2_holder["ino"] != old_ino2
+            assert os.lstat(ctrl_path).st_ino == new_ino2_holder["ino"]
+        finally:
+            srv_old2.close()
+            if srv_new2 is not None:
+                srv_new2.close()
             ctrl_path.unlink(missing_ok=True)
 
     def test_counting_binary_writer_tracks_partial_broken_pipe_writelines_and_blocks_raw_attrs(
@@ -1668,11 +2121,17 @@ class TestControlMasterMultiplexing:
                 patch.object(
                     client, "build_ssh_argv", return_value=[sys.executable, "-c", py_partial_read]
                 ),
+                patch.object(
+                    client,
+                    "_recover_stale_control_socket",
+                    return_value=True,
+                ) as mock_partial_recover,
                 pytest.raises(SshError, match="Control socket connect: read=16384"),
             ):
                 client.run_stream_stdin("ignored", large_single_write, timeout=10.0)
 
             assert writer_calls["n"] == 1
+            mock_partial_recover.assert_not_called()
             assert os.path.lexists(ctrl_path)
         finally:
             srv.close()
@@ -1732,7 +2191,7 @@ class TestControlMasterMultiplexing:
                 return _completed(returncode=0, stdout="ok-pinned\n")
 
             with patch("simbox.iphone.subprocess.run", side_effect=fake_run):
-                proc = client.run("echo pinned")
+                proc = client.run("echo pinned", retry_on_stale_mux=True)
 
             assert proc.stdout == "ok-pinned\n"
             assert len(seen_argvs) == 3
@@ -1829,6 +2288,65 @@ class TestControlMasterMultiplexing:
             finally:
                 ro_parent.chmod(0o700)
 
+    def test_cleanup_finds_fallback_tmpdir_socket_after_xdg_becomes_writable(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        if os.geteuid() == 0:
+            pytest.skip("chmod 0o500 remains writable as root")
+
+        with tempfile.TemporaryDirectory(prefix="sbx-fb-", dir="/tmp") as td:
+            root = Path(td)
+            xdg_root = root / "rt"
+            xdg_root.mkdir(mode=0o700)
+            xdg_root.chmod(0o500)
+            tmp_fallback = root / "t"
+            tmp_fallback.mkdir(mode=0o700)
+
+            try:
+                monkeypatch.setenv("XDG_RUNTIME_DIR", str(xdg_root))
+                monkeypatch.setenv("TMPDIR", str(tmp_fallback))
+
+                client = GuestSshClient(
+                    SshConfig(port=2298, known_hosts_file=tmp_path / "kh", multiplex=True)
+                )
+                fallback_sock = client._prepare_control_path()
+                assert fallback_sock is not None
+                assert fallback_sock.parent == tmp_fallback / f"simbox-ssh-{os.getuid()}"
+
+                # Bind a real Unix socket in the TMPDIR fallback directory while XDG is unwritable.
+                srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                try:
+                    srv.bind(str(fallback_sock))
+                    srv.listen(1)
+
+                    # Now XDG_RUNTIME_DIR becomes writable (and even gets its own simbox-ssh dir),
+                    # so client.control_path resolves to XDG_RUNTIME_DIR/simbox-ssh instead!
+                    xdg_root.chmod(0o700)
+                    _ensure_control_dir(xdg_root / "simbox-ssh")
+                    assert client.control_path is not None
+                    assert client.control_path.parent == xdg_root / "simbox-ssh"
+
+                    # Both close_master() and close_ssh_masters_for_port() must STILL locate and
+                    # close the TMPDIR fallback socket!
+                    with patch(
+                        "simbox.iphone.subprocess.run",
+                        return_value=_completed(returncode=0),
+                    ) as mock_close_master:
+                        assert client.close_master() is True
+                    assert f'ControlPath="{fallback_sock}"' in mock_close_master.call_args.args[0]
+
+                    with patch(
+                        "simbox.iphone.subprocess.run",
+                        return_value=_completed(returncode=0),
+                    ) as mock_close_port:
+                        assert close_ssh_masters_for_port(2298) == 1
+                    assert f'ControlPath="{fallback_sock}"' in mock_close_port.call_args.args[0]
+                finally:
+                    srv.close()
+                    fallback_sock.unlink(missing_ok=True)
+            finally:
+                xdg_root.chmod(0o700)
+
     def test_missing_ssh_binary_raises_actionable_hint_in_all_exec_paths(
         self, tmp_path: Path
     ) -> None:
@@ -1855,6 +2373,13 @@ class TestControlMasterMultiplexing:
         ):
             client.run_stream_stdin("true", lambda _fh: None)
         assert "Install the OpenSSH client ('ssh'/'scp') on the host." in exc_stream.value.hint
+
+        with (
+            patch("simbox.iphone.subprocess.Popen", side_effect=FileNotFoundError("No ssh")),
+            pytest.raises(SshError) as exc_out_file,
+        ):
+            client.run_stdout_to_file("true", tmp_path / "missing-ssh.bin", max_bytes=1024)
+        assert "Install the OpenSSH client ('ssh'/'scp') on the host." in exc_out_file.value.hint
 
     def test_run_stream_stdin_real_subprocess_no_deadlock_early_exit_and_timeout(
         self, tmp_path: Path
@@ -1897,18 +2422,25 @@ class TestControlMasterMultiplexing:
             client.run_stream_stdin("ignored", lambda _fh: None, timeout=0.25)
 
         # 4. Child ignoring SIGTERM while writer blocks on >256 KiB pipe escalates to SIGKILL
-        # promptly (< 2.5s) and leaves no zombie child.
+        # promptly (< 2.5s) and leaves no zombie child (synchronized on readiness before timeout).
         pid_file = tmp_path / "sigign_child.pid"
+        pid_tmp = tmp_path / "sigign_child.pid.tmp"
         py_sigign = (
-            "import os, signal, time; "
-            "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
-            f"open({str(pid_file)!r}, 'w').write(str(os.getpid())); "
-            "time.sleep(30)"
+            "import os, signal, time\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            f"with open({str(pid_tmp)!r}, 'w') as f:\n"
+            "    f.write(str(os.getpid()))\n"
+            f"os.replace({str(pid_tmp)!r}, {str(pid_file)!r})\n"
+            "time.sleep(30)\n"
         )
         big_chunk = b"Z" * (512 * 1024)
 
         def write_large(fh: object) -> None:
             assert hasattr(fh, "write")
+            # Synchronize on child readiness before blocking on the kernel pipe.
+            ready_deadline = time.monotonic() + 2.0
+            while not pid_file.is_file() and time.monotonic() < ready_deadline:
+                time.sleep(0.01)
             # Write > 1 MiB in chunks so write(2) blocks once the 64 KiB kernel pipe fills.
             for _ in range(8):
                 fh.write(big_chunk)  # type: ignore[attr-defined]
@@ -1919,17 +2451,214 @@ class TestControlMasterMultiplexing:
             patch.object(client, "build_ssh_argv", return_value=[sys.executable, "-c", py_sigign]),
             pytest.raises(SshError, match="timed out"),
         ):
-            client.run_stream_stdin("ignored", write_large, timeout=0.3)
+            client.run_stream_stdin("ignored", write_large, timeout=0.5)
         elapsed = time.monotonic() - t0
         assert elapsed < 2.5, f"SIGTERM-ignoring streaming child took {elapsed:.2f}s to abort"
 
-        if pid_file.exists():
-            child_pid = int(pid_file.read_text(encoding="utf-8").strip())
-            # Must be reaped (not a zombie) and no longer alive.
-            with pytest.raises(ChildProcessError):
-                os.waitpid(child_pid, os.WNOHANG)
-            with pytest.raises(ProcessLookupError):
-                os.kill(child_pid, 0)
+        assert pid_file.is_file()
+        child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        # Must be reaped (not a zombie) and no longer alive.
+        with pytest.raises(ChildProcessError):
+            os.waitpid(child_pid, os.WNOHANG)
+        with pytest.raises(ProcessLookupError):
+            os.kill(child_pid, 0)
+
+        # 5. Immediate child exits 0 while a backgrounded grandchild keeps stdout open past the
+        # deadline -> MUST raise timeout SshError rather than returning truncated stdout with rc=0!
+        bg_pid_file = tmp_path / "bg_holder.pid"
+        py_bg_stdout = (
+            "import subprocess, sys\n"
+            "sys.stdout.write('partial-output\\n')\n"
+            "sys.stdout.flush()\n"
+            "bg = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(5)'], "
+            "stdin=subprocess.DEVNULL, stdout=sys.stdout, stderr=sys.stderr, "
+            "close_fds=True)\n"
+            f"with open({str(bg_pid_file)!r}, 'w') as f:\n"
+            "    f.write(str(bg.pid))\n"
+            "sys.exit(0)\n"
+        )
+        try:
+            with (
+                patch.object(
+                    client, "build_ssh_argv", return_value=[sys.executable, "-c", py_bg_stdout]
+                ),
+                pytest.raises(SshError, match="timed out"),
+            ):
+                client.run_stream_stdin("ignored", lambda _fh: None, timeout=0.35)
+        finally:
+            if bg_pid_file.is_file():
+                bg_pid = int(bg_pid_file.read_text(encoding="utf-8").strip())
+                with contextlib.suppress(OSError):
+                    os.kill(bg_pid, 9)
+
+    def test_run_stdout_to_file_deadline_sigkill_stderr_cap_exact_max_bytes_and_atomic_staging(
+        self, tmp_path: Path
+    ) -> None:
+        client = GuestSshClient(
+            SshConfig(port=2253, known_hosts_file=tmp_path / "kh", multiplex=False)
+        )
+
+        # (a) Background grandchild holding stdout open after child exits 0 -> times out promptly
+        # without hanging, preserving pre-existing dest_path and cleaning up staging files.
+        existing = tmp_path / "existing.bin"
+        existing.write_bytes(b"original-content")
+        bg_pid_file = tmp_path / "out_bg_holder.pid"
+        py_bg_stdout = (
+            "import subprocess, sys\n"
+            "sys.stdout.buffer.write(b'partial')\n"
+            "sys.stdout.buffer.flush()\n"
+            "bg = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)'], "
+            "stdin=subprocess.DEVNULL, stdout=sys.stdout, stderr=sys.stderr, "
+            "close_fds=True)\n"
+            f"with open({str(bg_pid_file)!r}, 'w') as f:\n"
+            "    f.write(str(bg.pid))\n"
+            "sys.exit(0)\n"
+        )
+        t0 = time.monotonic()
+        try:
+            with (
+                patch.object(
+                    client, "build_ssh_argv", return_value=[sys.executable, "-c", py_bg_stdout]
+                ),
+                pytest.raises(SshError, match="timed out"),
+            ):
+                client.run_stdout_to_file("ignored", existing, max_bytes=4096, timeout=0.3)
+        finally:
+            if bg_pid_file.is_file():
+                bg_pid = int(bg_pid_file.read_text(encoding="utf-8").strip())
+                with contextlib.suppress(OSError):
+                    os.kill(bg_pid, 9)
+        assert time.monotonic() - t0 < 2.0
+        assert existing.read_bytes() == b"original-content"
+        assert list(tmp_path.glob(".simbox-out-*.tmp")) == []
+
+        # (b) SIGTERM-ignoring child stalling on stdout -> killed promptly via SIGKILL and reaped.
+        pid_file = tmp_path / "out_sigign.pid"
+        pid_tmp = tmp_path / "out_sigign.pid.tmp"
+        py_sigign = (
+            "import os, signal, sys, time\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "sys.stdout.buffer.write(b'hello')\n"
+            "sys.stdout.buffer.flush()\n"
+            f"with open({str(pid_tmp)!r}, 'w') as f:\n"
+            "    f.write(str(os.getpid()))\n"
+            f"os.replace({str(pid_tmp)!r}, {str(pid_file)!r})\n"
+            "time.sleep(30)\n"
+        )
+        t0 = time.monotonic()
+        with (
+            patch.object(client, "build_ssh_argv", return_value=[sys.executable, "-c", py_sigign]),
+            pytest.raises(SshError, match="timed out"),
+        ):
+            client.run_stdout_to_file("ignored", existing, max_bytes=4096, timeout=0.35)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 2.5, f"SIGTERM-ignoring stdout child took {elapsed:.2f}s to abort"
+        assert existing.read_bytes() == b"original-content"
+        assert pid_file.is_file()
+        child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        with pytest.raises(ChildProcessError):
+            os.waitpid(child_pid, os.WNOHANG)
+        with pytest.raises(ProcessLookupError):
+            os.kill(child_pid, 0)
+
+        # (c) >64 KiB stderr spam neither deadlocks (rc=0) nor exceeds the 64 KiB stderr cap (rc=1).
+        py_stderr_ok = (
+            "import sys\n"
+            "sys.stderr.buffer.write(b'E' * (256 * 1024))\n"
+            "sys.stderr.buffer.flush()\n"
+            "sys.stdout.buffer.write(b'good-payload')\n"
+            "sys.stdout.buffer.flush()\n"
+        )
+        stderr_out = tmp_path / "stderr_ok.bin"
+        with patch.object(
+            client, "build_ssh_argv", return_value=[sys.executable, "-c", py_stderr_ok]
+        ):
+            written = client.run_stdout_to_file("ignored", stderr_out, max_bytes=4096, timeout=10.0)
+        assert written == len(b"good-payload")
+        assert stderr_out.read_bytes() == b"good-payload"
+
+        py_stderr_fail = (
+            "import sys\n"
+            "sys.stderr.buffer.write(b'E' * (256 * 1024))\n"
+            "sys.stderr.buffer.flush()\n"
+            "sys.stdout.buffer.write(b'new-data')\n"
+            "sys.stdout.buffer.flush()\n"
+            "sys.exit(1)\n"
+        )
+        with (
+            patch.object(
+                client, "build_ssh_argv", return_value=[sys.executable, "-c", py_stderr_fail]
+            ),
+            pytest.raises(SshError) as exc_fail,
+        ):
+            client.run_stdout_to_file("ignored", existing, max_bytes=4096, timeout=10.0)
+        assert len(str(exc_fail.value)) <= (64 * 1024) + 256
+        assert existing.read_bytes() == b"original-content"
+
+        # (d) Small max_bytes (32) where child writes 33 bytes then stalls -> trips IMMEDIATELY!
+        py_33_stall = (
+            "import sys, time\n"
+            "sys.stdout.buffer.write(b'X' * 33)\n"
+            "sys.stdout.buffer.flush()\n"
+            "time.sleep(30)\n"
+        )
+        t0 = time.monotonic()
+        with (
+            patch.object(
+                client, "build_ssh_argv", return_value=[sys.executable, "-c", py_33_stall]
+            ),
+            pytest.raises(SshError, match="exceeded maximum size of 32 bytes"),
+        ):
+            client.run_stdout_to_file("ignored", existing, max_bytes=32, timeout=10.0)
+        assert time.monotonic() - t0 < 2.0
+        assert existing.read_bytes() == b"original-content"
+        assert list(tmp_path.glob(".simbox-out-*.tmp")) == []
+
+        # (e) Missing ssh binary also leaves existing dest untouched and cleans up temp file.
+        with (
+            patch("simbox.iphone.subprocess.Popen", side_effect=FileNotFoundError("No ssh")),
+            pytest.raises(SshError, match="Failed to run"),
+        ):
+            client.run_stdout_to_file("ignored", existing, max_bytes=4096, timeout=5.0)
+        assert existing.read_bytes() == b"original-content"
+        assert list(tmp_path.glob(".simbox-out-*.tmp")) == []
+
+        # (f) Pre-existing FIFO, symlink (valid & dangling), and directory rejected without blocking
+        # or invoking subprocess.Popen.
+        fifo_path = tmp_path / "dest.fifo"
+        os.mkfifo(fifo_path)
+        real_target = tmp_path / "real.bin"
+        real_target.write_bytes(b"real-target")
+        link_path = tmp_path / "dest-link.bin"
+        link_path.symlink_to(real_target)
+        dangling_link = tmp_path / "dest-dangling.bin"
+        dangling_link.symlink_to(tmp_path / "nonexistent-target.bin")
+        dir_dest = tmp_path / "dest-dir"
+        dir_dest.mkdir()
+
+        with patch("simbox.iphone.subprocess.Popen") as mock_popen:
+            with pytest.raises(SshError, match="not a regular file"):
+                client.run_stdout_to_file("ignored", fifo_path, max_bytes=1024, timeout=2.0)
+            with pytest.raises(SshError, match="must not be a symlink"):
+                client.run_stdout_to_file("ignored", link_path, max_bytes=1024, timeout=2.0)
+            with pytest.raises(SshError, match="must not be a symlink"):
+                client.run_stdout_to_file("ignored", dangling_link, max_bytes=1024, timeout=2.0)
+            with pytest.raises(SshError, match="not a regular file"):
+                client.run_stdout_to_file("ignored", dir_dest, max_bytes=1024, timeout=2.0)
+            mock_popen.assert_not_called()
+        assert real_target.read_bytes() == b"real-target"
+
+        # (g) Tilde expansion and missing parent directory creation work atomically.
+        py_ok = "import sys; sys.stdout.buffer.write(b'tilde-ok')"
+        with (
+            patch.dict(os.environ, {"HOME": str(tmp_path)}),
+            patch.object(client, "build_ssh_argv", return_value=[sys.executable, "-c", py_ok]),
+        ):
+            nbytes = client.run_stdout_to_file(
+                "ignored", Path("~/sub/tilde-out.bin"), max_bytes=1024, timeout=5.0
+            )
+        assert nbytes == len(b"tilde-ok")
+        assert (tmp_path / "sub" / "tilde-out.bin").read_bytes() == b"tilde-ok"
 
 
 class TestCompoundProbeFastXcodeAndDebloat:
@@ -2261,6 +2990,9 @@ class TestCompoundProbeFastXcodeAndDebloat:
             t = bin_dir / tool
             t.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
             t.chmod(0o755)
+        sudo_stub = bin_dir / "sudo"
+        sudo_stub.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        sudo_stub.chmod(0o755)
 
         with importlib.resources.as_file(resource) as script_path:
             # 1. Bash 3.2 syntax check

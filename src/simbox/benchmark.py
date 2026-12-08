@@ -588,7 +588,7 @@ def run_vm_benchmark(
         for idx in range(samples):
             t_ssh = time.perf_counter()
             try:
-                ssh_client.run("true", timeout=10.0)
+                ssh_client.run("true", timeout=10.0, retry_on_stale_mux=True)
                 ssh_samples_ms.append((time.perf_counter() - t_ssh) * 1000.0)
             except SshError as exc:
                 if idx == 0:
@@ -611,7 +611,9 @@ def run_vm_benchmark(
             if not ssh_partial_failure:
                 t_sim = time.perf_counter()
                 try:
-                    ssh_client.run("xcrun simctl list devices --json", timeout=30.0)
+                    ssh_client.run(
+                        "xcrun simctl list devices --json", timeout=30.0, retry_on_stale_mux=True
+                    )
                     simctl_list_ms = round((time.perf_counter() - t_sim) * 1000.0, 2)
                 except SshError as exc:
                     notes.append(

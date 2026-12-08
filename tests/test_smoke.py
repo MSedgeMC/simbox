@@ -6,10 +6,9 @@ import plistlib
 import random
 import struct
 import subprocess
-import time
 import zlib
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -1354,9 +1353,15 @@ class TestRunIphoneSmokeTest:
             subprocess.CompletedProcess(args=["ssh"], returncode=0, stdout="ready\n", stderr=""),
             subprocess.CompletedProcess(args=["ssh"], returncode=0, stdout="opened\n", stderr=""),
         ]
-        ssh.run_bytes.return_value = subprocess.CompletedProcess(
-            args=["ssh"], returncode=0, stdout=sample_png_bytes, stderr=b""
-        )
+
+        def fake_stdout_to_file(
+            _cmd: str, dest_path: Path, *, max_bytes: int, timeout: float = 60.0
+        ) -> int:
+            assert max_bytes == 100 * 1024 * 1024
+            dest_path.write_bytes(sample_png_bytes)
+            return len(sample_png_bytes)
+
+        ssh.run_stdout_to_file.side_effect = fake_stdout_to_file
 
         bridge = IphoneBridge(ssh)
         out_png = tmp_path / "compound-out.png"
@@ -1373,8 +1378,9 @@ class TestRunIphoneSmokeTest:
         ]
         # Probe used ONE compound SSH command instead of separate env + list_devices calls.
         assert ssh.run.call_args_list[0].args[0] == _ENV_AND_DEVICES_PROBE_CMD
+        assert ssh.run.call_args_list[0].kwargs.get("retry_on_stale_mux") is True
         assert ssh.run.call_count == 3
-        ssh.run_bytes.assert_called_once()
+        ssh.run_stdout_to_file.assert_called_once()
 
 
 class TestPngOptimizerEquivalenceAndPerformance:
@@ -1507,7 +1513,46 @@ class TestPngOptimizerEquivalenceAndPerformance:
         assert ok_a7 is False
         assert meta_a7["reason"] == "Unsupported PNG filter type 7"
 
-    def test_large_1206x2622_blank_paeth_sub_average_png_performance(self, tmp_path: Path) -> None:
+    def test_zero_length_idat_chunks_valid_and_only_empty_idat_fails_cleanly(
+        self, tmp_path: Path
+    ) -> None:
+        ihdr = struct.pack(">IIBBBBB", 2, 2, 8, 2, 0, 0, 0)
+        row0 = b"\x00" + b"\x00\x00\x00" + b"\xff\xff\xff"
+        row1 = b"\x00" + b"\x10\x20\x30" + b"\x40\x50\x60"
+        zdata = zlib.compress(row0 + row1)
+        mid = len(zdata) // 2
+
+        # (a) Valid PNG with empty IDAT chunks interspersed consecutively with non-empty IDATs.
+        interspersed = tmp_path / "empty-idat-interspersed.png"
+        interspersed.write_bytes(
+            b"\x89PNG\r\n\x1a\n"
+            + _make_png_chunk(b"IHDR", ihdr)
+            + _make_png_chunk(b"IDAT", b"")
+            + _make_png_chunk(b"IDAT", zdata[:mid])
+            + _make_png_chunk(b"IDAT", b"")
+            + _make_png_chunk(b"IDAT", zdata[mid:])
+            + _make_png_chunk(b"IDAT", b"")
+            + _make_png_chunk(b"IEND", b"")
+        )
+        ok, meta = is_png_non_blank(interspersed)
+        assert ok is True
+        assert meta["width"] == 2
+        assert meta["height"] == 2
+
+        # (b) PNG with ONLY empty IDAT chunk(s) passes chunk-completeness and fails zlib cleanly.
+        only_empty = tmp_path / "only-empty-idat.png"
+        only_empty.write_bytes(
+            b"\x89PNG\r\n\x1a\n"
+            + _make_png_chunk(b"IHDR", ihdr)
+            + _make_png_chunk(b"IDAT", b"")
+            + _make_png_chunk(b"IDAT", b"")
+            + _make_png_chunk(b"IEND", b"")
+        )
+        ok_empty, meta_empty = is_png_non_blank(only_empty)
+        assert ok_empty is False
+        assert meta_empty["reason"] == "truncated_zlib_stream"
+
+    def test_large_1206x2622_blank_paeth_sub_average_png_fast_path(self, tmp_path: Path) -> None:
         # Realistic iPhone 16 Pro / iPhone Duo resolution (1206x2622 RGBA, 12.6 MB raw).
         w, h = 1206, 2622
         stride = w * 4
@@ -1525,6 +1570,7 @@ class TestPngOptimizerEquivalenceAndPerformance:
         avg_delta = bytes((pixel[i] - (pixel[i] >> 1)) & 0xFF for i in range(4))
         avg_raw = (b"\x00" + pixel * w) + (b"\x03" + avg_delta + zero_tail) * (h - 1)
 
+        real_unfilter = smoke_mod._unfilter_scanline
         for name, raw_stream in (("paeth", paeth_raw), ("sub", sub_raw), ("avg", avg_raw)):
             png_path = tmp_path / f"blank-iphone-{name}.png"
             png_path.write_bytes(
@@ -1533,13 +1579,50 @@ class TestPngOptimizerEquivalenceAndPerformance:
                 + _make_png_chunk(b"IDAT", zlib.compress(raw_stream, level=1))
                 + _make_png_chunk(b"IEND", b"")
             )
-            t0 = time.perf_counter()
-            ok, meta = is_png_non_blank(png_path)
-            elapsed = time.perf_counter() - t0
+            unfilter_records: list[tuple[bool, bytes | None]] = []
+
+            def spy_unfilter(
+                filter_type: int,
+                raw: bytes,
+                prev: bytes,
+                bpp: int,
+                zero_row_arg: bytes,
+                *,
+                zero_tail: bytes | None = None,
+                prev_uniform_px: bytes | None = None,
+                swar_masks: tuple[int, int] | None = None,
+                _records: list[tuple[bool, bytes | None]] = unfilter_records,
+            ) -> bytes:
+                res = real_unfilter(
+                    filter_type,
+                    raw,
+                    prev,
+                    bpp,
+                    zero_row_arg,
+                    zero_tail=zero_tail,
+                    prev_uniform_px=prev_uniform_px,
+                    swar_masks=swar_masks,
+                )
+                _records.append((res is prev, prev_uniform_px))
+                return res
+
+            with (
+                patch.object(smoke_mod, "_unfilter_scanline", side_effect=spy_unfilter),
+                patch.object(
+                    smoke_mod, "_inspect_scanline", wraps=smoke_mod._inspect_scanline
+                ) as spy_inspect,
+            ):
+                ok, meta = is_png_non_blank(png_path)
             assert ok is False
             assert meta["reason"] == "blank_uniform_frame"
             assert meta["width"] == w
             assert meta["height"] == h
-            assert elapsed < 0.25, (
-                f"1206x2622 blank {name} PNG took {elapsed:.3f}s (expected <0.25s)"
-            )
+            assert len(unfilter_records) == h
+            # Rows 1..h-1 must carry prev_uniform_px populated from row 0.
+            assert all(px == pixel for _, px in unfilter_records[1:])
+            # Paeth and Average rows 1..h-1 must return the exact same object (result is prev_row)
+            # via the O(1) fast path without byte-by-byte reallocation.
+            if name in ("paeth", "avg"):
+                assert all(is_same for is_same, _ in unfilter_records[1:])
+            assert spy_inspect.call_count == 1
+            assert spy_inspect.call_args.kwargs["width"] == 1

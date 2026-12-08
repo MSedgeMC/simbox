@@ -637,7 +637,10 @@ class TestRunVmBenchmark:
 
         seen_cmds: list[str] = []
 
-        def flaky_ssh_run(cmd: str, *, timeout: float = 60.0) -> object:
+        def flaky_ssh_run(
+            cmd: str, *, timeout: float = 60.0, retry_on_stale_mux: bool = False
+        ) -> object:
+            assert retry_on_stale_mux is True
             seen_cmds.append(cmd)
             if len(seen_cmds) == 2:
                 raise SshError("connection dropped mid-benchmark")

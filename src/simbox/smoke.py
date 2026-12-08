@@ -9,11 +9,11 @@ import struct
 import tempfile
 import time
 import xml.parsers.expat
-import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypedDict
 
+from simbox._png import ADAM7_PASSES, parse_and_validate_png_file
 from simbox.errors import IphoneBridgeError, SimboxError
 from simbox.iphone import (
     IphoneBridge,
@@ -24,40 +24,12 @@ from simbox.iphone import (
 from simbox.paths import SimboxPaths
 from simbox.vm import validate_vm_name
 
-_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
-_MIN_PNG_BYTES = 67
-_MAX_PNG_FILE_BYTES = 100 * 1024 * 1024  # 100 MiB
-_MAX_PNG_PIXELS = 64_000_000  # 64 MP cap
-_MAX_DECOMPRESSED_BYTES = 256 * 1024 * 1024  # 256 MiB cap
+_ADAM7_PASSES = ADAM7_PASSES
 _MAX_UNIQUE_COLOR_WITNESSES = 256
 _MAX_INFO_PLIST_BYTES = 1024 * 1024  # 1 MiB cap for app Info.plist
 _DEFAULT_SMOKE_URL = "https://example.com"
 _DEFAULT_SETTLE_SECONDS = 2.0
 _MAX_SETTLE_SECONDS = 60.0
-
-_COLOR_TYPE_CHANNELS: dict[int, int] = {
-    0: 1,  # Grayscale
-    2: 3,  # RGB
-    3: 1,  # Indexed (PLTE)
-    4: 2,  # Grayscale + Alpha
-    6: 4,  # RGBA
-}
-_VALID_BIT_DEPTHS: dict[int, frozenset[int]] = {
-    0: frozenset({1, 2, 4, 8, 16}),
-    2: frozenset({8, 16}),
-    3: frozenset({1, 2, 4, 8}),
-    4: frozenset({8, 16}),
-    6: frozenset({8, 16}),
-}
-_ADAM7_PASSES: tuple[tuple[int, int, int, int], ...] = (
-    (0, 0, 8, 8),
-    (4, 0, 8, 8),
-    (0, 4, 4, 8),
-    (2, 0, 4, 4),
-    (0, 2, 2, 4),
-    (1, 0, 2, 2),
-    (0, 1, 1, 2),
-)
 
 
 def _has_control_chars(value: str) -> bool:
@@ -360,51 +332,6 @@ def _unfilter_scanline(
         return bytes(out)
 
     raise ValueError(f"Unsupported PNG filter type {filter_type}")
-
-
-def _png_pass_dimensions(width: int, height: int, interlace: int) -> list[tuple[int, int]]:
-    if interlace == 0:
-        return [(width, height)]
-    specs: list[tuple[int, int]] = []
-    for x0, y0, dx, dy in _ADAM7_PASSES:
-        pw = (width - x0 + dx - 1) // dx
-        ph = (height - y0 + dy - 1) // dy
-        if pw > 0 and ph > 0:
-            specs.append((pw, ph))
-    return specs
-
-
-def _read_regular_png_bytes(path: Path) -> tuple[bytes | None, dict[str, Any]]:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    try:
-        fd = os.open(path, flags)
-    except OSError as exc:
-        return None, {"reason": f"file_unreadable: {exc}"}
-
-    try:
-        fstat = os.fstat(fd)
-        if not stat.S_ISREG(fstat.st_mode):
-            return None, {"reason": "not_regular_file"}
-        file_size = int(fstat.st_size)
-        if file_size < _MIN_PNG_BYTES:
-            return None, {"reason": "file_too_small", "file_size": file_size}
-        if file_size > _MAX_PNG_FILE_BYTES:
-            return None, {"reason": "file_too_large", "file_size": file_size}
-
-        with os.fdopen(fd, "rb") as fh:
-            fd = -1
-            data = fh.read(_MAX_PNG_FILE_BYTES + 1)
-    except OSError as exc:
-        return None, {"reason": f"read_error: {exc}"}
-    finally:
-        if fd >= 0:
-            os.close(fd)
-
-    if len(data) > _MAX_PNG_FILE_BYTES:
-        return None, {"reason": "file_too_large", "file_size": len(data)}
-    if len(data) < _MIN_PNG_BYTES:
-        return None, {"reason": "file_too_small", "file_size": len(data)}
-    return data, {}
 
 
 def _inspect_scanline(
@@ -726,192 +653,20 @@ def is_png_non_blank(png_path: Path) -> tuple[bool, dict[str, Any]]:
     except IphoneBridgeError as exc:
         return False, {"reason": str(exc)}
 
-    data, read_err = _read_regular_png_bytes(clean_path)
-    if data is None:
-        return False, read_err
+    parsed, parse_err = parse_and_validate_png_file(clean_path)
+    if parsed is None:
+        return False, parse_err
 
-    if not data.startswith(_PNG_SIGNATURE):
-        return False, {"reason": "invalid_png_signature", "file_size": len(data)}
-
-    mv = memoryview(data)
-    offset = len(_PNG_SIGNATURE)
-    ihdr: tuple[int, int, int, int, int, int, int] | None = None
-    palette: list[tuple[int, int, int]] | None = None
-    seen_trns = False
-    trns_palette: bytes | None = None
-    trns_gray: int | None = None
-    trns_rgb: tuple[int, int, int] | None = None
-    idat_parts: list[memoryview] = []
-    seen_idat = False
-    idat_finished = False
-    saw_iend = False
-    chunk_index = 0
-
-    while offset < len(data):
-        if offset + 12 > len(data):
-            return False, {"reason": "truncated_chunk_header", "file_size": len(data)}
-        chunk_len = struct.unpack_from(">I", mv, offset)[0]
-        chunk_type = data[offset + 4 : offset + 8]
-        data_start = offset + 8
-        data_end = data_start + chunk_len
-        crc_end = data_end + 4
-        if crc_end > len(data):
-            return False, {"reason": "truncated_chunk_data", "file_size": len(data)}
-
-        expected_crc = struct.unpack_from(">I", mv, data_end)[0]
-        actual_crc = zlib.crc32(mv[offset + 4 : data_end]) & 0xFFFFFFFF
-        if actual_crc != expected_crc:
-            return False, {"reason": "invalid_chunk_crc", "file_size": len(data)}
-
-        if not all((65 <= b <= 90) or (97 <= b <= 122) for b in chunk_type):
-            return False, {"reason": "invalid_chunk_type", "file_size": len(data)}
-
-        if chunk_index == 0:
-            if chunk_type != b"IHDR" or chunk_len != 13:
-                return False, {"reason": "missing_or_invalid_ihdr", "file_size": len(data)}
-            ihdr = struct.unpack_from(">IIBBBBB", mv, data_start)
-        elif chunk_type == b"IHDR":
-            return False, {"reason": "duplicate_ihdr", "file_size": len(data)}
-        elif chunk_type == b"PLTE":
-            if seen_idat or seen_trns:
-                return False, {"reason": "invalid_plte_order", "file_size": len(data)}
-            if palette is not None:
-                return False, {"reason": "duplicate_plte", "file_size": len(data)}
-            if ihdr is not None and ihdr[3] in (0, 4):
-                return False, {"reason": "invalid_plte_for_color_type", "file_size": len(data)}
-            if chunk_len < 3 or chunk_len > 768 or chunk_len % 3 != 0:
-                return False, {"reason": "invalid_plte_length", "file_size": len(data)}
-            chunk_payload = data[data_start:data_end]
-            palette = [
-                (chunk_payload[i], chunk_payload[i + 1], chunk_payload[i + 2])
-                for i in range(0, chunk_len, 3)
-            ]
-        elif chunk_type == b"tRNS":
-            if seen_idat:
-                return False, {"reason": "invalid_trns_order", "file_size": len(data)}
-            if seen_trns:
-                return False, {"reason": "duplicate_trns", "file_size": len(data)}
-            seen_trns = True
-            assert ihdr is not None
-            bd = ihdr[2]
-            ct = ihdr[3]
-            max_trns_sample = (1 << bd) - 1 if bd in (1, 2, 4, 8, 16) else None
-            if ct == 0:
-                if chunk_len != 2:
-                    return False, {"reason": "invalid_trns_length", "file_size": len(data)}
-                trns_gray = struct.unpack_from(">H", mv, data_start)[0]
-                if max_trns_sample is not None and trns_gray > max_trns_sample:
-                    return False, {"reason": "invalid_trns_value", "file_size": len(data)}
-            elif ct == 2:
-                if chunk_len != 6:
-                    return False, {"reason": "invalid_trns_length", "file_size": len(data)}
-                trns_rgb = struct.unpack_from(">HHH", mv, data_start)
-                if max_trns_sample is not None and any(v > max_trns_sample for v in trns_rgb):
-                    return False, {"reason": "invalid_trns_value", "file_size": len(data)}
-            elif ct == 3:
-                if palette is None:
-                    return False, {"reason": "invalid_trns_order", "file_size": len(data)}
-                if chunk_len == 0 or chunk_len > len(palette):
-                    return False, {"reason": "invalid_trns_length", "file_size": len(data)}
-                trns_palette = data[data_start:data_end]
-            else:
-                return False, {"reason": "invalid_trns_for_color_type", "file_size": len(data)}
-        elif chunk_type == b"IDAT":
-            if idat_finished:
-                return False, {"reason": "non_consecutive_idat", "file_size": len(data)}
-            seen_idat = True
-            idat_parts.append(mv[data_start:data_end])
-        elif chunk_type == b"IEND":
-            if chunk_len != 0:
-                return False, {"reason": "invalid_iend_length", "file_size": len(data)}
-            if crc_end != len(data):
-                return False, {"reason": "trailing_data_after_iend", "file_size": len(data)}
-            saw_iend = True
-            offset = crc_end
-            break
-        else:
-            if (chunk_type[0] & 0x20) == 0:
-                chunk_name = chunk_type.decode("ascii", errors="replace")
-                return False, {
-                    "reason": f"unknown_critical_chunk:{chunk_name}",
-                    "file_size": len(data),
-                }
-            if seen_idat:
-                idat_finished = True
-
-        offset = crc_end
-        chunk_index += 1
-
-    if ihdr is None or not idat_parts or not saw_iend:
-        return False, {"reason": "incomplete_png_chunks", "file_size": len(data)}
-
-    width, height, bit_depth, color_type, compression, filter_method, interlace = ihdr
-    channels = _COLOR_TYPE_CHANNELS.get(color_type)
-    valid_depths = _VALID_BIT_DEPTHS.get(color_type)
-    if (
-        width <= 0
-        or height <= 0
-        or width * height > _MAX_PNG_PIXELS
-        or channels is None
-        or valid_depths is None
-        or bit_depth not in valid_depths
-        or compression != 0
-        or filter_method != 0
-        or interlace not in (0, 1)
-    ):
-        return False, {
-            "reason": "invalid_ihdr_metadata",
-            "width": width,
-            "height": height,
-            "bit_depth": bit_depth,
-            "color_type": color_type,
-            "file_size": len(data),
-        }
-
-    meta: dict[str, Any] = {
-        "width": width,
-        "height": height,
-        "bit_depth": bit_depth,
-        "color_type": color_type,
-        "interlace": interlace,
-        "file_size": len(data),
-    }
-
-    if color_type == 3:
-        if palette is None:
-            return False, {**meta, "reason": "missing_plte"}
-        if len(palette) > (1 << bit_depth):
-            return False, {**meta, "reason": "invalid_plte_length"}
-
-    passes = _png_pass_dimensions(width, height, interlace)
-    expected_raw_bytes = 0
-    for pw, ph in passes:
-        stride = (pw * channels * bit_depth + 7) // 8
-        expected_raw_bytes += ph * (1 + stride)
-
-    if expected_raw_bytes <= 0 or expected_raw_bytes > _MAX_DECOMPRESSED_BYTES:
-        return False, {**meta, "reason": "decompressed_size_exceeded"}
-
-    compressed: bytes | memoryview = idat_parts[0] if len(idat_parts) == 1 else b"".join(idat_parts)
-    try:
-        decomp = zlib.decompressobj()
-        raw_pixels = decomp.decompress(compressed, expected_raw_bytes + 1)
-        if len(raw_pixels) > expected_raw_bytes or decomp.unconsumed_tail:
-            return False, {**meta, "reason": "decompressed_size_exceeded"}
-        if not decomp.eof:
-            tail = decomp.flush()
-            if not decomp.eof:
-                return False, {**meta, "reason": "truncated_zlib_stream"}
-            if len(raw_pixels) + len(tail) > expected_raw_bytes:
-                return False, {**meta, "reason": "decompressed_size_exceeded"}
-            raw_pixels += tail
-        if decomp.unused_data:
-            return False, {**meta, "reason": "trailing_zlib_data"}
-    except zlib.error as exc:
-        return False, {**meta, "reason": f"zlib_error: {exc}"}
-
-    if len(raw_pixels) != expected_raw_bytes:
-        return False, {**meta, "reason": "unexpected_pixel_byte_count"}
+    bit_depth = parsed.bit_depth
+    color_type = parsed.color_type
+    channels = parsed.channels
+    palette = parsed.palette
+    trns_palette = parsed.trns_palette
+    trns_gray = parsed.trns_gray
+    trns_rgb = parsed.trns_rgb
+    passes = parsed.passes
+    raw_pixels = parsed.raw_pixels
+    meta = dict(parsed.meta)
 
     bpp = max(1, (channels * bit_depth + 7) // 8)
     max_sample = 65535 if bit_depth == 16 else 255
@@ -922,10 +677,8 @@ def is_png_non_blank(png_path: Path) -> tuple[bool, dict[str, Any]]:
     max_val = 0
     min_alpha = max_sample
     max_alpha = 0
-    raw_mv = memoryview(raw_pixels)
     cursor = 0
     early_exited = False
-    valid_filter_bytes = b"\x00\x01\x02\x03\x04"
 
     for pw, ph in passes:
         stride = (pw * channels * bit_depth + 7) // 8
@@ -933,9 +686,6 @@ def is_png_non_blank(png_path: Path) -> tuple[bool, dict[str, Any]]:
         pass_end = cursor + ph * row_step
 
         if early_exited:
-            bad_filters = bytes(raw_mv[cursor:pass_end:row_step]).lstrip(valid_filter_bytes)
-            if bad_filters:
-                return False, {**meta, "reason": f"Unsupported PNG filter type {bad_filters[0]}"}
             cursor = pass_end
             continue
 
@@ -954,12 +704,6 @@ def is_png_non_blank(png_path: Path) -> tuple[bool, dict[str, Any]]:
                 cur_spread = max(max(0, max_val - min_val), max(0, max_alpha - min_alpha))
                 if cur_spread >= early_exit_spread:
                     early_exited = True
-                    bad_filters = bytes(raw_mv[cursor:pass_end:row_step]).lstrip(valid_filter_bytes)
-                    if bad_filters:
-                        return False, {
-                            **meta,
-                            "reason": f"Unsupported PNG filter type {bad_filters[0]}",
-                        }
                     cursor = pass_end
                     break
 
