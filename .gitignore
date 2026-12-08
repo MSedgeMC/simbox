@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.venv/
+dist/
+build/
+
+# Local VM images, downloads, runtime artifacts (never commit!)
+*.qcow2
+*.img
+*.raw
+*.ipsw
+*.dmg
+*.xip
+*.tar.gz
+*.tar.zst
+*.zip
+*.iso
+*.rom
+*.cpio
+*.log
+.simbox/
+runtime/
+downloads/
+snapshots/
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/
+*.swp
