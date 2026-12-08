@@ -83,3 +83,19 @@ class SubprocessError(SimboxError):
         self.returncode = returncode
         self.stdout = stdout
         self.stderr = stderr
+
+
+class QmpError(SimboxError):
+    """Raised when QEMU Machine Protocol (QMP) discovery, framing, or commands fail."""
+
+
+class VmError(SimboxError):
+    """Raised when VM lifecycle, validation, state persistence, or snapshot operations fail."""
+
+
+class SshError(SimboxError):
+    """Raised when SSH/SCP configuration, connectivity, or remote commands fail."""
+
+
+class IphoneBridgeError(SimboxError):
+    """Raised when macOS guest iOS Simulator (simctl) bridge operations fail."""

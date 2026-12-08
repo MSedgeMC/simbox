@@ -4,6 +4,7 @@
 Build a fast, reliable, end-to-end testable Virtual iPhone & macOS 27 Simulator engine on Linux (`x86_64` AMD Ryzen + Radeon Vega + Linux 7.2+ + `/dev/kvm` + `/dev/udmabuf`) powered by `reims-vgpu`, QEMU, Ambrosia, custom driver overlays, live snapshots, and SSH/`simctl` automation.
 
 ## Stack & Code Quality
+- **Mandatory pre-read:** Before writing or modifying any code, read [COMMON_ISSUES.md](COMMON_ISSUES.md) and ensure none of those past review/CodeRabbit findings are repeated.
 - **Python 3.14+** (`src/simbox/` package layout, `pyproject.toml`, stdlib-first with zero unnecessary heavy dependencies).
 - **Strict typing** (full type annotations, `from __future__ import annotations`, dataclasses/TypedDicts/Enums).
 - **Testing & Linting:** Every PR MUST pass `ruff check .`, `ruff format --check .`, and `pytest -v`.
