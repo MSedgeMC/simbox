@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import importlib.resources
 import json
 import sys
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from pathlib import Path
 from typing import Any
 
 from simbox import __version__
@@ -16,13 +19,27 @@ from simbox.engine import (
     install_engine_from_source,
     install_prebuilt_engine,
 )
-from simbox.errors import SimboxError
+from simbox.errors import SimboxError, SshError, VmError
+from simbox.iphone import (
+    GuestEnvironmentInfo,
+    GuestSshClient,
+    IphoneBridge,
+    SimulatorDevice,
+    SshConfig,
+    render_ssh_config_entry,
+)
 from simbox.paths import SimboxPaths
 from simbox.profiles import VmProfile, get_profile, list_profiles
+from simbox.vm import VmManager, get_vm_record, parse_snapshot_list, validate_vm_name
 
 
 def _print_json(payload: Any) -> None:
     print(json.dumps(payload, indent=2, sort_keys=True))
+
+
+def _print_output(text: str) -> None:
+    if text:
+        print(text, end="" if text.endswith("\n") else "\n")
 
 
 def _format_profile_table(profiles: Sequence[VmProfile]) -> str:
@@ -107,6 +124,329 @@ def _format_lib_checks(results: Sequence[LibCheckResult]) -> str:
     return "\n".join(lines)
 
 
+def _format_vm_list(vms: Sequence[dict[str, Any]]) -> str:
+    if not vms:
+        return "No VMs found."
+    lines = [
+        f"{'NAME':<20} {'STATE':<10} {'PROFILE':<20} {'ARCH':<8} {'SSH PORT':<10} SOURCE",
+        "-" * 82,
+    ]
+    for vm in vms:
+        if not vm.get("present_in_reims", True):
+            state = "missing"
+            source = "simbox-only"
+        else:
+            raw_state = vm.get("state")
+            if isinstance(raw_state, str) and raw_state.strip():
+                state = raw_state.strip()
+            else:
+                state = "running" if vm.get("running") else "stopped"
+            source = "simbox+reims" if vm.get("registered") else "reims-only"
+        profile = str(vm.get("profile") or "-")
+        arch = str(vm.get("arch") or "-")
+        ssh_port = str(vm.get("ssh_port") or "-")
+        lines.append(
+            f"{vm['name']!s:<20} {state:<10} {profile:<20} {arch:<8} {ssh_port:<10} {source}"
+        )
+    return "\n".join(lines)
+
+
+def _format_guest_env(env: GuestEnvironmentInfo) -> str:
+    runtimes_str = ", ".join(env.runtimes) if env.runtimes else "none"
+    lines = [
+        (
+            f"macOS Guest:  {env.macos_version or '-'} "
+            f"(build {env.macos_build or '-'}) [{env.arch or '-'}]"
+        ),
+        f"Xcode:        {env.xcode_version or 'not installed'}",
+        f"simctl:       {'available' if env.simctl_available else 'unavailable'}",
+        f"Runtimes:     {runtimes_str}",
+    ]
+    return "\n".join(lines)
+
+
+def _format_simulator_list(devices: Sequence[SimulatorDevice]) -> str:
+    if not devices:
+        return "No iOS Simulator devices found."
+    lines = [
+        f"{'NAME':<24} {'STATE':<10} {'AVAIL':<6} {'UDID':<38} RUNTIME",
+        "-" * 100,
+    ]
+    for dev in devices:
+        avail = "yes" if dev.is_available else "no"
+        lines.append(f"{dev.name:<24} {dev.state:<10} {avail:<6} {dev.udid:<38} {dev.runtime}")
+    return "\n".join(lines)
+
+
+def _add_ssh_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--user", default=None, help="Guest SSH username (default from VM state).")
+    parser.add_argument("--port", type=int, default=None, help="Guest SSH forwarded port.")
+    parser.add_argument("--identity", default=None, help="Path to SSH private key file.")
+
+
+def _optional_cli_path(
+    raw: str | None,
+    flag: str,
+    *,
+    err_cls: type[SimboxError] = VmError,
+) -> Path | None:
+    if raw is None:
+        return None
+    if not raw or not raw.strip():
+        raise err_cls(f"Invalid {flag} path: cannot be empty")
+    return Path(raw)
+
+
+def _require_cli_path(
+    raw: str,
+    flag: str,
+    *,
+    err_cls: type[SimboxError] = SimboxError,
+) -> Path:
+    if not raw or not raw.strip():
+        raise err_cls(f"Invalid {flag} path: cannot be empty")
+    return Path(raw)
+
+
+def _build_ssh_config(
+    paths: SimboxPaths,
+    vm_name: str,
+    args: argparse.Namespace,
+) -> SshConfig:
+    clean_name = validate_vm_name(vm_name)
+    record = get_vm_record(paths, clean_name)
+    user = args.user if args.user is not None else (record.ssh_user if record else "simbox")
+    port = args.port if args.port is not None else (record.ssh_port if record else 2222)
+    identity = _optional_cli_path(args.identity, "--identity", err_cls=SshError)
+    return SshConfig(
+        host="127.0.0.1",
+        port=port,
+        user=user,
+        identity_file=identity,
+        known_hosts_file=paths.home / "known_hosts",
+    )
+
+
+@contextlib.contextmanager
+def _resolve_guest_script(script_name: str, paths: SimboxPaths) -> Iterator[Path]:
+    override = paths.home / "guest" / script_name
+    if override.is_file():
+        yield override
+        return
+    resource = importlib.resources.files("simbox.guest").joinpath(script_name)
+    if not resource.is_file():
+        raise SimboxError(
+            f"Guest script {script_name!r} not found",
+            hint=f"Reinstall simbox or provide an override at {override}.",
+        )
+    with importlib.resources.as_file(resource) as resolved:
+        yield resolved
+
+
+def _register_vm_parsers(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    vm_parser = subparsers.add_parser("vm", help="Create and control macOS VMs.")
+    vm_sub = vm_parser.add_subparsers(dest="vm_cmd", required=True)
+
+    vm_list = vm_sub.add_parser("list", help="List VMs and simbox metadata.")
+    vm_list.add_argument("--json", action="store_true", help="Output JSON.")
+
+    vm_show = vm_sub.add_parser("show", help="Show a VM's settings and state.")
+    vm_show.add_argument("name", help="VM name.")
+
+    vm_create = vm_sub.add_parser("create", help="Create and register a macOS VM.")
+    vm_create.add_argument("name", help="VM name.")
+    vm_create.add_argument("--profile", required=True, help="Built-in VM profile name.")
+    vm_create.add_argument("--ipsw", default=None, help="IPSW path or 'latest' (ARM64 profiles).")
+    vm_create.add_argument("--macos", default=None, help="macOS version/name (x86_64 profiles).")
+    vm_create.add_argument("--disk", default=None, help="Existing disk image path.")
+    vm_create.add_argument("--opencore", default=None, help="Custom OpenCore image path (x86_64).")
+    vm_create.add_argument("--offline", action="store_true", help="Use offline macOS installer.")
+    vm_create.add_argument(
+        "--no-network",
+        action="store_true",
+        help="Create VM with networking disabled (--network false).",
+    )
+    vm_create.add_argument("--cpus", type=int, default=None, help="Override vCPU count.")
+    vm_create.add_argument("--memory", type=int, default=None, help="Override RAM in GiB.")
+    vm_create.add_argument("--resolution", default=None, help="Override display WxH resolution.")
+    vm_create.add_argument(
+        "--ssh-port",
+        type=int,
+        default=None,
+        help="Override host SSH port forwarded to guest port 22.",
+    )
+    vm_create.add_argument(
+        "--ssh-user",
+        default="simbox",
+        help="Guest SSH username to record in simbox state (default: simbox).",
+    )
+    vm_create.add_argument(
+        "--start",
+        action="store_true",
+        help="Start VM immediately after create.",
+    )
+    vm_create.add_argument("--json", action="store_true", help="Output JSON.")
+
+    vm_start = vm_sub.add_parser("start", help="Start a VM.")
+    vm_start.add_argument("name", help="VM name.")
+    vm_start.add_argument("--headless", action="store_true", help="Start without display window.")
+
+    vm_stop = vm_sub.add_parser("stop", help="Stop or power off a VM.")
+    vm_stop.add_argument("name", help="VM name.")
+    vm_stop.add_argument("--force", action="store_true", help="Power off immediately.")
+    vm_stop.add_argument("--timeout", type=int, default=None, help="Graceful shutdown timeout (s).")
+
+    vm_resume = vm_sub.add_parser("resume", help="Resume a VM via reims-ctl.")
+    vm_resume.add_argument("name", help="VM name.")
+
+    vm_pause = vm_sub.add_parser("pause", help="Pause a running VM via QMP (0%% host CPU).")
+    vm_pause.add_argument("name", help="VM name.")
+    vm_pause.add_argument("--json", action="store_true", help="Output JSON.")
+
+    vm_unpause = vm_sub.add_parser("unpause", help="Resume a QMP-paused VM via QMP.")
+    vm_unpause.add_argument("name", help="VM name.")
+    vm_unpause.add_argument("--json", action="store_true", help="Output JSON.")
+
+    vm_screendump = vm_sub.add_parser("screendump", help="Capture VM framebuffer via QMP.")
+    vm_screendump.add_argument("name", help="VM name.")
+    vm_screendump.add_argument("--out", required=True, help="Output image file path.")
+    vm_screendump.add_argument(
+        "--format",
+        choices=("png", "ppm"),
+        default="png",
+        help="Image format (default: png).",
+    )
+    vm_screendump.add_argument("--json", action="store_true", help="Output JSON.")
+
+    vm_delete = vm_sub.add_parser("delete", help="Delete a VM and unregister it from simbox.")
+    vm_delete.add_argument("name", help="VM name.")
+    vm_delete.add_argument(
+        "--keep-files",
+        action="store_true",
+        help="Keep the VM directory on disk.",
+    )
+
+    vm_eject = vm_sub.add_parser("eject", help="Eject installer media from a VM.")
+    vm_eject.add_argument("name", help="VM name.")
+
+    vm_command = vm_sub.add_parser("command", help="Print or export the VM's QEMU launch script.")
+    vm_command.add_argument("name", help="VM name.")
+    vm_command.add_argument("--output", default=None, help="Write executable script to path.")
+
+    vm_finish_eacs = vm_sub.add_parser(
+        "finish-eacs",
+        help="Run reims-restore finish-eacs after ARM64 macOS 27 first boot.",
+    )
+    vm_finish_eacs.add_argument("name", help="VM name.")
+    vm_finish_eacs.add_argument("--json", action="store_true", help="Output JSON.")
+
+    vm_debloat = vm_sub.add_parser(
+        "debloat",
+        help="Run packaged debloat-macos.sh inside the VM over SSH.",
+    )
+    vm_debloat.add_argument("name", help="VM name.")
+    _add_ssh_options(vm_debloat)
+
+    vm_bootstrap = vm_sub.add_parser(
+        "bootstrap",
+        help="Run packaged bootstrap-simulator.sh inside the VM over SSH.",
+    )
+    vm_bootstrap.add_argument("name", help="VM name.")
+    vm_bootstrap.add_argument("--boot", action="store_true", help="Boot the default simulator.")
+    _add_ssh_options(vm_bootstrap)
+
+
+def _register_snapshot_parsers(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
+) -> None:
+    snap_parser = subparsers.add_parser("snapshot", help="Manage VM disk/firmware snapshots.")
+    snap_sub = snap_parser.add_subparsers(dest="snapshot_cmd", required=True)
+
+    snap_list = snap_sub.add_parser("list", help="List snapshots for a VM.")
+    snap_list.add_argument("name", help="VM name.")
+    snap_list.add_argument("--json", action="store_true", help="Output JSON.")
+
+    snap_take = snap_sub.add_parser("take", help="Take a named snapshot of a shut-down VM.")
+    snap_take.add_argument("name", help="VM name.")
+    snap_take.add_argument("snapshot", help="Snapshot name.")
+
+    snap_restore = snap_sub.add_parser("restore", help="Restore a shut-down VM to a snapshot.")
+    snap_restore.add_argument("name", help="VM name.")
+    snap_restore.add_argument("snapshot", help="Snapshot name.")
+
+    snap_delete = snap_sub.add_parser("delete", help="Delete a snapshot.")
+    snap_delete.add_argument("name", help="VM name.")
+    snap_delete.add_argument("snapshot", help="Snapshot name.")
+
+
+def _register_iphone_parsers(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
+) -> None:
+    iphone_parser = subparsers.add_parser(
+        "iphone",
+        help="Control Virtual iPhone (iOS Simulator) inside a macOS VM over SSH.",
+    )
+    iphone_sub = iphone_parser.add_subparsers(dest="iphone_cmd", required=True)
+
+    iphone_status = iphone_sub.add_parser("status", help="Inspect guest macOS/Xcode/simctl.")
+    iphone_status.add_argument("name", help="VM name.")
+    _add_ssh_options(iphone_status)
+    iphone_status.add_argument("--json", action="store_true", help="Output JSON.")
+
+    iphone_list = iphone_sub.add_parser("list", help="List iOS Simulators on the guest.")
+    iphone_list.add_argument("name", help="VM name.")
+    _add_ssh_options(iphone_list)
+    iphone_list.add_argument("--json", action="store_true", help="Output JSON.")
+
+    iphone_boot = iphone_sub.add_parser("boot", help="Boot an iOS Simulator.")
+    iphone_boot.add_argument("name", help="VM name.")
+    iphone_boot.add_argument("device", help="Simulator UDID or exact device name.")
+    _add_ssh_options(iphone_boot)
+
+    iphone_shutdown = iphone_sub.add_parser("shutdown", help="Shut down an iOS Simulator.")
+    iphone_shutdown.add_argument("name", help="VM name.")
+    iphone_shutdown.add_argument("device", help="Simulator UDID, 'booted', or device name.")
+    _add_ssh_options(iphone_shutdown)
+
+    iphone_install = iphone_sub.add_parser(
+        "install",
+        help="Install a simulator-built .app bundle directory on simulator.",
+    )
+    iphone_install.add_argument("name", help="VM name.")
+    iphone_install.add_argument("device", help="Simulator UDID, 'booted', or device name.")
+    iphone_install.add_argument("app_path", help="Local path to simulator-built .app directory.")
+    _add_ssh_options(iphone_install)
+
+    iphone_launch = iphone_sub.add_parser("launch", help="Launch an installed app by bundle ID.")
+    iphone_launch.add_argument("name", help="VM name.")
+    iphone_launch.add_argument("device", help="Simulator UDID, 'booted', or device name.")
+    iphone_launch.add_argument("bundle_id", help="App bundle identifier.")
+    _add_ssh_options(iphone_launch)
+
+    iphone_open_url = iphone_sub.add_parser("open-url", help="Open a URL/deep link on simulator.")
+    iphone_open_url.add_argument("name", help="VM name.")
+    iphone_open_url.add_argument("device", help="Simulator UDID, 'booted', or device name.")
+    iphone_open_url.add_argument("url", help="URL or custom scheme deep link.")
+    _add_ssh_options(iphone_open_url)
+
+    iphone_screenshot = iphone_sub.add_parser(
+        "screenshot",
+        help="Capture an iOS Simulator screenshot to a local file.",
+    )
+    iphone_screenshot.add_argument("name", help="VM name.")
+    iphone_screenshot.add_argument("device", help="Simulator UDID, 'booted', or device name.")
+    iphone_screenshot.add_argument("--out", required=True, help="Local output PNG path.")
+    _add_ssh_options(iphone_screenshot)
+    iphone_screenshot.add_argument("--json", action="store_true", help="Output JSON.")
+
+    iphone_ssh_config = iphone_sub.add_parser(
+        "ssh-config",
+        help="Print a ~/.ssh/config stanza for this VM (T3 Code SSH host compatible).",
+    )
+    iphone_ssh_config.add_argument("name", help="VM name.")
+    _add_ssh_options(iphone_ssh_config)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="simbox",
@@ -177,7 +517,209 @@ def build_parser() -> argparse.ArgumentParser:
     )
     engine_libs.add_argument("--json", action="store_true", help="Output JSON.")
 
+    _register_vm_parsers(subparsers)
+    _register_snapshot_parsers(subparsers)
+    _register_iphone_parsers(subparsers)
+
     return parser
+
+
+def _handle_vm_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
+    mgr = VmManager(paths)
+
+    if args.vm_cmd == "list":
+        vms = mgr.list_vms()
+        if args.json:
+            _print_json(vms)
+        else:
+            print(_format_vm_list(vms))
+        return 0
+
+    if args.vm_cmd == "show":
+        _print_output(mgr.show_vm(args.name))
+        return 0
+
+    if args.vm_cmd == "create":
+        record = mgr.create_vm(
+            args.name,
+            args.profile,
+            ipsw=args.ipsw,
+            macos=args.macos,
+            disk=_optional_cli_path(args.disk, "--disk"),
+            opencore=_optional_cli_path(args.opencore, "--opencore"),
+            offline=args.offline,
+            network=not args.no_network,
+            cpus=args.cpus,
+            memory_gb=args.memory,
+            resolution=args.resolution,
+            ssh_port=args.ssh_port,
+            ssh_user=args.ssh_user,
+            start=args.start,
+        )
+        if args.json:
+            _print_json(record.to_dict())
+        else:
+            print(
+                f"Created VM '{record.name}' (profile={record.profile}, "
+                f"arch={record.arch}, ssh=127.0.0.1:{record.ssh_port})"
+            )
+        return 0
+
+    if args.vm_cmd == "start":
+        _print_output(mgr.start_vm(args.name, headless=args.headless))
+        return 0
+
+    if args.vm_cmd == "stop":
+        _print_output(mgr.stop_vm(args.name, force=args.force, timeout=args.timeout))
+        return 0
+
+    if args.vm_cmd == "resume":
+        _print_output(mgr.resume_vm(args.name))
+        return 0
+
+    if args.vm_cmd == "pause":
+        status = mgr.pause_vm_qmp(args.name)
+        if args.json:
+            _print_json(status)
+        else:
+            print(f"Paused VM '{args.name}' via QMP (status={status.get('status', 'paused')})")
+        return 0
+
+    if args.vm_cmd == "unpause":
+        status = mgr.resume_vm_qmp(args.name)
+        if args.json:
+            _print_json(status)
+        else:
+            print(f"Resumed VM '{args.name}' via QMP (status={status.get('status', 'running')})")
+        return 0
+
+    if args.vm_cmd == "screendump":
+        saved = mgr.screendump_vm(args.name, _require_cli_path(args.out, "--out"), fmt=args.format)
+        if args.json:
+            _print_json({"ok": True, "path": str(saved), "format": args.format})
+        else:
+            print(f"Saved screendump to {saved}")
+        return 0
+
+    if args.vm_cmd == "delete":
+        _print_output(mgr.delete_vm(args.name, keep_files=args.keep_files))
+        return 0
+
+    if args.vm_cmd == "eject":
+        _print_output(mgr.eject_installer(args.name))
+        return 0
+
+    if args.vm_cmd == "command":
+        out = _optional_cli_path(args.output, "--output")
+        _print_output(mgr.dump_command(args.name, output=out))
+        return 0
+
+    if args.vm_cmd == "finish-eacs":
+        result = mgr.finish_eacs(args.name)
+        if args.json:
+            _print_json(result.to_dict())
+        else:
+            _print_output(result.message)
+        return 0
+
+    if args.vm_cmd == "debloat":
+        ssh_cfg = _build_ssh_config(paths, args.name, args)
+        bridge = IphoneBridge(GuestSshClient(ssh_cfg))
+        with _resolve_guest_script("debloat-macos.sh", paths) as script:
+            _print_output(bridge.run_guest_script(script))
+        return 0
+
+    if args.vm_cmd == "bootstrap":
+        ssh_cfg = _build_ssh_config(paths, args.name, args)
+        script_args = ["--boot"] if args.boot else []
+        bridge = IphoneBridge(GuestSshClient(ssh_cfg))
+        with _resolve_guest_script("bootstrap-simulator.sh", paths) as script:
+            _print_output(bridge.run_guest_script(script, args=script_args))
+        return 0
+
+    raise SimboxError(f"Unhandled vm subcommand: {args.vm_cmd!r}")
+
+
+def _handle_snapshot_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
+    mgr = VmManager(paths)
+
+    if args.snapshot_cmd == "list":
+        raw = mgr.snapshot_list(args.name)
+        if args.json:
+            _print_json([snap.to_dict() for snap in parse_snapshot_list(raw)])
+        else:
+            _print_output(raw)
+        return 0
+
+    if args.snapshot_cmd == "take":
+        _print_output(mgr.snapshot_take(args.name, args.snapshot))
+        return 0
+
+    if args.snapshot_cmd == "restore":
+        _print_output(mgr.snapshot_restore(args.name, args.snapshot))
+        return 0
+
+    if args.snapshot_cmd == "delete":
+        _print_output(mgr.snapshot_delete(args.name, args.snapshot))
+        return 0
+
+    raise SimboxError(f"Unhandled snapshot subcommand: {args.snapshot_cmd!r}")
+
+
+def _handle_iphone_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
+    ssh_cfg = _build_ssh_config(paths, args.name, args)
+
+    if args.iphone_cmd == "ssh-config":
+        _print_output(render_ssh_config_entry(args.name, ssh_cfg))
+        return 0
+
+    bridge = IphoneBridge(GuestSshClient(ssh_cfg))
+
+    if args.iphone_cmd == "status":
+        env = bridge.check_environment()
+        if args.json:
+            _print_json(env.to_dict())
+        else:
+            print(_format_guest_env(env))
+        return 0
+
+    if args.iphone_cmd == "list":
+        devices = bridge.list_devices()
+        if args.json:
+            _print_json([dev.to_dict() for dev in devices])
+        else:
+            print(_format_simulator_list(devices))
+        return 0
+
+    if args.iphone_cmd == "boot":
+        _print_output(bridge.boot(args.device))
+        return 0
+
+    if args.iphone_cmd == "shutdown":
+        _print_output(bridge.shutdown(args.device))
+        return 0
+
+    if args.iphone_cmd == "install":
+        _print_output(bridge.install_app(args.device, _require_cli_path(args.app_path, "app_path")))
+        return 0
+
+    if args.iphone_cmd == "launch":
+        _print_output(bridge.launch_app(args.device, args.bundle_id))
+        return 0
+
+    if args.iphone_cmd == "open-url":
+        _print_output(bridge.open_url(args.device, args.url))
+        return 0
+
+    if args.iphone_cmd == "screenshot":
+        saved = bridge.screenshot(args.device, _require_cli_path(args.out, "--out"))
+        if args.json:
+            _print_json({"ok": True, "path": str(saved)})
+        else:
+            print(f"Saved iOS Simulator screenshot to {saved}")
+        return 0
+
+    raise SimboxError(f"Unhandled iphone subcommand: {args.iphone_cmd!r}")
 
 
 def _handle_command(args: argparse.Namespace) -> int:
@@ -279,6 +821,15 @@ def _handle_command(args: argparse.Namespace) -> int:
             else:
                 print(_format_lib_checks(results))
             return 0 if overall_ok else 1
+
+    if args.command == "vm":
+        return _handle_vm_command(paths, args)
+
+    if args.command == "snapshot":
+        return _handle_snapshot_command(paths, args)
+
+    if args.command == "iphone":
+        return _handle_iphone_command(paths, args)
 
     raise SimboxError(f"Unhandled command: {args.command!r}")
 

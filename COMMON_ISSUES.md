@@ -1,0 +1,73 @@
+# Common Review Issues & Engineering Guardrails
+
+This file records every recurring or notable finding caught by **Gemini 4 Neon (XHigh)** reviews and **CodeRabbit** across `simbox` PRs. **Every agent implementing or modifying code in `simbox` MUST read this file before writing code and verify none of these patterns are reintroduced.**
+
+---
+
+## 1. Subprocess, CLI & Option-Injection Safety
+- **Always validate user- or config-supplied positional args before invoking `git`, `ssh`, `scp`, `reims-ctl`, etc.:**
+  - Reject leading `-`, NUL/whitespace/control characters, `..`, `//`, and shell metacharacters.
+  - Always pass `--` before positional operands (`git fetch --depth 1 origin -- <ref>`, `ssh ... -- user@host cmd`, `scp ... -- src dst`).
+- **Always check binary existence (`shutil.which("git")`, `shutil.which("bash")`, etc.)** before executing subprocesses so missing binaries produce structured `SimboxError` messages with hints rather than `FileNotFoundError`.
+- **Always force `LC_ALL=C` in subprocess `env`** whenever parsing human-readable tool output (`ldd`, `ldconfig`, `vulkaninfo`, `reims-ctl`, etc.), and always check `proc.returncode` before trusting stdout.
+- **Reject conflicting or empty CLI flags explicitly** with `SimboxError` (e.g., `"master" if args.ref is None else args.ref` instead of `args.ref or "master"` so `--ref ""` is caught, not silently defaulted).
+
+## 2. Error Translation & `--json` Output Discipline
+- **Never let raw `OSError`, `PermissionError`, `UnicodeDecodeError`, or `http.client.HTTPException` escape CLI commands as raw Python tracebacks:**
+  - Translate expected filesystem, network, and parsing failures into structured `SimboxError` subclasses with actionable `hint` strings.
+  - Catch `http.client.HTTPException` alongside `urllib.error.URLError`, `TimeoutError`, `OSError`, `UnicodeDecodeError`, and `ValueError` in all HTTP/urllib call sites.
+  - Always include `"ok": False` in CLI `--json` error payloads alongside `"error"` and `"type"`.
+
+## 3. Archive Extraction & Remote Path Safety
+- **Never join remote strings (`tag_name`, `asset.name`, VM/snapshot names) directly into paths** without strict single-segment validation (`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`) and parent-directory containment verification.
+- **Hardened tar extraction (`tarfile`):**
+  - Reject backslashes (`\`) outright in both `member.name` and `member.linkname` (prevents POSIX depth-spoofing symlink escapes).
+  - Allow `.` / `./` only if `member.isdir()` and exclude it from extracted `safe_members`.
+  - Reject duplicate normalized paths / target paths and special nodes (devices, FIFOs).
+  - Always extract with `filter="data"` (never `filter="tar"`), enforce max member count & uncompressed byte caps, and run a post-extraction `os.walk(..., followlinks=False)` verifying every extracted symlink resolves inside `dest_root`.
+
+## 4. Network & Download Hardening
+- **Validate URLs AND every HTTP 30x redirect target** with a custom `HTTPRedirectHandler` enforcing `https://` only, no userinfo (`user:pass@`), strict hostname allowlist, and a redirect hop cap (`<= 5`); close redirected `fp` on rejection.
+- **Bound every response read** by both `max_bytes` and a wall-clock `time.monotonic()` deadline, and always unlink incomplete destination files in `finally` (including on `KeyboardInterrupt`).
+- **Prefer stable releases over prereleases by default** (explicit `--prerelease` opt-in), sort defensively with `(published_at or "")`, and fetch `/releases/tags/<quoted_tag>` directly when a tag is pinned.
+
+## 5. Atomic Filesystem Operations & Rollback Safety
+- **Use `os.path.lexists(path)` instead of `path.exists()`** whenever dangling symlinks matter.
+- **Preserve existing backups on rollback failure:** If restoring a backup fails during an activation/upgrade rollback, NEVER let the outer `finally` delete the backup (or its staging parent); keep it intact and report its exact preserved path in the error message.
+- **Avoid downtime windows on atomic directory replacement:** Prefer Linux `renameat2(RENAME_EXCHANGE)` when replacing an existing directory, and `os.fsync()` parent directories after `os.replace` for crash durability.
+- **Preserve file permissions and disallow `NaN`/`Infinity` (`allow_nan=False`)** in atomic JSON writers.
+- **Clean up stale activation links** when switching install sources (e.g., remove `engine/current` when activating a `--from-source` build so path discovery doesn't stick to an older prebuilt binary).
+
+## 6. Numeric, Input & Parser Edge Cases
+- **Reject `bool` wherever `int`/`float` is expected** (`isinstance(x, bool)` is `True` for `int` in Python!), and reject `math.isnan()` / `math.isinf()` / `<= 0` before integer casts or division.
+- **Guard against missing system probes (`/proc/meminfo`, `shutil.disk_usage`, `vulkaninfo`):** Never pass fallback `0.0` values into validators that raise on `<= 0`; surface explicit `Severity.FAIL` checks instead.
+- **Stop section-based CLI parsers at the next section header** (`vulkaninfo --summary`), validate parsed entries have required fields, and anchor version regexes with trailing boundary lookaheads so `7.2abc` never matches `7.2.0`.
+- **Filter `ldconfig -p` by native 64-bit ABI qualifier** (`x86-64` / `aarch64`), not only `/lib32/` paths (Fedora/RHEL place 32-bit libs in `/usr/lib/`).
+
+## 7. Upstream Tool Alignment (`reims-vgpu` & macOS Guests)
+- **Verify real upstream layouts against `steelbrain/reims-vgpu`:**
+  - `reims-vgpu-compile` lives beside QEMU (`qemu/bin/reims-vgpu-compile` or `$XDG_DATA_HOME/reims-ctl/qemu/current/bin/reims-vgpu-compile`) — never relocate it to `bin/`.
+  - Respect `$XDG_DATA_HOME`, `REIMS_CTL_DATA_DIR`, `REIMS_CTL_CONFIG_DIR`, and `vms.toml` (`reims-ctl list --json` returns exact `dir` and `state`), and prioritize managed/`reims-ctl` QEMU binaries ahead of stock distro `/usr/bin/qemu-*`.
+  - Prebuilt Ubuntu `reims-vgpu` archives link `libssl.so.4` (Ubuntu OpenSSL 4); Arch Linux's `spice` package also requires OpenSSL 4, so Arch native source builds should configure QEMU with `--disable-spice --enable-spice-protocol` when host OpenSSL is 3.x.
+  - **QMP socket discovery & single-client rule:** `reims-ctl` uses `<vm_dir>/qmp.sock` only when `< 100` bytes; otherwise it places `<fnv1a64(realpath(vm_dir)):016x>.qmp` under `$XDG_RUNTIME_DIR/reims-ctl` (fallback `$TMPDIR/reims-ctl-<uid>`, `/tmp/reims-ctl-<uid>`). QEMU serves only **one** QMP client at a time — always use short-lived connect→execute→close sessions, assign `self._sock` immediately after creation, and close sockets on any framing/timeout error.
+  - **QEMU HID clicks:** Never combine button `down: True` and `down: False` in one `input-send-event` call (QEMU cancels them before sync) — always send press and release as two separate QMP commands.
+  - **`reims-ctl create` & `reims-restore finish-eacs`:** ARM64 VMs on x86-64 hosts require `--ipsw` and forbid `--disk`; `--disk-size` conflicts with `--disk`; `--extra-args` only exists on `reims-ctl set`, NOT `reims-ctl create`; `reims-restore finish-eacs` exits with **code 1** on recoverable retry (`"boot it once more"` / `"then finish again"` on stderr).
+  - **`reims-ctl snapshot list` format:** Empty message is `<name> has no snapshots: ...`, external disk footer is `not in snapshots: ...`, and header is `name  taken  space` — parse timestamps (`YYYY-MM-DD HH:MM:SS`) from the right so multi-space snapshot names survive intact.
+- **macOS Guest Shell & `simctl` Rules:**
+  - macOS ships `/bin/bash` **3.2** (never use Bash 4+ features, and remember double-quoted `"${s//\\/\\\\}"` fails in Bash 3.2 — test scripts with `shopt -s compat32`!).
+  - macOS always ships `/usr/bin/python3` as an `xcselect` stub that exits 1 without Xcode/CLT — ALWAYS probe `python3 -c 'import sys' >/dev/null 2>&1`, never `command -v python3`!
+  - Apple Xcode/CLT's `/usr/bin/python3` is **Python 3.9.6** — any inline Python inside guest scripts MUST start with `from __future__ import annotations` (or avoid PEP 604 `X | Y` and `list[str]` runtime annotations).
+  - Never wrap `yield` inside a setup `try ... except OSError` block in `@contextlib.contextmanager` (or body `OSError`s will be misreported as lock/setup failures).
+  - Never pass large `simctl --json` payloads through environment variables (`ARG_MAX` risk); run `xcrun simctl` directly inside Python and filter device types against the selected runtime's `supportedDeviceTypes`.
+  - `xcrun simctl install` requires an unpacked `.app` bundle (not raw `.ipa`), and symlinked `.app` paths must be resolved or uploaded under a fixed safe basename (`app.app`).
+  - Package guest scripts as Python package data (`src/simbox/guest/*.sh` via `importlib.resources`) so wheel installs work outside a git checkout.
+
+## 8. SSH, SCP & Local State Hardening
+- **Validate paths for NUL/CR/LF BEFORE calling `Path.resolve()`** (otherwise `lstat()` raises raw `ValueError: embedded null character in path`).
+- **Validate SSH/SCP config paths AFTER `expanduser()`** (including default `SIMBOX_HOME/known_hosts`!) against control chars, quotes, and `%` tokens, and quote whitespace cleanly so `~/.ssh/config` directive injection is impossible.
+- **Bracket IPv6 hosts (`user@[::1]:/path`) in SCP arguments**, pass `-o IdentitiesOnly=yes` when `-i` is set, and pass `-F /dev/null` for automated SSH control so user `~/.ssh/config` `Host *` stanzas never interfere.
+- **Move remote temp uploads INSIDE `try ... finally`** (or stream scripts via stdin `bash -s`) and avoid predictable `/tmp/*.$$` temp files.
+- **Lock `state.json` read-modify-write mutations** with `fcntl.flock` and validate types (`bool` before `int()`, `isinstance(forwards, list)`, valid `ssh_user`) in `from_dict` / `load_state`.
+
+## 9. Test Isolation & Determinism
+- **Never let unit tests depend on real host state** (`HOME`, `XDG_DATA_HOME`, `XDG_CONFIG_HOME`, `XDG_RUNTIME_DIR`, `SIMBOX_HOME`, `REIMS_CTL_DATA_DIR`, `REIMS_CTL_CONFIG_DIR`, `/opt/reims-vgpu`, `$PATH`, `/sbin/ldconfig`, `/proc/*`, or real network). Isolate via `tests/conftest.py` and targeted mocks rather than globally monkeypatching `Path.exists`.

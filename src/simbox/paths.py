@@ -5,12 +5,17 @@ import os
 import shutil
 import stat
 import tempfile
+import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 SIMBOX_HOME_ENV = "SIMBOX_HOME"
 XDG_DATA_HOME_ENV = "XDG_DATA_HOME"
+XDG_CONFIG_HOME_ENV = "XDG_CONFIG_HOME"
+XDG_RUNTIME_DIR_ENV = "XDG_RUNTIME_DIR"
+REIMS_CTL_DATA_DIR_ENV = "REIMS_CTL_DATA_DIR"
+REIMS_CTL_CONFIG_DIR_ENV = "REIMS_CTL_CONFIG_DIR"
 _OPT_REIMS_DIR = Path("/opt/reims-vgpu")
 
 _QEMU_ARCH_ALIASES: dict[str, str] = {
@@ -23,11 +28,84 @@ _QEMU_ARCH_ALIASES: dict[str, str] = {
 
 
 def xdg_data_home() -> Path:
-    """Return $XDG_DATA_HOME if non-empty, otherwise ~/.local/share."""
+    """Return $XDG_DATA_HOME if absolute and non-empty, otherwise ~/.local/share."""
     env_xdg = os.environ.get(XDG_DATA_HOME_ENV, "").strip()
     if env_xdg:
-        return Path(env_xdg).expanduser()
+        candidate = Path(env_xdg)
+        if candidate.is_absolute():
+            return candidate
     return Path.home() / ".local" / "share"
+
+
+def xdg_config_home() -> Path:
+    """Return $XDG_CONFIG_HOME if absolute and non-empty, otherwise ~/.config."""
+    env_xdg = os.environ.get(XDG_CONFIG_HOME_ENV, "").strip()
+    if env_xdg:
+        candidate = Path(env_xdg)
+        if candidate.is_absolute():
+            return candidate
+    return Path.home() / ".config"
+
+
+def reims_data_dir() -> Path:
+    """Return reims-ctl's data directory (REIMS_CTL_DATA_DIR, else $XDG_DATA_HOME/reims-ctl)."""
+    env_dir = os.environ.get(REIMS_CTL_DATA_DIR_ENV, "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+    return xdg_data_home() / "reims-ctl"
+
+
+def reims_config_dir() -> Path:
+    """Return reims-ctl's config directory (REIMS_CTL_CONFIG_DIR -> XDG_CONFIG_HOME/reims-ctl)."""
+    env_dir = os.environ.get(REIMS_CTL_CONFIG_DIR_ENV, "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+    return xdg_config_home() / "reims-ctl"
+
+
+def reims_runtime_dirs() -> list[Path]:
+    """Return ordered deduplicated runtime directories reims-ctl uses for QMP sockets."""
+    dirs: list[Path] = []
+    uid = os.getuid()
+
+    env_runtime = os.environ.get(XDG_RUNTIME_DIR_ENV, "").strip()
+    if env_runtime:
+        rt_path = Path(env_runtime)
+        if rt_path.is_absolute():
+            _append_unique(dirs, rt_path / "reims-ctl")
+
+    env_tmp = os.environ.get("TMPDIR", "").strip()
+    if env_tmp:
+        _append_unique(dirs, Path(env_tmp) / f"reims-ctl-{uid}")
+
+    _append_unique(dirs, Path(f"/tmp/reims-ctl-{uid}"))
+    return dirs
+
+
+def lookup_reims_vm_dir(
+    vm_name: str,
+    *,
+    config_dir: Path | None = None,
+    data_dir: Path | None = None,
+) -> Path:
+    """Resolve a VM's directory from vms.toml, falling back to <data_dir>/vms/<name>."""
+    cfg_root = Path(config_dir).expanduser() if config_dir is not None else reims_config_dir()
+    registry_path = cfg_root / "vms.toml"
+    if registry_path.is_file():
+        doc = tomllib.loads(registry_path.read_text(encoding="utf-8"))
+        raw_vms = doc.get("vm", [])
+        if isinstance(raw_vms, list):
+            for entry in raw_vms:
+                if (
+                    isinstance(entry, dict)
+                    and entry.get("name") == vm_name
+                    and isinstance(entry.get("dir"), str)
+                    and entry["dir"].strip()
+                ):
+                    return Path(entry["dir"].strip()).expanduser()
+
+    data_root = Path(data_dir).expanduser() if data_dir is not None else reims_data_dir()
+    return data_root / "vms" / vm_name
 
 
 def _default_simbox_home() -> Path:
@@ -127,7 +205,7 @@ def _append_unique(items: list[Path], candidate: Path) -> None:
 
 
 def _reims_ctl_qemu_current_dir() -> Path:
-    return xdg_data_home() / "reims-ctl" / "qemu" / "current"
+    return reims_data_dir() / "qemu" / "current"
 
 
 def find_reims_ctl(paths: SimboxPaths | None = None) -> Path | None:
