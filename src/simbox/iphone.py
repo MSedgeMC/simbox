@@ -132,7 +132,7 @@ def _validate_ssh_config_path(path: Path, field_name: str) -> Path:
             ),
         )
     try:
-        normalized = Path(os.path.abspath(expanded))
+        normalized = expanded.absolute()
     except OSError as exc:
         raise SshError(f"Failed to normalize {field_name}: {expanded_str!r}: {exc}") from exc
     normalized_str = str(normalized)
@@ -737,6 +737,7 @@ def _drain_stream_bounded(
     stop_event: threading.Event,
     max_bytes: int | None = None,
     timed_out_flag: threading.Event | None = None,
+    error_flag: threading.Event | None = None,
 ) -> None:
     """Drain a subprocess pipe using non-blocking selector reads bounded by deadline/stop_event."""
     if stream is None:
@@ -778,7 +779,8 @@ def _drain_stream_bounded(
                         timed_out_flag.set()
                     return
     except (OSError, ValueError):
-        pass
+        if error_flag is not None and not stop_event.is_set():
+            error_flag.set()
     finally:
         if selector is not None:
             if registered:
@@ -1509,6 +1511,7 @@ class GuestSshClient:
         finished_event = threading.Event()
         stop_drain = threading.Event()
         drain_timed_out = threading.Event()
+        drain_error = threading.Event()
         stdout_buf = bytearray()
         stderr_buf = bytearray()
         t_out: threading.Thread | None = None
@@ -1580,6 +1583,7 @@ class GuestSshClient:
                     "deadline": deadline,
                     "stop_event": stop_drain,
                     "timed_out_flag": drain_timed_out,
+                    "error_flag": drain_error,
                 },
                 daemon=True,
             )
@@ -1590,6 +1594,7 @@ class GuestSshClient:
                     "deadline": deadline,
                     "stop_event": stop_drain,
                     "timed_out_flag": drain_timed_out,
+                    "error_flag": drain_error,
                 },
                 daemon=True,
             )
@@ -1635,6 +1640,11 @@ class GuestSshClient:
                 or drain_timed_out.is_set()
             ):
                 raise self._format_timeout_error("SSH streaming command", clean_timeout)
+            if drain_error.is_set():
+                raise SshError(
+                    "SSH streaming command failed while reading process output",
+                    hint="Check host file-descriptor limits and retry the command.",
+                )
         except BaseException:
             stop_drain.set()
             if timer is not None:

@@ -425,6 +425,25 @@ class TestSshConfigAndArgvSafety:
         assert f'UserKnownHostsFile="{dir_b / "known_hosts"}"' in argv_b
         assert argv_b[argv_b.index("-i") + 1] == str(dir_b / "id_ed25519")
 
+        # Symlink + '..' traversal must NOT be lexically collapsed (abspath would corrupt it).
+        keys_team = tmp_path / "keys" / "team"
+        keys_team.mkdir(parents=True)
+        work_dir = tmp_path / "work"
+        work_dir.mkdir()
+        (work_dir / "link").symlink_to(keys_team)
+        monkeypatch.chdir(work_dir)
+        sym_client = GuestSshClient(
+            SshConfig(
+                port=2248,
+                identity_file=Path("link/../id_ed25519"),
+                known_hosts_file=Path("link/../known_hosts"),
+            )
+        )
+        assert sym_client.config.identity_file == work_dir / "link" / ".." / "id_ed25519"
+        assert sym_client.config.known_hosts_file == work_dir / "link" / ".." / "known_hosts"
+        assert sym_client.config.identity_file.resolve() == tmp_path / "keys" / "id_ed25519"
+        assert sym_client.config.known_hosts_file.resolve() == tmp_path / "keys" / "known_hosts"
+
 
 class TestParsersAndValidators:
     def test_env_probe_cmd_uses_no_tmp_files(self) -> None:
@@ -2813,6 +2832,19 @@ class TestControlMasterMultiplexing:
                 with contextlib.suppress(OSError, ValueError):
                     bg_pid = int(bg_both_pid_file.read_text(encoding="utf-8").strip())
                     os.kill(bg_pid, 9)
+
+        # 3. Selector/pipe reader setup error must raise SshError rather than returning empty stdout
+        #    with rc == 0.
+        py_short = "import sys; sys.stdout.write('must-not-lose\\n'); sys.stdout.flush()"
+        with (
+            patch.object(client, "build_ssh_argv", return_value=[sys.executable, "-c", py_short]),
+            patch(
+                "simbox.iphone.selectors.DefaultSelector",
+                side_effect=OSError("EMFILE: too many open files"),
+            ),
+            pytest.raises(SshError, match="failed while reading process output"),
+        ):
+            client.run_stream_stdin("ignored", lambda _fh: None, timeout=5.0)
 
 
 class TestCompoundProbeFastXcodeAndDebloat:
