@@ -364,6 +364,7 @@ class TestVmAndSnapshotCliCommands:
             eacs_json = json.loads(capsys.readouterr().out)
             assert eacs_json["needs_another_boot"] is True
             assert main(["vm", "debloat", "ios27", "--user", "dev", "--port", "2229"]) == 0
+            assert main(["vm", "debloat", "ios27", "--minimal-ui"]) == 0
             assert main(["vm", "bootstrap", "ios27", "--boot"]) == 0
             assert main(["snapshot", "list", "ios27"]) == 0
             capsys.readouterr()
@@ -375,10 +376,13 @@ class TestVmAndSnapshotCliCommands:
             assert main(["snapshot", "restore", "ios27", "clean"]) == 0
             assert main(["snapshot", "delete", "ios27", "clean"]) == 0
 
-            assert mock_script.call_count == 2
+            assert mock_script.call_count == 3
             assert mock_script.call_args_list[0].args[0].name == "debloat-macos.sh"
-            assert mock_script.call_args_list[1].args[0].name == "bootstrap-simulator.sh"
-            assert mock_script.call_args_list[1].kwargs["args"] == ["--boot"]
+            assert mock_script.call_args_list[0].kwargs["args"] == []
+            assert mock_script.call_args_list[1].args[0].name == "debloat-macos.sh"
+            assert mock_script.call_args_list[1].kwargs["args"] == ["--minimal-ui"]
+            assert mock_script.call_args_list[2].args[0].name == "bootstrap-simulator.sh"
+            assert mock_script.call_args_list[2].kwargs["args"] == ["--boot"]
 
     @pytest.mark.parametrize(
         "argv",
@@ -539,15 +543,32 @@ class TestMilestone3CliCommands:
         )
         with patch("simbox.cli.run_vm_benchmark", return_value=bench) as mock_bench:
             assert (
-                main(["vm", "benchmark", "macos26", "--samples", "5", "--port", "2223", "--json"])
+                main(
+                    [
+                        "vm",
+                        "benchmark",
+                        "macos26",
+                        "--samples",
+                        "5",
+                        "--format",
+                        "png",
+                        "--port",
+                        "2223",
+                        "--json",
+                    ]
+                )
                 == 0
             )
             data = json.loads(capsys.readouterr().out)
             assert data["smooth_verdict"] == "smooth"
             assert mock_bench.call_args.kwargs["samples"] == 5
+            assert mock_bench.call_args.kwargs["screendump_format"] == "png"
 
             assert main(["vm", "benchmark", "macos26"]) == 0
-            assert "Benchmark Report for VM 'macos26'" in capsys.readouterr().out
+            out_text = capsys.readouterr().out
+            assert "Benchmark Report for VM 'macos26'" in out_text
+            assert ", ppm)" in out_text
+            assert mock_bench.call_args.kwargs["screendump_format"] == "ppm"
 
     def test_drivers_inspect_and_stage_cli(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]

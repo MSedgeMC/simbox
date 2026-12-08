@@ -619,3 +619,130 @@ class TestVmManager:
         assert parsed[0].name == "snap  2026-01-01 00:00:00"
         assert parsed[0].created_at == "2026-12-08 11:30:42"
         assert parsed[0].size == "2.0 GiB"
+
+    def test_vm_lifecycle_hooks_close_ssh_masters_for_registered_port(self, tmp_path: Path) -> None:
+        paths = SimboxPaths(home=tmp_path / "simbox")
+        _install_fake_engine(paths)
+        register_vm(
+            paths,
+            VmRecord(name="mac27", profile="macos27-arm64", arch="arm64", ssh_port=2255),
+        )
+        mgr = VmManager(paths)
+
+        fake_qmp = MagicMock()
+        fake_qmp.__enter__.return_value = fake_qmp
+        fake_qmp.query_status.return_value = {"running": False, "status": "paused"}
+
+        with (
+            patch("simbox.vm.subprocess.run", return_value=_completed("ok\n")),
+            patch("simbox.vm.discover_qmp_socket", return_value=tmp_path / "qmp.sock"),
+            patch("simbox.vm.QmpClient", return_value=fake_qmp),
+            patch("simbox.iphone.close_ssh_masters_for_port") as mock_close,
+        ):
+            mgr.stop_vm("mac27")
+            mgr.pause_vm_qmp("mac27")
+            mgr.snapshot_take("mac27", "s1")
+            mgr.snapshot_restore("mac27", "s1")
+            mgr.delete_vm("mac27")
+
+        assert mock_close.call_count == 5
+        assert all(c.args == (2255,) for c in mock_close.call_args_list)
+        assert get_vm_record(paths, "mac27") is None
+
+        # Best-effort cleanup failure must never fail the primary VM operation.
+        register_vm(
+            paths,
+            VmRecord(name="mac27b", profile="macos27-arm64", arch="arm64", ssh_port=2256),
+        )
+        with (
+            patch("simbox.vm.subprocess.run", return_value=_completed("ok\n")),
+            patch(
+                "simbox.iphone.close_ssh_masters_for_port",
+                side_effect=RuntimeError("cleanup boom"),
+            ),
+        ):
+            assert mgr.stop_vm("mac27b") == "ok\n"
+
+    def test_unregistered_vm_resolves_ssh_port_from_vm_toml_and_pre_resolves_before_delete(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path / "simbox")
+        _install_fake_engine(paths)
+        reims_data = tmp_path / "reims-data"
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(reims_data))
+        mgr = VmManager(paths)
+
+        # Create an unregistered (reims-only) VM with vm.toml defining [network] ssh_port.
+        vm_dir = mgr.vm_dir("reims-only")
+        vm_dir.mkdir(parents=True)
+        vm_toml = vm_dir / "vm.toml"
+        vm_toml.write_text("[network]\nssh_port = 2277\n", encoding="utf-8")
+        assert get_vm_record(paths, "reims-only") is None
+
+        fake_qmp = MagicMock()
+        fake_qmp.__enter__.return_value = fake_qmp
+        fake_qmp.query_status.return_value = {"running": False, "status": "paused"}
+
+        with (
+            patch("simbox.vm.subprocess.run", return_value=_completed("ok\n")),
+            patch("simbox.vm.discover_qmp_socket", return_value=tmp_path / "qmp.sock"),
+            patch("simbox.vm.QmpClient", return_value=fake_qmp),
+            patch("simbox.iphone.close_ssh_masters_for_port") as mock_close,
+        ):
+            mgr.stop_vm("reims-only")
+            mgr.pause_vm_qmp("reims-only")
+            mgr.snapshot_take("reims-only", "s1")
+            mgr.snapshot_restore("reims-only", "s1")
+
+        assert mock_close.call_count == 4
+        assert all(c.args == (2277,) for c in mock_close.call_args_list)
+
+        # delete_vm must resolve ssh_port BEFORE reims-ctl delete removes vm.toml!
+        def fake_delete_run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            if "delete" in argv:
+                vm_toml.unlink()
+            return _completed("deleted\n")
+
+        with (
+            patch("simbox.vm.subprocess.run", side_effect=fake_delete_run),
+            patch("simbox.iphone.close_ssh_masters_for_port") as mock_close_del,
+        ):
+            assert mgr.delete_vm("reims-only") == "deleted\n"
+        assert not vm_toml.exists()
+        mock_close_del.assert_called_once_with(2277)
+
+        # Invalid or missing vm.toml values (bool, out-of-range, malformed, non-UTF-8) are ignored
+        # cleanly without crashing lifecycle operations.
+        for bad_toml in (
+            b"[network]\nssh_port = true\n",
+            b"[network]\nssh_port = 0\n",
+            b"[network]\nssh_port = 70000\n",
+            b"not = [valid toml",
+            b"\xff\xfe[network]\nssh_port = 2277\n",
+            None,
+        ):
+            if bad_toml is None:
+                vm_toml.unlink(missing_ok=True)
+            else:
+                vm_toml.write_bytes(bad_toml)
+            with (
+                patch("simbox.vm.subprocess.run", return_value=_completed("ok\n")),
+                patch("simbox.vm.discover_qmp_socket", return_value=tmp_path / "qmp.sock"),
+                patch("simbox.vm.QmpClient", return_value=fake_qmp),
+                patch("simbox.iphone.close_ssh_masters_for_port") as mock_noop,
+            ):
+                assert mgr.stop_vm("reims-only") == "ok\n"
+                mgr.pause_vm_qmp("reims-only")
+                assert mgr.snapshot_take("reims-only", "s1") == "ok\n"
+                assert mgr.snapshot_restore("reims-only", "s1") == "ok\n"
+                assert mgr.delete_vm("reims-only") == "ok\n"
+            mock_noop.assert_not_called()
+
+        # Unexpected exception during port resolution inside _close_vm_ssh_masters or delete_vm
+        # must remain best-effort and never crash primary VM operations.
+        with (
+            patch("simbox.vm.subprocess.run", return_value=_completed("ok\n")),
+            patch.object(mgr, "_resolve_vm_ssh_port", side_effect=RuntimeError("port probe boom")),
+        ):
+            assert mgr.stop_vm("reims-only") == "ok\n"
+            assert mgr.delete_vm("reims-only") == "ok\n"

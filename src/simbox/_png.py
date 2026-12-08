@@ -1,0 +1,359 @@
+from __future__ import annotations
+
+import os
+import stat
+import struct
+import zlib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+MIN_PNG_BYTES = 67
+MAX_PNG_FILE_BYTES = 100 * 1024 * 1024  # 100 MiB
+MAX_PNG_PIXELS = 64_000_000  # 64 MP cap
+MAX_DECOMPRESSED_BYTES = 256 * 1024 * 1024  # 256 MiB cap
+VALID_FILTER_BYTES = b"\x00\x01\x02\x03\x04"
+
+COLOR_TYPE_CHANNELS: dict[int, int] = {
+    0: 1,  # Grayscale
+    2: 3,  # RGB
+    3: 1,  # Indexed (PLTE)
+    4: 2,  # Grayscale + Alpha
+    6: 4,  # RGBA
+}
+VALID_BIT_DEPTHS: dict[int, frozenset[int]] = {
+    0: frozenset({1, 2, 4, 8, 16}),
+    2: frozenset({8, 16}),
+    3: frozenset({1, 2, 4, 8}),
+    4: frozenset({8, 16}),
+    6: frozenset({8, 16}),
+}
+ADAM7_PASSES: tuple[tuple[int, int, int, int], ...] = (
+    (0, 0, 8, 8),
+    (4, 0, 8, 8),
+    (0, 4, 4, 8),
+    (2, 0, 4, 4),
+    (0, 2, 2, 4),
+    (1, 0, 2, 2),
+    (0, 1, 1, 2),
+)
+
+
+@dataclass(frozen=True)
+class ParsedPng:
+    """Structurally validated RFC 2083 PNG payload ready for pixel inspection."""
+
+    width: int
+    height: int
+    bit_depth: int
+    color_type: int
+    interlace: int
+    channels: int
+    file_size: int
+    palette: list[tuple[int, int, int]] | None
+    trns_palette: bytes | None
+    trns_gray: int | None
+    trns_rgb: tuple[int, int, int] | None
+    passes: list[tuple[int, int]]
+    raw_pixels: bytes
+    meta: dict[str, Any]
+
+
+def png_pass_dimensions(width: int, height: int, interlace: int) -> list[tuple[int, int]]:
+    if interlace == 0:
+        return [(width, height)]
+    specs: list[tuple[int, int]] = []
+    for x0, y0, dx, dy in ADAM7_PASSES:
+        pw = (width - x0 + dx - 1) // dx
+        ph = (height - y0 + dy - 1) // dy
+        if pw > 0 and ph > 0:
+            specs.append((pw, ph))
+    return specs
+
+
+def read_regular_png_bytes(path: Path) -> tuple[bytes | None, dict[str, Any]]:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        return None, {"reason": f"file_unreadable: {exc}"}
+
+    try:
+        fstat = os.fstat(fd)
+        if not stat.S_ISREG(fstat.st_mode):
+            return None, {"reason": "not_regular_file"}
+        file_size = int(fstat.st_size)
+        if file_size < MIN_PNG_BYTES:
+            return None, {"reason": "file_too_small", "file_size": file_size}
+        if file_size > MAX_PNG_FILE_BYTES:
+            return None, {"reason": "file_too_large", "file_size": file_size}
+
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            data = fh.read(MAX_PNG_FILE_BYTES + 1)
+    except OSError as exc:
+        return None, {"reason": f"read_error: {exc}"}
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+    if len(data) > MAX_PNG_FILE_BYTES:
+        return None, {"reason": "file_too_large", "file_size": len(data)}
+    if len(data) < MIN_PNG_BYTES:
+        return None, {"reason": "file_too_small", "file_size": len(data)}
+    return data, {}
+
+
+def parse_and_validate_png_bytes(data: bytes) -> tuple[ParsedPng | None, dict[str, Any]]:
+    """Validate raw PNG bytes per RFC 2083 (structure, CRCs, zlib, scanline filter bytes)."""
+    if len(data) < MIN_PNG_BYTES:
+        return None, {"reason": "file_too_small", "file_size": len(data)}
+    if len(data) > MAX_PNG_FILE_BYTES:
+        return None, {"reason": "file_too_large", "file_size": len(data)}
+    if not data.startswith(PNG_SIGNATURE):
+        return None, {"reason": "invalid_png_signature", "file_size": len(data)}
+
+    mv = memoryview(data)
+    offset = len(PNG_SIGNATURE)
+    ihdr: tuple[int, int, int, int, int, int, int] | None = None
+    palette: list[tuple[int, int, int]] | None = None
+    seen_trns = False
+    trns_palette: bytes | None = None
+    trns_gray: int | None = None
+    trns_rgb: tuple[int, int, int] | None = None
+    first_idat: memoryview | None = None
+    idat_buf: bytearray | None = None
+    seen_idat = False
+    idat_finished = False
+    saw_iend = False
+    chunk_index = 0
+
+    while offset < len(data):
+        if offset + 12 > len(data):
+            return None, {"reason": "truncated_chunk_header", "file_size": len(data)}
+        chunk_len = struct.unpack_from(">I", mv, offset)[0]
+        chunk_type = data[offset + 4 : offset + 8]
+        data_start = offset + 8
+        data_end = data_start + chunk_len
+        crc_end = data_end + 4
+        if crc_end > len(data):
+            return None, {"reason": "truncated_chunk_data", "file_size": len(data)}
+
+        expected_crc = struct.unpack_from(">I", mv, data_end)[0]
+        actual_crc = zlib.crc32(mv[offset + 4 : data_end]) & 0xFFFFFFFF
+        if actual_crc != expected_crc:
+            return None, {"reason": "invalid_chunk_crc", "file_size": len(data)}
+
+        if not all((65 <= b <= 90) or (97 <= b <= 122) for b in chunk_type):
+            return None, {"reason": "invalid_chunk_type", "file_size": len(data)}
+
+        if chunk_index == 0:
+            if chunk_type != b"IHDR" or chunk_len != 13:
+                return None, {"reason": "missing_or_invalid_ihdr", "file_size": len(data)}
+            ihdr = struct.unpack_from(">IIBBBBB", mv, data_start)
+        elif chunk_type == b"IHDR":
+            return None, {"reason": "duplicate_ihdr", "file_size": len(data)}
+        elif chunk_type == b"PLTE":
+            if seen_idat or seen_trns:
+                return None, {"reason": "invalid_plte_order", "file_size": len(data)}
+            if palette is not None:
+                return None, {"reason": "duplicate_plte", "file_size": len(data)}
+            if ihdr is not None and ihdr[3] in (0, 4):
+                return None, {"reason": "invalid_plte_for_color_type", "file_size": len(data)}
+            if chunk_len < 3 or chunk_len > 768 or chunk_len % 3 != 0:
+                return None, {"reason": "invalid_plte_length", "file_size": len(data)}
+            chunk_payload = data[data_start:data_end]
+            palette = [
+                (chunk_payload[i], chunk_payload[i + 1], chunk_payload[i + 2])
+                for i in range(0, chunk_len, 3)
+            ]
+        elif chunk_type == b"tRNS":
+            if seen_idat:
+                return None, {"reason": "invalid_trns_order", "file_size": len(data)}
+            if seen_trns:
+                return None, {"reason": "duplicate_trns", "file_size": len(data)}
+            seen_trns = True
+            assert ihdr is not None
+            bd = ihdr[2]
+            ct = ihdr[3]
+            max_trns_sample = (1 << bd) - 1 if bd in (1, 2, 4, 8, 16) else None
+            if ct == 0:
+                if chunk_len != 2:
+                    return None, {"reason": "invalid_trns_length", "file_size": len(data)}
+                trns_gray = struct.unpack_from(">H", mv, data_start)[0]
+                if max_trns_sample is not None and trns_gray > max_trns_sample:
+                    return None, {"reason": "invalid_trns_value", "file_size": len(data)}
+            elif ct == 2:
+                if chunk_len != 6:
+                    return None, {"reason": "invalid_trns_length", "file_size": len(data)}
+                trns_rgb = struct.unpack_from(">HHH", mv, data_start)
+                if max_trns_sample is not None and any(v > max_trns_sample for v in trns_rgb):
+                    return None, {"reason": "invalid_trns_value", "file_size": len(data)}
+            elif ct == 3:
+                if palette is None:
+                    return None, {"reason": "invalid_trns_order", "file_size": len(data)}
+                if chunk_len == 0 or chunk_len > len(palette):
+                    return None, {"reason": "invalid_trns_length", "file_size": len(data)}
+                trns_palette = data[data_start:data_end]
+            else:
+                return None, {"reason": "invalid_trns_for_color_type", "file_size": len(data)}
+        elif chunk_type == b"IDAT":
+            if idat_finished:
+                return None, {"reason": "non_consecutive_idat", "file_size": len(data)}
+            seen_idat = True
+            if chunk_len > 0:
+                chunk_view = mv[data_start:data_end]
+                if idat_buf is not None:
+                    idat_buf.extend(chunk_view)
+                elif first_idat is None:
+                    first_idat = chunk_view
+                else:
+                    idat_buf = bytearray(first_idat)
+                    idat_buf.extend(chunk_view)
+                    first_idat = None
+        elif chunk_type == b"IEND":
+            if chunk_len != 0:
+                return None, {"reason": "invalid_iend_length", "file_size": len(data)}
+            if crc_end != len(data):
+                return None, {"reason": "trailing_data_after_iend", "file_size": len(data)}
+            saw_iend = True
+            offset = crc_end
+            break
+        else:
+            if (chunk_type[0] & 0x20) == 0:
+                chunk_name = chunk_type.decode("ascii", errors="replace")
+                return None, {
+                    "reason": f"unknown_critical_chunk:{chunk_name}",
+                    "file_size": len(data),
+                }
+            if seen_idat:
+                idat_finished = True
+
+        offset = crc_end
+        chunk_index += 1
+
+    if ihdr is None or not seen_idat or not saw_iend:
+        return None, {"reason": "incomplete_png_chunks", "file_size": len(data)}
+
+    width, height, bit_depth, color_type, compression, filter_method, interlace = ihdr
+    channels = COLOR_TYPE_CHANNELS.get(color_type)
+    valid_depths = VALID_BIT_DEPTHS.get(color_type)
+    if (
+        width <= 0
+        or height <= 0
+        or width * height > MAX_PNG_PIXELS
+        or channels is None
+        or valid_depths is None
+        or bit_depth not in valid_depths
+        or compression != 0
+        or filter_method != 0
+        or interlace not in (0, 1)
+    ):
+        return None, {
+            "reason": "invalid_ihdr_metadata",
+            "width": width,
+            "height": height,
+            "bit_depth": bit_depth,
+            "color_type": color_type,
+            "file_size": len(data),
+        }
+
+    meta: dict[str, Any] = {
+        "width": width,
+        "height": height,
+        "bit_depth": bit_depth,
+        "color_type": color_type,
+        "interlace": interlace,
+        "file_size": len(data),
+    }
+
+    if color_type == 3:
+        if palette is None:
+            return None, {**meta, "reason": "missing_plte"}
+        if len(palette) > (1 << bit_depth):
+            return None, {**meta, "reason": "invalid_plte_length"}
+
+    passes = png_pass_dimensions(width, height, interlace)
+    expected_raw_bytes = 0
+    for pw, ph in passes:
+        stride = (pw * channels * bit_depth + 7) // 8
+        expected_raw_bytes += ph * (1 + stride)
+
+    if expected_raw_bytes <= 0 or expected_raw_bytes > MAX_DECOMPRESSED_BYTES:
+        return None, {**meta, "reason": "decompressed_size_exceeded"}
+
+    compressed: bytes | bytearray | memoryview
+    if idat_buf is not None:
+        compressed = idat_buf
+    elif first_idat is not None:
+        compressed = first_idat
+    else:
+        compressed = b""
+
+    try:
+        decomp = zlib.decompressobj()
+        raw_pixels = decomp.decompress(compressed, expected_raw_bytes + 1)
+        if len(raw_pixels) > expected_raw_bytes or decomp.unconsumed_tail:
+            return None, {**meta, "reason": "decompressed_size_exceeded"}
+        if not decomp.eof:
+            tail = decomp.flush()
+            if not decomp.eof:
+                return None, {**meta, "reason": "truncated_zlib_stream"}
+            if len(raw_pixels) + len(tail) > expected_raw_bytes:
+                return None, {**meta, "reason": "decompressed_size_exceeded"}
+            raw_pixels += tail
+        if decomp.unused_data:
+            return None, {**meta, "reason": "trailing_zlib_data"}
+    except zlib.error as exc:
+        return None, {**meta, "reason": f"zlib_error: {exc}"}
+
+    if len(raw_pixels) != expected_raw_bytes:
+        return None, {**meta, "reason": "unexpected_pixel_byte_count"}
+
+    raw_mv = memoryview(raw_pixels)
+    cursor = 0
+    for pw, ph in passes:
+        stride = (pw * channels * bit_depth + 7) // 8
+        row_step = 1 + stride
+        pass_end = cursor + ph * row_step
+        bad_filters = bytes(raw_mv[cursor:pass_end:row_step]).lstrip(VALID_FILTER_BYTES)
+        if bad_filters:
+            return None, {**meta, "reason": f"Unsupported PNG filter type {bad_filters[0]}"}
+        cursor = pass_end
+
+    return (
+        ParsedPng(
+            width=width,
+            height=height,
+            bit_depth=bit_depth,
+            color_type=color_type,
+            interlace=interlace,
+            channels=channels,
+            file_size=len(data),
+            palette=palette,
+            trns_palette=trns_palette,
+            trns_gray=trns_gray,
+            trns_rgb=trns_rgb,
+            passes=passes,
+            raw_pixels=raw_pixels,
+            meta=meta,
+        ),
+        {},
+    )
+
+
+def parse_and_validate_png_file(path: Path) -> tuple[ParsedPng | None, dict[str, Any]]:
+    """Read a regular PNG file (<= 100 MiB) and perform full RFC 2083 structural validation."""
+    data, read_err = read_regular_png_bytes(path)
+    if data is None:
+        return None, read_err
+    return parse_and_validate_png_bytes(data)
+
+
+def validate_png_file(path: Path) -> tuple[bool, dict[str, Any]]:
+    """Return (is_valid, meta_or_error) after full RFC 2083 structural + CRC validation."""
+    parsed, err = parse_and_validate_png_file(path)
+    if parsed is None:
+        return False, err
+    return True, dict(parsed.meta)

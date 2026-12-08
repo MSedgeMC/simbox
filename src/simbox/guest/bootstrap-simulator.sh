@@ -33,15 +33,27 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-MACOS_VERSION="$(sw_vers -productVersion 2>/dev/null || echo "")"
-MACOS_BUILD="$(sw_vers -buildVersion 2>/dev/null || echo "")"
-ARCH="$(uname -m 2>/dev/null || echo "")"
-XCODE_PATH="$(xcode-select -p 2>/dev/null || echo "")"
-XCODE_VERSION="$(xcodebuild -version 2>/dev/null | head -n 1 || echo "")"
+MACOS_VERSION="$(sw_vers -productVersion </dev/null 2>/dev/null || echo "")"
+MACOS_BUILD="$(sw_vers -buildVersion </dev/null 2>/dev/null || echo "")"
+ARCH="$(uname -m </dev/null 2>/dev/null || echo "")"
+XCODE_PATH="$(xcode-select -p </dev/null 2>/dev/null || echo "")"
+XCODE_VERSION=""
+if [ -n "$XCODE_PATH" ] && [ -f "$XCODE_PATH/../Info.plist" ]; then
+  _XCODE_BUNDLE_ID="$(defaults read "$XCODE_PATH/../Info" CFBundleIdentifier </dev/null 2>/dev/null || echo "")"
+  if [ "$_XCODE_BUNDLE_ID" = "com.apple.dt.Xcode" ]; then
+    _XCODE_SHORT_VER="$(defaults read "$XCODE_PATH/../Info" CFBundleShortVersionString </dev/null 2>/dev/null || echo "")"
+    if [ -n "$_XCODE_SHORT_VER" ]; then
+      XCODE_VERSION="Xcode $_XCODE_SHORT_VER"
+    fi
+  fi
+fi
+if [ -z "$XCODE_VERSION" ]; then
+  XCODE_VERSION="$(xcodebuild -version </dev/null 2>/dev/null | head -n 1 || echo "")"
+fi
 
 # Probe real Python execution: macOS ships /usr/bin/python3 as an xcselect stub
 # that exits non-zero when Xcode Command Line Tools are not installed.
-if python3 -c 'import sys' >/dev/null 2>&1; then
+if python3 -c 'import sys' </dev/null >/dev/null 2>&1; then
   MACOS_VERSION="$MACOS_VERSION" \
   MACOS_BUILD="$MACOS_BUILD" \
   ARCH="$ARCH" \
@@ -70,6 +82,7 @@ def run_simctl(args: list[str]) -> subprocess.CompletedProcess[str] | None:
     try:
         return subprocess.run(
             ["xcrun", "simctl", *args],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             check=False,
@@ -242,7 +255,7 @@ PY
 else
   # Minimal POSIX / macOS Bash 3.2 fallback JSON when working python3 is absent.
   SIMCTL_AVAILABLE=0
-  if command -v xcrun >/dev/null 2>&1 && xcrun simctl list runtimes --json >/dev/null 2>&1; then
+  if command -v xcrun >/dev/null 2>&1 && xcrun simctl list runtimes --json </dev/null >/dev/null 2>&1; then
     SIMCTL_AVAILABLE=1
   fi
 

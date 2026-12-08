@@ -208,7 +208,10 @@ def _format_benchmark_report(report: BenchmarkReport) -> str:
     lines = [
         f"Benchmark Report for VM '{report.vm_name}' ({report.profile} / {report.arch})",
         f"  Verdict:          {report.smooth_verdict}",
-        f"  QMP Screendump:   {qmp_str} ({report.screendump_bytes} bytes)",
+        (
+            f"  QMP Screendump:   {qmp_str} "
+            f"({report.screendump_bytes} bytes, {report.screendump_format})"
+        ),
         f"  SSH RTT:          {ssh_str}",
         f"  simctl list RTT:  {sim_str}",
         f"  Vulkan GPU:       {gpu.gpu_name or 'none detected'}",
@@ -478,6 +481,12 @@ def _register_vm_parsers(subparsers: argparse._SubParsersAction[argparse.Argumen
         default=3,
         help="Number of QMP screendump samples for median latency (default: 3).",
     )
+    vm_benchmark.add_argument(
+        "--format",
+        choices=("ppm", "png"),
+        default="ppm",
+        help="QMP screendump image format (default: ppm for fast uncompressed capture).",
+    )
     _add_ssh_options(vm_benchmark)
     vm_benchmark.add_argument("--json", action="store_true", help="Output JSON.")
 
@@ -486,6 +495,11 @@ def _register_vm_parsers(subparsers: argparse._SubParsersAction[argparse.Argumen
         help="Run packaged debloat-macos.sh inside the VM over SSH.",
     )
     vm_debloat.add_argument("name", help="VM name.")
+    vm_debloat.add_argument(
+        "--minimal-ui",
+        action="store_true",
+        help="Also disable macOS transparency, motion, and window animations.",
+    )
     _add_ssh_options(vm_debloat)
 
     vm_bootstrap = vm_sub.add_parser(
@@ -868,6 +882,7 @@ def _handle_vm_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
             args.name,
             ssh_config=ssh_cfg,
             samples=args.samples,
+            screendump_format=args.format,
         )
         if args.json:
             _print_json(report.to_dict())
@@ -877,9 +892,10 @@ def _handle_vm_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
 
     if args.vm_cmd == "debloat":
         ssh_cfg = _build_ssh_config(paths, args.name, args)
+        script_args = ["--minimal-ui"] if args.minimal_ui else []
         bridge = IphoneBridge(GuestSshClient(ssh_cfg))
         with _resolve_guest_script("debloat-macos.sh", paths) as script:
-            _print_output(bridge.run_guest_script(script))
+            _print_output(bridge.run_guest_script(script, args=script_args))
         return 0
 
     if args.vm_cmd == "bootstrap":

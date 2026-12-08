@@ -9,11 +9,11 @@ import struct
 import tempfile
 import time
 import xml.parsers.expat
-import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypedDict
 
+from simbox._png import ADAM7_PASSES, parse_and_validate_png_file
 from simbox.errors import IphoneBridgeError, SimboxError
 from simbox.iphone import (
     IphoneBridge,
@@ -24,40 +24,12 @@ from simbox.iphone import (
 from simbox.paths import SimboxPaths
 from simbox.vm import validate_vm_name
 
-_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
-_MIN_PNG_BYTES = 67
-_MAX_PNG_FILE_BYTES = 100 * 1024 * 1024  # 100 MiB
-_MAX_PNG_PIXELS = 64_000_000  # 64 MP cap
-_MAX_DECOMPRESSED_BYTES = 256 * 1024 * 1024  # 256 MiB cap
+_ADAM7_PASSES = ADAM7_PASSES
 _MAX_UNIQUE_COLOR_WITNESSES = 256
 _MAX_INFO_PLIST_BYTES = 1024 * 1024  # 1 MiB cap for app Info.plist
 _DEFAULT_SMOKE_URL = "https://example.com"
 _DEFAULT_SETTLE_SECONDS = 2.0
 _MAX_SETTLE_SECONDS = 60.0
-
-_COLOR_TYPE_CHANNELS: dict[int, int] = {
-    0: 1,  # Grayscale
-    2: 3,  # RGB
-    3: 1,  # Indexed (PLTE)
-    4: 2,  # Grayscale + Alpha
-    6: 4,  # RGBA
-}
-_VALID_BIT_DEPTHS: dict[int, frozenset[int]] = {
-    0: frozenset({1, 2, 4, 8, 16}),
-    2: frozenset({8, 16}),
-    3: frozenset({1, 2, 4, 8}),
-    4: frozenset({8, 16}),
-    6: frozenset({8, 16}),
-}
-_ADAM7_PASSES: tuple[tuple[int, int, int, int], ...] = (
-    (0, 0, 8, 8),
-    (4, 0, 8, 8),
-    (0, 4, 4, 8),
-    (2, 0, 4, 4),
-    (0, 2, 2, 4),
-    (1, 0, 2, 2),
-    (0, 1, 1, 2),
-)
 
 
 def _has_control_chars(value: str) -> bool:
@@ -267,79 +239,99 @@ def _unfilter_scanline(
     prev: bytes,
     bpp: int,
     zero_row: bytes,
+    *,
+    zero_tail: bytes | None = None,
+    prev_uniform_px: bytes | None = None,
+    swar_masks: tuple[int, int] | None = None,
 ) -> bytes:
     if filter_type == 0:
         return raw
-    if filter_type == 2 and raw == zero_row:
-        return prev
 
     length = len(raw)
-    out = bytearray(length)
     if filter_type == 1:  # Sub
-        for i in range(length):
-            left = out[i - bpp] if i >= bpp else 0
-            out[i] = (raw[i] + left) & 0xFF
-    elif filter_type == 2:  # Up
-        for i in range(length):
+        if length <= bpp:
+            return raw
+        zt = zero_tail if zero_tail is not None else b"\x00" * (length - bpp)
+        if length % bpp == 0 and raw[bpp:] == zt:
+            return raw[:bpp] * (length // bpp)
+        out = bytearray(raw)
+        for i in range(bpp, length):
+            out[i] = (out[i] + out[i - bpp]) & 0xFF
+        return bytes(out)
+
+    if filter_type == 2:  # Up
+        if raw == zero_row:
+            return prev
+        if prev == zero_row:
+            return raw
+        if swar_masks is not None:
+            mask7f, mask80 = swar_masks
+        else:
+            mask7f = int.from_bytes(b"\x7f" * length, "little")
+            mask80 = int.from_bytes(b"\x80" * length, "little")
+        a = int.from_bytes(raw, "little")
+        b = int.from_bytes(prev, "little")
+        return (((a & mask7f) + (b & mask7f)) ^ ((a ^ b) & mask80)).to_bytes(length, "little")
+
+    if filter_type == 3:  # Average
+        if raw == zero_row and prev == zero_row:
+            return zero_row
+        if prev_uniform_px is not None and length > bpp and length % bpp == 0:
+            zt = zero_tail if zero_tail is not None else b"\x00" * (length - bpp)
+            if (
+                raw[bpp:] == zt
+                and bytes((raw[i] + (prev[i] >> 1)) & 0xFF for i in range(bpp)) == prev_uniform_px
+            ):
+                return prev
+        out = bytearray(length)
+        limit = min(bpp, length)
+        for i in range(limit):
+            out[i] = (raw[i] + (prev[i] >> 1)) & 0xFF
+        for i in range(bpp, length):
+            out[i] = (raw[i] + ((out[i - bpp] + prev[i]) >> 1)) & 0xFF
+        return bytes(out)
+
+    if filter_type == 4:  # Paeth
+        if raw == zero_row:
+            return prev
+        if prev == zero_row:
+            if length <= bpp:
+                return raw
+            zt = zero_tail if zero_tail is not None else b"\x00" * (length - bpp)
+            if length % bpp == 0 and raw[bpp:] == zt:
+                return raw[:bpp] * (length // bpp)
+            out = bytearray(raw)
+            for i in range(bpp, length):
+                out[i] = (out[i] + out[i - bpp]) & 0xFF
+            return bytes(out)
+        out = bytearray(length)
+        limit = min(bpp, length)
+        for i in range(limit):
             out[i] = (raw[i] + prev[i]) & 0xFF
-    elif filter_type == 3:  # Average
-        for i in range(length):
-            left = out[i - bpp] if i >= bpp else 0
-            out[i] = (raw[i] + ((left + prev[i]) >> 1)) & 0xFF
-    elif filter_type == 4:  # Paeth
-        for i in range(length):
-            left = out[i - bpp] if i >= bpp else 0
+        for i in range(bpp, length):
+            left = out[i - bpp]
             up = prev[i]
-            up_left = prev[i - bpp] if i >= bpp else 0
-            out[i] = (raw[i] + _paeth_predictor(left, up, up_left)) & 0xFF
-    else:
-        raise ValueError(f"Unsupported PNG filter type {filter_type}")
-    return bytes(out)
+            up_left = prev[i - bpp]
+            p = left + up - up_left
+            pa = p - left
+            if pa < 0:
+                pa = -pa
+            pb = p - up
+            if pb < 0:
+                pb = -pb
+            pc = p - up_left
+            if pc < 0:
+                pc = -pc
+            if pa <= pb and pa <= pc:
+                pred = left
+            elif pb <= pc:
+                pred = up
+            else:
+                pred = up_left
+            out[i] = (raw[i] + pred) & 0xFF
+        return bytes(out)
 
-
-def _png_pass_dimensions(width: int, height: int, interlace: int) -> list[tuple[int, int]]:
-    if interlace == 0:
-        return [(width, height)]
-    specs: list[tuple[int, int]] = []
-    for x0, y0, dx, dy in _ADAM7_PASSES:
-        pw = (width - x0 + dx - 1) // dx
-        ph = (height - y0 + dy - 1) // dy
-        if pw > 0 and ph > 0:
-            specs.append((pw, ph))
-    return specs
-
-
-def _read_regular_png_bytes(path: Path) -> tuple[bytes | None, dict[str, Any]]:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    try:
-        fd = os.open(path, flags)
-    except OSError as exc:
-        return None, {"reason": f"file_unreadable: {exc}"}
-
-    try:
-        fstat = os.fstat(fd)
-        if not stat.S_ISREG(fstat.st_mode):
-            return None, {"reason": "not_regular_file"}
-        file_size = int(fstat.st_size)
-        if file_size < _MIN_PNG_BYTES:
-            return None, {"reason": "file_too_small", "file_size": file_size}
-        if file_size > _MAX_PNG_FILE_BYTES:
-            return None, {"reason": "file_too_large", "file_size": file_size}
-
-        with os.fdopen(fd, "rb") as fh:
-            fd = -1
-            data = fh.read(_MAX_PNG_FILE_BYTES + 1)
-    except OSError as exc:
-        return None, {"reason": f"read_error: {exc}"}
-    finally:
-        if fd >= 0:
-            os.close(fd)
-
-    if len(data) > _MAX_PNG_FILE_BYTES:
-        return None, {"reason": "file_too_large", "file_size": len(data)}
-    if len(data) < _MIN_PNG_BYTES:
-        return None, {"reason": "file_too_small", "file_size": len(data)}
-    return data, {}
+    raise ValueError(f"Unsupported PNG filter type {filter_type}")
 
 
 def _inspect_scanline(
@@ -384,21 +376,30 @@ def _inspect_scanline(
         pal_len = len(palette)
         trns_len = len(trns_palette) if trns_palette is not None else 0
         if bit_depth == 8:
-            for idx in cur_row[:width]:
-                if idx >= pal_len:
+            row_slice = cur_row[:width]
+            if row_slice:
+                unique_idxs = set(row_slice)
+                if max(unique_idxs) >= pal_len:
                     raise ValueError("palette_index_out_of_range")
-                alpha = trns_palette[idx] if trns_palette is not None and idx < trns_len else 255
-                if alpha == 0:
-                    _record_witness((0, 0, 0, 0))
-                    min_alpha = min(min_alpha, 0)
-                    max_alpha = max(max_alpha, 0)
-                else:
-                    r, g, b = palette[idx]
-                    _record_witness((r, g, b, alpha))
-                    min_val = min(min_val, r, g, b)
-                    max_val = max(max_val, r, g, b)
-                    min_alpha = min(min_alpha, alpha)
-                    max_alpha = max(max_alpha, alpha)
+                for idx in unique_idxs:
+                    alpha = (
+                        trns_palette[idx] if trns_palette is not None and idx < trns_len else 255
+                    )
+                    if alpha == 0:
+                        _record_witness((0, 0, 0, 0))
+                        if min_alpha > 0:
+                            min_alpha = 0
+                        if max_alpha < 0:
+                            max_alpha = 0
+                    else:
+                        r, g, b = palette[idx]
+                        _record_witness((r, g, b, alpha))
+                        min_val = min(min_val, r, g, b)
+                        max_val = max(max_val, r, g, b)
+                        if alpha < min_alpha:
+                            min_alpha = alpha
+                        if alpha > max_alpha:
+                            max_alpha = alpha
         else:
             ppb = 8 // bit_depth
             mask = (1 << bit_depth) - 1
@@ -431,12 +432,18 @@ def _inspect_scanline(
                 shift = 8 - bit_depth * ((x % ppb) + 1)
                 sample = (byte_val >> shift) & mask
                 if trns_gray is not None and sample == trns_gray:
-                    _record_witness((0, 0))
+                    pixel_g = (0, 0)
+                    if pixel_g in unique_colors:
+                        continue
+                    _record_witness(pixel_g)
                     min_alpha = min(min_alpha, 0)
                     max_alpha = max(max_alpha, 0)
                 else:
                     scaled = (sample * 255) // mask
-                    _record_witness((scaled, 255))
+                    pixel_g = (scaled, 255)
+                    if pixel_g in unique_colors:
+                        continue
+                    _record_witness(pixel_g)
                     min_val = min(min_val, scaled)
                     max_val = max(max_val, scaled)
                     min_alpha = min(min_alpha, 255)
@@ -446,65 +453,100 @@ def _inspect_scanline(
         elif bit_depth == 8:
             for sample in cur_row[:width]:
                 if trns_gray is not None and sample == trns_gray:
-                    _record_witness((0, 0))
+                    pixel_g = (0, 0)
+                    if pixel_g in unique_colors:
+                        continue
+                    _record_witness(pixel_g)
                     min_alpha = min(min_alpha, 0)
                     max_alpha = max(max_alpha, 0)
                 else:
-                    _record_witness((sample, 255))
-                    min_val = min(min_val, sample)
-                    max_val = max(max_val, sample)
-                    min_alpha = min(min_alpha, 255)
-                    max_alpha = max(max_alpha, 255)
+                    pixel_g = (sample, 255)
+                    if pixel_g in unique_colors:
+                        continue
+                    _record_witness(pixel_g)
+                    if sample < min_val:
+                        min_val = sample
+                    if sample > max_val:
+                        max_val = sample
+                    if min_alpha > 255:
+                        min_alpha = 255
+                    if max_alpha < 255:
+                        max_alpha = 255
                 if _reached_early_exit():
                     break
         else:  # 16-bit grayscale (preserve full 16-bit precision)
-            for off in range(0, width * 2, 2):
-                v16 = (cur_row[off] << 8) | cur_row[off + 1]
+            for (v16,) in struct.iter_unpack(">H", cur_row[: width * 2]):
                 if trns_gray is not None and v16 == trns_gray:
-                    _record_witness((0, 0))
+                    pixel_g = (0, 0)
+                    if pixel_g in unique_colors:
+                        continue
+                    _record_witness(pixel_g)
                     min_alpha = min(min_alpha, 0)
                     max_alpha = max(max_alpha, 0)
                 else:
-                    _record_witness((v16, max_sample))
-                    min_val = min(min_val, v16)
-                    max_val = max(max_val, v16)
-                    min_alpha = min(min_alpha, max_sample)
-                    max_alpha = max(max_alpha, max_sample)
+                    pixel_g = (v16, max_sample)
+                    if pixel_g in unique_colors:
+                        continue
+                    _record_witness(pixel_g)
+                    if v16 < min_val:
+                        min_val = v16
+                    if v16 > max_val:
+                        max_val = v16
+                    if max_sample < min_alpha:
+                        min_alpha = max_sample
+                    if max_sample > max_alpha:
+                        max_alpha = max_sample
                 if _reached_early_exit():
                     break
         return min_val, max_val, min_alpha, max_alpha, unique_colors_capped
 
     if color_type == 4:
         if bit_depth == 8:
-            for off in range(0, width * 2, 2):
-                g = cur_row[off]
-                a = cur_row[off + 1]
+            for g, a in struct.iter_unpack("BB", cur_row[: width * 2]):
                 if a == 0:
-                    _record_witness((0, 0))
+                    pixel_ga = (0, 0)
+                    if pixel_ga in unique_colors:
+                        continue
+                    _record_witness(pixel_ga)
                     min_alpha = min(min_alpha, 0)
                     max_alpha = max(max_alpha, 0)
                 else:
-                    _record_witness((g, a))
-                    min_val = min(min_val, g)
-                    max_val = max(max_val, g)
-                    min_alpha = min(min_alpha, a)
-                    max_alpha = max(max_alpha, a)
+                    pixel_ga = (g, a)
+                    if pixel_ga in unique_colors:
+                        continue
+                    _record_witness(pixel_ga)
+                    if g < min_val:
+                        min_val = g
+                    if g > max_val:
+                        max_val = g
+                    if a < min_alpha:
+                        min_alpha = a
+                    if a > max_alpha:
+                        max_alpha = a
                 if _reached_early_exit():
                     break
         else:  # 16-bit grayscale + alpha (preserve full 16-bit precision)
-            for off in range(0, width * 4, 4):
-                g = (cur_row[off] << 8) | cur_row[off + 1]
-                a = (cur_row[off + 2] << 8) | cur_row[off + 3]
+            for g, a in struct.iter_unpack(">HH", cur_row[: width * 4]):
                 if a == 0:
-                    _record_witness((0, 0))
+                    pixel_ga = (0, 0)
+                    if pixel_ga in unique_colors:
+                        continue
+                    _record_witness(pixel_ga)
                     min_alpha = min(min_alpha, 0)
                     max_alpha = max(max_alpha, 0)
                 else:
-                    _record_witness((g, a))
-                    min_val = min(min_val, g)
-                    max_val = max(max_val, g)
-                    min_alpha = min(min_alpha, a)
-                    max_alpha = max(max_alpha, a)
+                    pixel_ga = (g, a)
+                    if pixel_ga in unique_colors:
+                        continue
+                    _record_witness(pixel_ga)
+                    if g < min_val:
+                        min_val = g
+                    if g > max_val:
+                        max_val = g
+                    if a < min_alpha:
+                        min_alpha = a
+                    if a > max_alpha:
+                        max_alpha = a
                 if _reached_early_exit():
                     break
         return min_val, max_val, min_alpha, max_alpha, unique_colors_capped
@@ -512,51 +554,95 @@ def _inspect_scanline(
     # color_type in (2, 6): RGB or RGBA
     has_alpha = color_type == 6
     if bit_depth == 8:
-        for off in range(0, width * bpp, bpp):
-            r = cur_row[off]
-            g = cur_row[off + 1]
-            b = cur_row[off + 2]
-            if has_alpha:
-                a = cur_row[off + 3]
-            elif trns_rgb is not None and (r, g, b) == trns_rgb:
-                a = 0
-            else:
-                a = 255
-            if a == 0:
-                _record_witness((0, 0, 0, 0))
-                min_alpha = min(min_alpha, 0)
-                max_alpha = max(max_alpha, 0)
-            else:
-                _record_witness((r, g, b, a))
-                min_val = min(min_val, r, g, b)
-                max_val = max(max_val, r, g, b)
-                min_alpha = min(min_alpha, a)
-                max_alpha = max(max_alpha, a)
-            if _reached_early_exit():
-                break
+        if has_alpha:
+            for r, g, b, a in struct.iter_unpack("BBBB", cur_row[: width * 4]):
+                if a == 0:
+                    pixel_rgba = (0, 0, 0, 0)
+                    if pixel_rgba in unique_colors:
+                        continue
+                    _record_witness(pixel_rgba)
+                    min_alpha = min(min_alpha, 0)
+                    max_alpha = max(max_alpha, 0)
+                else:
+                    pixel_rgba = (r, g, b, a)
+                    if pixel_rgba in unique_colors:
+                        continue
+                    _record_witness(pixel_rgba)
+                    min_val = min(min_val, r, g, b)
+                    max_val = max(max_val, r, g, b)
+                    if a < min_alpha:
+                        min_alpha = a
+                    if a > max_alpha:
+                        max_alpha = a
+                if _reached_early_exit():
+                    break
+        else:
+            for r, g, b in struct.iter_unpack("BBB", cur_row[: width * 3]):
+                if trns_rgb is not None and (r, g, b) == trns_rgb:
+                    pixel_rgba = (0, 0, 0, 0)
+                    if pixel_rgba in unique_colors:
+                        continue
+                    _record_witness(pixel_rgba)
+                    min_alpha = min(min_alpha, 0)
+                    max_alpha = max(max_alpha, 0)
+                else:
+                    pixel_rgba = (r, g, b, 255)
+                    if pixel_rgba in unique_colors:
+                        continue
+                    _record_witness(pixel_rgba)
+                    min_val = min(min_val, r, g, b)
+                    max_val = max(max_val, r, g, b)
+                    if min_alpha > 255:
+                        min_alpha = 255
+                    if max_alpha < 255:
+                        max_alpha = 255
+                if _reached_early_exit():
+                    break
     else:  # 16-bit RGB / RGBA (preserve full 16-bit precision)
-        for off in range(0, width * bpp, bpp):
-            r = (cur_row[off] << 8) | cur_row[off + 1]
-            g = (cur_row[off + 2] << 8) | cur_row[off + 3]
-            b = (cur_row[off + 4] << 8) | cur_row[off + 5]
-            if has_alpha:
-                a = (cur_row[off + 6] << 8) | cur_row[off + 7]
-            elif trns_rgb is not None and (r, g, b) == trns_rgb:
-                a = 0
-            else:
-                a = max_sample
-            if a == 0:
-                _record_witness((0, 0, 0, 0))
-                min_alpha = min(min_alpha, 0)
-                max_alpha = max(max_alpha, 0)
-            else:
-                _record_witness((r, g, b, a))
-                min_val = min(min_val, r, g, b)
-                max_val = max(max_val, r, g, b)
-                min_alpha = min(min_alpha, a)
-                max_alpha = max(max_alpha, a)
-            if _reached_early_exit():
-                break
+        if has_alpha:
+            for r, g, b, a in struct.iter_unpack(">HHHH", cur_row[: width * 8]):
+                if a == 0:
+                    pixel_rgba = (0, 0, 0, 0)
+                    if pixel_rgba in unique_colors:
+                        continue
+                    _record_witness(pixel_rgba)
+                    min_alpha = min(min_alpha, 0)
+                    max_alpha = max(max_alpha, 0)
+                else:
+                    pixel_rgba = (r, g, b, a)
+                    if pixel_rgba in unique_colors:
+                        continue
+                    _record_witness(pixel_rgba)
+                    min_val = min(min_val, r, g, b)
+                    max_val = max(max_val, r, g, b)
+                    if a < min_alpha:
+                        min_alpha = a
+                    if a > max_alpha:
+                        max_alpha = a
+                if _reached_early_exit():
+                    break
+        else:
+            for r, g, b in struct.iter_unpack(">HHH", cur_row[: width * 6]):
+                if trns_rgb is not None and (r, g, b) == trns_rgb:
+                    pixel_rgba = (0, 0, 0, 0)
+                    if pixel_rgba in unique_colors:
+                        continue
+                    _record_witness(pixel_rgba)
+                    min_alpha = min(min_alpha, 0)
+                    max_alpha = max(max_alpha, 0)
+                else:
+                    pixel_rgba = (r, g, b, max_sample)
+                    if pixel_rgba in unique_colors:
+                        continue
+                    _record_witness(pixel_rgba)
+                    min_val = min(min_val, r, g, b)
+                    max_val = max(max_val, r, g, b)
+                    if max_sample < min_alpha:
+                        min_alpha = max_sample
+                    if max_sample > max_alpha:
+                        max_alpha = max_sample
+                if _reached_early_exit():
+                    break
     return min_val, max_val, min_alpha, max_alpha, unique_colors_capped
 
 
@@ -567,191 +653,20 @@ def is_png_non_blank(png_path: Path) -> tuple[bool, dict[str, Any]]:
     except IphoneBridgeError as exc:
         return False, {"reason": str(exc)}
 
-    data, read_err = _read_regular_png_bytes(clean_path)
-    if data is None:
-        return False, read_err
+    parsed, parse_err = parse_and_validate_png_file(clean_path)
+    if parsed is None:
+        return False, parse_err
 
-    if not data.startswith(_PNG_SIGNATURE):
-        return False, {"reason": "invalid_png_signature", "file_size": len(data)}
-
-    offset = len(_PNG_SIGNATURE)
-    ihdr: tuple[int, int, int, int, int, int, int] | None = None
-    palette: list[tuple[int, int, int]] | None = None
-    seen_trns = False
-    trns_palette: bytes | None = None
-    trns_gray: int | None = None
-    trns_rgb: tuple[int, int, int] | None = None
-    idat_parts: list[bytes] = []
-    seen_idat = False
-    idat_finished = False
-    saw_iend = False
-    chunk_index = 0
-
-    while offset < len(data):
-        if offset + 12 > len(data):
-            return False, {"reason": "truncated_chunk_header", "file_size": len(data)}
-        chunk_len = struct.unpack_from(">I", data, offset)[0]
-        chunk_type = data[offset + 4 : offset + 8]
-        data_start = offset + 8
-        data_end = data_start + chunk_len
-        crc_end = data_end + 4
-        if crc_end > len(data):
-            return False, {"reason": "truncated_chunk_data", "file_size": len(data)}
-
-        chunk_payload = data[data_start:data_end]
-        expected_crc = struct.unpack_from(">I", data, data_end)[0]
-        actual_crc = zlib.crc32(chunk_type + chunk_payload) & 0xFFFFFFFF
-        if actual_crc != expected_crc:
-            return False, {"reason": "invalid_chunk_crc", "file_size": len(data)}
-
-        if not all((65 <= b <= 90) or (97 <= b <= 122) for b in chunk_type):
-            return False, {"reason": "invalid_chunk_type", "file_size": len(data)}
-
-        if chunk_index == 0:
-            if chunk_type != b"IHDR" or chunk_len != 13:
-                return False, {"reason": "missing_or_invalid_ihdr", "file_size": len(data)}
-            ihdr = struct.unpack(">IIBBBBB", chunk_payload)
-        elif chunk_type == b"IHDR":
-            return False, {"reason": "duplicate_ihdr", "file_size": len(data)}
-        elif chunk_type == b"PLTE":
-            if seen_idat or seen_trns:
-                return False, {"reason": "invalid_plte_order", "file_size": len(data)}
-            if palette is not None:
-                return False, {"reason": "duplicate_plte", "file_size": len(data)}
-            if ihdr is not None and ihdr[3] in (0, 4):
-                return False, {"reason": "invalid_plte_for_color_type", "file_size": len(data)}
-            if chunk_len < 3 or chunk_len > 768 or chunk_len % 3 != 0:
-                return False, {"reason": "invalid_plte_length", "file_size": len(data)}
-            palette = [
-                (chunk_payload[i], chunk_payload[i + 1], chunk_payload[i + 2])
-                for i in range(0, chunk_len, 3)
-            ]
-        elif chunk_type == b"tRNS":
-            if seen_idat:
-                return False, {"reason": "invalid_trns_order", "file_size": len(data)}
-            if seen_trns:
-                return False, {"reason": "duplicate_trns", "file_size": len(data)}
-            seen_trns = True
-            assert ihdr is not None
-            bd = ihdr[2]
-            ct = ihdr[3]
-            max_trns_sample = (1 << bd) - 1 if bd in (1, 2, 4, 8, 16) else None
-            if ct == 0:
-                if chunk_len != 2:
-                    return False, {"reason": "invalid_trns_length", "file_size": len(data)}
-                trns_gray = struct.unpack(">H", chunk_payload)[0]
-                if max_trns_sample is not None and trns_gray > max_trns_sample:
-                    return False, {"reason": "invalid_trns_value", "file_size": len(data)}
-            elif ct == 2:
-                if chunk_len != 6:
-                    return False, {"reason": "invalid_trns_length", "file_size": len(data)}
-                trns_rgb = struct.unpack(">HHH", chunk_payload)
-                if max_trns_sample is not None and any(v > max_trns_sample for v in trns_rgb):
-                    return False, {"reason": "invalid_trns_value", "file_size": len(data)}
-            elif ct == 3:
-                if palette is None:
-                    return False, {"reason": "invalid_trns_order", "file_size": len(data)}
-                if chunk_len == 0 or chunk_len > len(palette):
-                    return False, {"reason": "invalid_trns_length", "file_size": len(data)}
-                trns_palette = chunk_payload
-            else:
-                return False, {"reason": "invalid_trns_for_color_type", "file_size": len(data)}
-        elif chunk_type == b"IDAT":
-            if idat_finished:
-                return False, {"reason": "non_consecutive_idat", "file_size": len(data)}
-            seen_idat = True
-            idat_parts.append(chunk_payload)
-        elif chunk_type == b"IEND":
-            if chunk_len != 0:
-                return False, {"reason": "invalid_iend_length", "file_size": len(data)}
-            if crc_end != len(data):
-                return False, {"reason": "trailing_data_after_iend", "file_size": len(data)}
-            saw_iend = True
-            offset = crc_end
-            break
-        else:
-            if (chunk_type[0] & 0x20) == 0:
-                chunk_name = chunk_type.decode("ascii", errors="replace")
-                return False, {
-                    "reason": f"unknown_critical_chunk:{chunk_name}",
-                    "file_size": len(data),
-                }
-            if seen_idat:
-                idat_finished = True
-
-        offset = crc_end
-        chunk_index += 1
-
-    if ihdr is None or not idat_parts or not saw_iend:
-        return False, {"reason": "incomplete_png_chunks", "file_size": len(data)}
-
-    width, height, bit_depth, color_type, compression, filter_method, interlace = ihdr
-    channels = _COLOR_TYPE_CHANNELS.get(color_type)
-    valid_depths = _VALID_BIT_DEPTHS.get(color_type)
-    if (
-        width <= 0
-        or height <= 0
-        or width * height > _MAX_PNG_PIXELS
-        or channels is None
-        or valid_depths is None
-        or bit_depth not in valid_depths
-        or compression != 0
-        or filter_method != 0
-        or interlace not in (0, 1)
-    ):
-        return False, {
-            "reason": "invalid_ihdr_metadata",
-            "width": width,
-            "height": height,
-            "bit_depth": bit_depth,
-            "color_type": color_type,
-            "file_size": len(data),
-        }
-
-    meta: dict[str, Any] = {
-        "width": width,
-        "height": height,
-        "bit_depth": bit_depth,
-        "color_type": color_type,
-        "interlace": interlace,
-        "file_size": len(data),
-    }
-
-    if color_type == 3:
-        if palette is None:
-            return False, {**meta, "reason": "missing_plte"}
-        if len(palette) > (1 << bit_depth):
-            return False, {**meta, "reason": "invalid_plte_length"}
-
-    passes = _png_pass_dimensions(width, height, interlace)
-    expected_raw_bytes = 0
-    for pw, ph in passes:
-        stride = (pw * channels * bit_depth + 7) // 8
-        expected_raw_bytes += ph * (1 + stride)
-
-    if expected_raw_bytes <= 0 or expected_raw_bytes > _MAX_DECOMPRESSED_BYTES:
-        return False, {**meta, "reason": "decompressed_size_exceeded"}
-
-    compressed = b"".join(idat_parts)
-    try:
-        decomp = zlib.decompressobj()
-        raw_pixels = decomp.decompress(compressed, expected_raw_bytes + 1)
-        if len(raw_pixels) > expected_raw_bytes or decomp.unconsumed_tail:
-            return False, {**meta, "reason": "decompressed_size_exceeded"}
-        if not decomp.eof:
-            tail = decomp.flush()
-            if not decomp.eof:
-                return False, {**meta, "reason": "truncated_zlib_stream"}
-            if len(raw_pixels) + len(tail) > expected_raw_bytes:
-                return False, {**meta, "reason": "decompressed_size_exceeded"}
-            raw_pixels += tail
-        if decomp.unused_data:
-            return False, {**meta, "reason": "trailing_zlib_data"}
-    except zlib.error as exc:
-        return False, {**meta, "reason": f"zlib_error: {exc}"}
-
-    if len(raw_pixels) != expected_raw_bytes:
-        return False, {**meta, "reason": "unexpected_pixel_byte_count"}
+    bit_depth = parsed.bit_depth
+    color_type = parsed.color_type
+    channels = parsed.channels
+    palette = parsed.palette
+    trns_palette = parsed.trns_palette
+    trns_gray = parsed.trns_gray
+    trns_rgb = parsed.trns_rgb
+    passes = parsed.passes
+    raw_pixels = parsed.raw_pixels
+    meta = dict(parsed.meta)
 
     bpp = max(1, (channels * bit_depth + 7) // 8)
     max_sample = 65535 if bit_depth == 16 else 255
@@ -763,39 +678,104 @@ def is_png_non_blank(png_path: Path) -> tuple[bool, dict[str, Any]]:
     min_alpha = max_sample
     max_alpha = 0
     cursor = 0
+    early_exited = False
 
     for pw, ph in passes:
         stride = (pw * channels * bit_depth + 7) // 8
-        zero_row = b"\x00" * stride
-        prev_row = zero_row
-        uniform_row: bytes | None = None
+        row_step = 1 + stride
+        pass_end = cursor + ph * row_step
 
-        for row_idx in range(ph):
+        if early_exited:
+            cursor = pass_end
+            continue
+
+        zero_row = b"\x00" * stride
+        zero_tail = b"\x00" * (stride - bpp) if stride > bpp else b""
+        zero_alpha_row = b"\x00" * pw if (color_type == 6 and bit_depth == 8) else None
+        swar_masks: tuple[int, int] | None = None
+        prev_row = zero_row
+        prev_uniform_px: bytes | None = (
+            b"\x00" * bpp if (bit_depth in (8, 16) and stride == pw * bpp) else None
+        )
+        prev_inspected_row: bytes | None = None
+
+        for _row_idx in range(ph):
+            if color_type != 3 and len(unique_colors) >= 16:
+                cur_spread = max(max(0, max_val - min_val), max(0, max_alpha - min_alpha))
+                if cur_spread >= early_exit_spread:
+                    early_exited = True
+                    cursor = pass_end
+                    break
+
             filter_type = raw_pixels[cursor]
-            row_raw = raw_pixels[cursor + 1 : cursor + 1 + stride]
-            cursor += 1 + stride
+            row_raw = raw_pixels[cursor + 1 : cursor + row_step]
+            cursor += row_step
 
             if filter_type not in (0, 1, 2, 3, 4):
                 return False, {**meta, "reason": f"Unsupported PNG filter type {filter_type}"}
 
-            # Once confirmed non-blank on non-indexed PNGs, still check remaining filter bytes.
-            cur_spread = max(max(0, max_val - min_val), max(0, max_alpha - min_alpha))
-            if color_type != 3 and len(unique_colors) >= 16 and cur_spread >= early_exit_spread:
-                continue
+            if (
+                filter_type == 2
+                and swar_masks is None
+                and row_raw != zero_row
+                and prev_row != zero_row
+            ):
+                swar_masks = (
+                    int.from_bytes(b"\x7f" * stride, "little"),
+                    int.from_bytes(b"\x80" * stride, "little"),
+                )
 
             try:
-                cur_row = _unfilter_scanline(filter_type, row_raw, prev_row, bpp, zero_row)
+                cur_row = _unfilter_scanline(
+                    filter_type,
+                    row_raw,
+                    prev_row,
+                    bpp,
+                    zero_row,
+                    zero_tail=zero_tail,
+                    prev_uniform_px=prev_uniform_px,
+                    swar_masks=swar_masks,
+                )
             except ValueError as exc:
                 return False, {**meta, "reason": str(exc)}
             prev_row = cur_row
 
-            if uniform_row is not None and cur_row == uniform_row:
+            if cur_row == prev_inspected_row:
+                continue
+
+            if bit_depth in (8, 16) and stride == pw * bpp:
+                first_px = cur_row[:bpp]
+                if pw == 1 or cur_row == first_px * pw:
+                    prev_uniform_px = first_px
+                    inspect_row = first_px
+                    inspect_width = 1
+                else:
+                    prev_uniform_px = None
+                    inspect_row = cur_row
+                    inspect_width = pw
+            else:
+                prev_uniform_px = None
+                inspect_row = cur_row
+                inspect_width = pw
+
+            if inspect_width > 1 and zero_alpha_row is not None and cur_row[3::4] == zero_alpha_row:
+                trans_px = (0, 0, 0, 0)
+                if trans_px not in unique_colors:
+                    if len(unique_colors) < _MAX_UNIQUE_COLOR_WITNESSES:
+                        unique_colors.add(trans_px)
+                    else:
+                        unique_colors_capped = True
+                if min_alpha > 0:
+                    min_alpha = 0
+                if max_alpha < 0:
+                    max_alpha = 0
+                prev_inspected_row = cur_row
                 continue
 
             try:
                 min_val, max_val, min_alpha, max_alpha, unique_colors_capped = _inspect_scanline(
-                    cur_row,
-                    width=pw,
+                    inspect_row,
+                    width=inspect_width,
                     color_type=color_type,
                     bit_depth=bit_depth,
                     bpp=bpp,
@@ -814,11 +794,7 @@ def is_png_non_blank(png_path: Path) -> tuple[bool, dict[str, Any]]:
             except ValueError as exc:
                 return False, {**meta, "reason": str(exc)}
 
-            if row_idx == 0 and bit_depth in (8, 16) and len(cur_row) >= bpp:
-                # Safe to skip identical future rows once row 0 (and its palette index) validated.
-                candidate_uniform = cur_row[:bpp] * pw
-                if cur_row == candidate_uniform:
-                    uniform_row = candidate_uniform
+            prev_inspected_row = cur_row
 
     spread = max(max(0, max_val - min_val), max(0, max_alpha - min_alpha))
     meta["unique_pixels"] = len(unique_colors)
@@ -1008,7 +984,11 @@ def run_iphone_smoke_test(
 
     current_step = "check_environment"
     try:
-        env = bridge.check_environment()
+        prefetched_devices: list[SimulatorDevice] | None = None
+        if type(bridge) is IphoneBridge:
+            env, prefetched_devices = bridge.probe_environment_and_devices()
+        else:
+            env = bridge.check_environment()
         if not env.simctl_available:
             return _fail(
                 "check_environment",
@@ -1026,7 +1006,7 @@ def run_iphone_smoke_test(
         )
 
         current_step = "list_devices"
-        devices = bridge.list_devices()
+        devices = prefetched_devices if prefetched_devices is not None else bridge.list_devices()
         selected = _select_simulator_device(devices, device)
         steps.append(
             {

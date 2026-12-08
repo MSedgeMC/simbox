@@ -1,17 +1,21 @@
 from __future__ import annotations
 
+import json
 import os
 import plistlib
+import random
 import struct
+import subprocess
 import zlib
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
 import simbox.smoke as smoke_mod
 from simbox.errors import IphoneBridgeError, SshError, VmError
 from simbox.iphone import (
+    _ENV_AND_DEVICES_PROBE_CMD,
     GuestEnvironmentInfo,
     GuestSshClient,
     IphoneBridge,
@@ -24,6 +28,7 @@ from simbox.smoke import (
     _paeth_predictor,
     _resolve_app_bundle_id,
     _select_simulator_device,
+    _unfilter_scanline,
     is_png_non_blank,
     run_iphone_smoke_test,
 )
@@ -1311,3 +1316,391 @@ class TestRunIphoneSmokeTest:
         )
         assert res_fail.passed is False
         assert events_fail == []
+
+    def test_real_iphone_bridge_uses_single_compound_probe_call(self, tmp_path: Path) -> None:
+        ssh = MagicMock(spec=GuestSshClient)
+        udid = "12345678-1234-1234-1234-1234567890AB"
+        compound_out = (
+            "MACOS_VERSION=27.2.1\n"
+            "MACOS_BUILD=26B131\n"
+            "ARCH=arm64\n"
+            "XCODE_VERSION=Xcode 18.0\n"
+            "SIMCTL_AVAILABLE=1\n"
+            "SIMCTL_JSON_BEGIN\n"
+            + json.dumps(
+                {
+                    "runtimes": [{"name": "iOS 27.2", "isAvailable": True}],
+                    "devices": {
+                        "com.apple.CoreSimulator.SimRuntime.iOS-27-2": [
+                            {
+                                "udid": udid,
+                                "name": "iPhone Duo",
+                                "state": "Booted",
+                                "isAvailable": True,
+                            }
+                        ]
+                    },
+                }
+            )
+            + "\nSIMCTL_JSON_END\n"
+        )
+        grad_rows = [bytes(b for x in range(16) for b in (x * 15, y * 15, 200)) for y in range(16)]
+        sample_png_path = _write_png(tmp_path / "sample.png", 16, 16, grad_rows, color_type=2)
+        sample_png_bytes = sample_png_path.read_bytes()
+
+        ssh.run.side_effect = [
+            subprocess.CompletedProcess(args=["ssh"], returncode=0, stdout=compound_out, stderr=""),
+            subprocess.CompletedProcess(args=["ssh"], returncode=0, stdout="ready\n", stderr=""),
+            subprocess.CompletedProcess(args=["ssh"], returncode=0, stdout="opened\n", stderr=""),
+        ]
+
+        def fake_stdout_to_file(
+            _cmd: str, dest_path: Path, *, max_bytes: int, timeout: float = 60.0
+        ) -> int:
+            assert max_bytes == 100 * 1024 * 1024
+            dest_path.write_bytes(sample_png_bytes)
+            return len(sample_png_bytes)
+
+        ssh.run_stdout_to_file.side_effect = fake_stdout_to_file
+
+        bridge = IphoneBridge(ssh)
+        out_png = tmp_path / "compound-out.png"
+        res = run_iphone_smoke_test(bridge, "ios27", screenshot_out=out_png, settle_seconds=0.0)
+        assert res.passed is True
+        assert res.device_udid == udid
+        assert [s["step"] for s in res.steps] == [
+            "check_environment",
+            "list_devices",
+            "bootstatus",
+            "open_url",
+            "screenshot",
+            "verify_png",
+        ]
+        # Probe used ONE compound SSH command instead of separate env + list_devices calls.
+        assert ssh.run.call_args_list[0].args[0] == _ENV_AND_DEVICES_PROBE_CMD
+        assert ssh.run.call_args_list[0].kwargs.get("retry_on_stale_mux") is True
+        assert ssh.run.call_count == 3
+        ssh.run_stdout_to_file.assert_called_once()
+
+
+class TestPngOptimizerEquivalenceAndPerformance:
+    @staticmethod
+    def _ref_unfilter(filter_type: int, raw: bytes, prev: bytes, bpp: int) -> bytes:
+        length = len(raw)
+        out = bytearray(length)
+        if filter_type == 0:
+            return raw
+        if filter_type == 1:
+            for i in range(length):
+                left = out[i - bpp] if i >= bpp else 0
+                out[i] = (raw[i] + left) & 0xFF
+        elif filter_type == 2:
+            for i in range(length):
+                out[i] = (raw[i] + prev[i]) & 0xFF
+        elif filter_type == 3:
+            for i in range(length):
+                left = out[i - bpp] if i >= bpp else 0
+                out[i] = (raw[i] + ((left + prev[i]) >> 1)) & 0xFF
+        elif filter_type == 4:
+            for i in range(length):
+                left = out[i - bpp] if i >= bpp else 0
+                up = prev[i]
+                up_left = prev[i - bpp] if i >= bpp else 0
+                out[i] = (raw[i] + _paeth_predictor(left, up, up_left)) & 0xFF
+        return bytes(out)
+
+    def test_unfilter_differential_equivalence_across_all_filters_and_bpps(self) -> None:
+        rng = random.Random(2083)
+        for bpp in (1, 2, 3, 4, 6, 8):
+            stride = bpp * 19
+            zero_row = b"\x00" * stride
+            zero_tail = b"\x00" * (stride - bpp)
+            swar_masks = (
+                int.from_bytes(b"\x7f" * stride, "little"),
+                int.from_bytes(b"\x80" * stride, "little"),
+            )
+            uniform_px = bytes(rng.randrange(256) for _ in range(bpp))
+            uniform_row = uniform_px * 19
+            rand_row_a = bytes(rng.randrange(256) for _ in range(stride))
+            rand_row_b = bytes(rng.randrange(256) for _ in range(stride))
+
+            prev_cases: list[tuple[bytes, bytes | None]] = [
+                (zero_row, b"\x00" * bpp),
+                (uniform_row, uniform_px),
+                (rand_row_a, None),
+            ]
+            raw_cases = [
+                zero_row,
+                uniform_px + zero_tail,
+                bytes((uniform_px[i] - (uniform_px[i] >> 1)) & 0xFF for i in range(bpp))
+                + zero_tail,
+                rand_row_b,
+                b"\xff" * stride,
+            ]
+            for flt in (0, 1, 2, 3, 4):
+                for prev, prev_uni in prev_cases:
+                    for raw in raw_cases:
+                        expected = self._ref_unfilter(flt, raw, prev, bpp)
+                        actual = _unfilter_scanline(
+                            flt,
+                            raw,
+                            prev,
+                            bpp,
+                            zero_row,
+                            zero_tail=zero_tail,
+                            prev_uniform_px=prev_uni,
+                            swar_masks=swar_masks,
+                        )
+                        assert actual == expected, (
+                            f"Mismatch for filter={flt}, bpp={bpp}, prev_uni={prev_uni!r}"
+                        )
+
+    def test_near_blank_last_pixel_and_invalid_filter_after_early_exit(
+        self, tmp_path: Path
+    ) -> None:
+        # 1. Near-blank 32x32 RGBA PNG where ONLY the very last pixel differs across all 5 filters.
+        w, h = 32, 32
+        solid_row = b"\x22\x22\x22\xff" * w
+        last_row = b"\x22\x22\x22\xff" * (w - 1) + b"\x22\x22\x23\xff"
+        rows = [solid_row] * (h - 1) + [last_row]
+        for flt in (0, 1, 2, 3, 4):
+            p = _write_png(
+                tmp_path / f"last-px-{flt}.png", w, h, rows, color_type=6, filter_type=flt
+            )
+            ok, meta = is_png_non_blank(p)
+            assert ok is True
+            assert meta["unique_pixels"] == 2
+            assert meta["channel_spread"] == 1
+
+        # 2. Invalid filter byte AFTER early-exit triggers on row 0 (non-interlaced).
+        ihdr = struct.pack(">IIBBBBB", 32, 8, 8, 2, 0, 0, 0)
+        row0 = bytes(b for x in range(32) for b in ((x * 8) % 256, (x * 5) % 256, 255 - x * 7))
+        good_row = b"\x00" + row0
+        bad_row = b"\x09" + row0  # invalid filter type 9 on row 5 (after early exit!)
+        raw_stream = good_row * 5 + bad_row + good_row * 2
+        bad_after_ee = tmp_path / "bad-filter-after-early-exit.png"
+        bad_after_ee.write_bytes(
+            b"\x89PNG\r\n\x1a\n"
+            + _make_png_chunk(b"IHDR", ihdr)
+            + _make_png_chunk(b"IDAT", zlib.compress(raw_stream))
+            + _make_png_chunk(b"IEND", b"")
+        )
+        ok_ee, meta_ee = is_png_non_blank(bad_after_ee)
+        assert ok_ee is False
+        assert meta_ee["reason"] == "Unsupported PNG filter type 9"
+
+        # 3. Invalid filter byte in a LATER Adam7 pass after early-exit triggers in pass 1.
+        ihdr_a7 = struct.pack(">IIBBBBB", 160, 16, 8, 2, 0, 0, 1)
+        a7_buf = bytearray()
+        for pass_idx, (x0, y0, dx, dy) in enumerate(_ADAM7_PASSES):
+            pw = (160 - x0 + dx - 1) // dx
+            ph = (16 - y0 + dy - 1) // dy
+            if pw <= 0 or ph <= 0:
+                continue
+            for py in range(ph):
+                flt_byte = 7 if (pass_idx == 6 and py == ph - 1) else 0
+                a7_buf.append(flt_byte)
+                for px in range(pw):
+                    a7_buf.extend(((px * 13) % 256, (py * 29) % 256, ((px + py) * 7) % 256))
+        bad_a7 = tmp_path / "bad-adam7-later-pass.png"
+        bad_a7.write_bytes(
+            b"\x89PNG\r\n\x1a\n"
+            + _make_png_chunk(b"IHDR", ihdr_a7)
+            + _make_png_chunk(b"IDAT", zlib.compress(bytes(a7_buf)))
+            + _make_png_chunk(b"IEND", b"")
+        )
+        ok_a7, meta_a7 = is_png_non_blank(bad_a7)
+        assert ok_a7 is False
+        assert meta_a7["reason"] == "Unsupported PNG filter type 7"
+
+    def test_zero_length_idat_chunks_valid_and_only_empty_idat_fails_cleanly(
+        self, tmp_path: Path
+    ) -> None:
+        ihdr = struct.pack(">IIBBBBB", 2, 2, 8, 2, 0, 0, 0)
+        row0 = b"\x00" + b"\x00\x00\x00" + b"\xff\xff\xff"
+        row1 = b"\x00" + b"\x10\x20\x30" + b"\x40\x50\x60"
+        zdata = zlib.compress(row0 + row1)
+        mid = len(zdata) // 2
+
+        # (a) Valid PNG with empty IDAT chunks interspersed consecutively with non-empty IDATs.
+        interspersed = tmp_path / "empty-idat-interspersed.png"
+        interspersed.write_bytes(
+            b"\x89PNG\r\n\x1a\n"
+            + _make_png_chunk(b"IHDR", ihdr)
+            + _make_png_chunk(b"IDAT", b"")
+            + _make_png_chunk(b"IDAT", zdata[:mid])
+            + _make_png_chunk(b"IDAT", b"")
+            + _make_png_chunk(b"IDAT", zdata[mid:])
+            + _make_png_chunk(b"IDAT", b"")
+            + _make_png_chunk(b"IEND", b"")
+        )
+        ok, meta = is_png_non_blank(interspersed)
+        assert ok is True
+        assert meta["width"] == 2
+        assert meta["height"] == 2
+
+        # (b) PNG with ONLY empty IDAT chunk(s) passes chunk-completeness and fails zlib cleanly.
+        only_empty = tmp_path / "only-empty-idat.png"
+        only_empty.write_bytes(
+            b"\x89PNG\r\n\x1a\n"
+            + _make_png_chunk(b"IHDR", ihdr)
+            + _make_png_chunk(b"IDAT", b"")
+            + _make_png_chunk(b"IDAT", b"")
+            + _make_png_chunk(b"IEND", b"")
+        )
+        ok_empty, meta_empty = is_png_non_blank(only_empty)
+        assert ok_empty is False
+        assert meta_empty["reason"] == "truncated_zlib_stream"
+
+    def test_many_tiny_and_empty_idat_chunks_coalesce_without_view_list(
+        self, tmp_path: Path
+    ) -> None:
+        from simbox._png import parse_and_validate_png_bytes
+
+        # 16x16 pseudo-random RGB image produces hundreds of compressed bytes.
+        rng = random.Random(2083)
+        w, h = 16, 16
+        ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+        raw_rows = b"".join(b"\x00" + rng.randbytes(w * 3) for _ in range(h))
+        zdata = zlib.compress(raw_rows)
+        assert len(zdata) > 400
+
+        seen_payload_types: list[type[object]] = []
+        real_decompressobj = zlib.decompressobj
+
+        class _SpyDecomp:
+            def __init__(self) -> None:
+                self._inner = real_decompressobj()
+
+            def decompress(self, data: object, max_length: int = 0) -> bytes:
+                seen_payload_types.append(type(data))
+                return self._inner.decompress(data, max_length)  # type: ignore[arg-type]
+
+            def flush(self) -> bytes:
+                return self._inner.flush()
+
+            @property
+            def eof(self) -> bool:
+                return self._inner.eof
+
+            @property
+            def unconsumed_tail(self) -> bytes:
+                return self._inner.unconsumed_tail
+
+            @property
+            def unused_data(self) -> bytes:
+                return self._inner.unused_data
+
+        # 1. Single non-empty IDAT (even surrounded by empty IDATs) stays zero-copy memoryview.
+        single_png = (
+            b"\x89PNG\r\n\x1a\n"
+            + _make_png_chunk(b"IHDR", ihdr)
+            + _make_png_chunk(b"IDAT", b"")
+            + _make_png_chunk(b"IDAT", zdata)
+            + _make_png_chunk(b"IDAT", b"")
+            + _make_png_chunk(b"IEND", b"")
+        )
+        with patch("simbox._png.zlib.decompressobj", side_effect=_SpyDecomp):
+            parsed_single, err_single = parse_and_validate_png_bytes(single_png)
+        assert err_single == {}
+        assert parsed_single is not None
+        assert parsed_single.raw_pixels == raw_rows
+        assert seen_payload_types[-1] is memoryview
+
+        # 2. Hundreds of consecutive 1-byte + empty IDAT chunks coalesce into a single bytearray.
+        tiny_chunks = [b"\x89PNG\r\n\x1a\n", _make_png_chunk(b"IHDR", ihdr)]
+        for idx in range(len(zdata)):
+            tiny_chunks.append(_make_png_chunk(b"IDAT", b""))
+            tiny_chunks.append(_make_png_chunk(b"IDAT", zdata[idx : idx + 1]))
+        tiny_chunks.append(_make_png_chunk(b"IDAT", b""))
+        tiny_chunks.append(_make_png_chunk(b"IEND", b""))
+        many_tiny_png = b"".join(tiny_chunks)
+
+        with patch("simbox._png.zlib.decompressobj", side_effect=_SpyDecomp):
+            parsed_tiny, err_tiny = parse_and_validate_png_bytes(many_tiny_png)
+        assert err_tiny == {}
+        assert parsed_tiny is not None
+        assert parsed_tiny.raw_pixels == raw_rows
+        assert seen_payload_types[-1] is bytearray
+
+        tiny_file = tmp_path / "many-tiny-idats.png"
+        tiny_file.write_bytes(many_tiny_png)
+        ok, meta = is_png_non_blank(tiny_file)
+        assert ok is True
+        assert meta["width"] == w
+        assert meta["height"] == h
+
+    def test_large_1206x2622_blank_paeth_sub_average_png_fast_path(self, tmp_path: Path) -> None:
+        # Realistic iPhone 16 Pro / iPhone Duo resolution (1206x2622 RGBA, 12.6 MB raw).
+        w, h = 1206, 2622
+        stride = w * 4
+        ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
+        pixel = b"\x20\x40\x60\xff"
+        zero_tail = b"\x00" * (stride - 4)
+        zero_row = b"\x00" * stride
+
+        # Build exact filtered streams in O(1) without slow Python loops.
+        # Filter 4 (Paeth): row 0 = [4, px, 0...0], rows 1..h-1 = [4, 0...0]
+        paeth_raw = (b"\x04" + pixel + zero_tail) + (b"\x04" + zero_row) * (h - 1)
+        # Filter 1 (Sub): every row = [1, px, 0...0]
+        sub_raw = (b"\x01" + pixel + zero_tail) * h
+        # Filter 3 (Average): row 0 uses Filter 0 (solid), rows 1..h-1 use Filter 3.
+        avg_delta = bytes((pixel[i] - (pixel[i] >> 1)) & 0xFF for i in range(4))
+        avg_raw = (b"\x00" + pixel * w) + (b"\x03" + avg_delta + zero_tail) * (h - 1)
+
+        real_unfilter = smoke_mod._unfilter_scanline
+        for name, raw_stream in (("paeth", paeth_raw), ("sub", sub_raw), ("avg", avg_raw)):
+            png_path = tmp_path / f"blank-iphone-{name}.png"
+            png_path.write_bytes(
+                b"\x89PNG\r\n\x1a\n"
+                + _make_png_chunk(b"IHDR", ihdr)
+                + _make_png_chunk(b"IDAT", zlib.compress(raw_stream, level=1))
+                + _make_png_chunk(b"IEND", b"")
+            )
+            unfilter_records: list[tuple[bool, bytes | None]] = []
+
+            def spy_unfilter(
+                filter_type: int,
+                raw: bytes,
+                prev: bytes,
+                bpp: int,
+                zero_row_arg: bytes,
+                *,
+                zero_tail: bytes | None = None,
+                prev_uniform_px: bytes | None = None,
+                swar_masks: tuple[int, int] | None = None,
+                _records: list[tuple[bool, bytes | None]] = unfilter_records,
+            ) -> bytes:
+                res = real_unfilter(
+                    filter_type,
+                    raw,
+                    prev,
+                    bpp,
+                    zero_row_arg,
+                    zero_tail=zero_tail,
+                    prev_uniform_px=prev_uniform_px,
+                    swar_masks=swar_masks,
+                )
+                _records.append((res is prev, prev_uniform_px))
+                return res
+
+            with (
+                patch.object(smoke_mod, "_unfilter_scanline", side_effect=spy_unfilter),
+                patch.object(
+                    smoke_mod, "_inspect_scanline", wraps=smoke_mod._inspect_scanline
+                ) as spy_inspect,
+            ):
+                ok, meta = is_png_non_blank(png_path)
+            assert ok is False
+            assert meta["reason"] == "blank_uniform_frame"
+            assert meta["width"] == w
+            assert meta["height"] == h
+            assert len(unfilter_records) == h
+            # Rows 1..h-1 must carry prev_uniform_px populated from row 0.
+            assert all(px == pixel for _, px in unfilter_records[1:])
+            # Paeth and Average rows 1..h-1 must return the exact same object (result is prev_row)
+            # via the O(1) fast path without byte-by-byte reallocation.
+            if name in ("paeth", "avg"):
+                assert all(is_same for is_same, _ in unfilter_records[1:])
+            assert spy_inspect.call_count == 1
+            assert spy_inspect.call_args.kwargs["width"] == 1

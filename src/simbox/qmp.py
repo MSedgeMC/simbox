@@ -379,7 +379,7 @@ class QmpClient:
                 )
 
             remaining = self._remaining_timeout(deadline, "read")
-            read_size = min(4096, self.max_line_bytes - len(self._recv_buf) + 1)
+            read_size = min(65536, self.max_line_bytes - len(self._recv_buf) + 1)
             try:
                 sock.settimeout(remaining)
                 chunk = sock.recv(read_size)
@@ -485,7 +485,8 @@ class QmpClient:
             _validate_int(head, "head", minimum=0)
 
         resolved = raw_path.expanduser().resolve()
-        resolved.parent.mkdir(parents=True, exist_ok=True)
+        if not resolved.parent.is_dir():
+            resolved.parent.mkdir(parents=True, exist_ok=True)
         args: dict[str, Any] = {"filename": str(resolved), "format": fmt}
         if device is not None:
             args["device"] = device
