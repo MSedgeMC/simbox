@@ -1,0 +1,868 @@
+from __future__ import annotations
+
+import os
+import platform
+import re
+import shutil
+import subprocess
+from dataclasses import dataclass
+from enum import StrEnum
+from pathlib import Path
+from typing import Any
+
+from simbox.errors import HostCheckError
+from simbox.paths import SimboxPaths, find_engine_tool, find_qemu_binary, find_reims_ctl
+from simbox.profiles import Architecture, VmProfile, get_profile, recommend_resources
+
+MIN_KERNEL_VERSION: tuple[int, int, int] = (7, 2, 0)
+DEFAULT_MIN_FREE_GB = 80
+COW_REFLINK_FSTYPES: frozenset[str] = frozenset({"btrfs", "xfs"})
+
+_DEV_KVM = Path("/dev/kvm")
+_DEV_UDMABUF = Path("/dev/udmabuf")
+_PROC_MEMINFO = Path("/proc/meminfo")
+_PROC_MOUNTS = Path("/proc/mounts")
+
+REQUIRED_HOST_LIBS: tuple[str, ...] = (
+    "libglib-2.0.so.0",
+    "libpixman-1.so.0",
+    "libSDL3.so.0",
+    "libvulkan.so.1",
+    "libgnutls.so.30",
+    "libslirp.so.0",
+    "libusb-1.0.so.0",
+    "libfdt.so.1",
+)
+
+_LIB_PACKAGE_HINTS: dict[str, str] = {
+    "libglib-2.0.so.0": "glib2",
+    "libpixman-1.so.0": "pixman",
+    "libSDL3.so.0": "sdl3",
+    "libvulkan.so.1": "vulkan-icd-loader",
+    "libgnutls.so.30": "gnutls",
+    "libslirp.so.0": "libslirp",
+    "libusb-1.0.so.0": "libusb",
+    "libfdt.so.1": "dtc",
+}
+
+_SW_RENDERER_MARKERS: tuple[str, ...] = ("llvmpipe", "lavapipe", "swiftshader")
+_MACHINE_ABI_QUALIFIER: dict[str, str] = {
+    "x86_64": "x86-64",
+    "amd64": "x86-64",
+    "aarch64": "aarch64",
+    "arm64": "aarch64",
+}
+
+_KERNEL_RE = re.compile(r"^\s*(\d+)\.(\d+)(?:\.(\d+)(?=$|[.\-+_\s])|(?=$|[\-+_\s]))")
+_MEMINFO_LINE_RE = re.compile(r"^([A-Za-z0-9_()]+):\s+(\d+)\s*kB\s*$")
+_GPU_HEADER_RE = re.compile(r"^(GPU\d+)\s*:\s*$")
+_KV_RE = re.compile(r"^\s*([A-Za-z0-9_]+)\s*=\s*(.+?)\s*$")
+_LDCONFIG_LEFT_RE = re.compile(r"^\s*(\S+)\s+\(([^)]*)\)\s*$")
+_OCTAL_ESCAPE_RE = re.compile(r"\\([0-7]{3})")
+_KIB_PER_GIB = 1024.0 * 1024.0
+_BYTES_PER_GIB = 1024.0**3
+
+
+class Severity(StrEnum):
+    OK = "ok"
+    WARN = "warn"
+    FAIL = "fail"
+
+
+@dataclass(frozen=True)
+class CheckResult:
+    """Single host readiness check outcome."""
+
+    name: str
+    severity: Severity
+    summary: str
+    detail: str = ""
+    fix_hint: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "severity": self.severity.value,
+            "summary": self.summary,
+            "detail": self.detail,
+            "fix_hint": self.fix_hint,
+        }
+
+
+@dataclass(frozen=True)
+class HostInfo:
+    """Snapshot of detected Linux host hardware and OS capabilities."""
+
+    kernel_release: str
+    kernel_version: tuple[int, int, int] | None
+    arch: str
+    cpu_count: int
+    ram_total_gib: float
+    swap_total_gib: float
+    disk_free_gib: float
+    disk_fstype: str | None
+    gpus: tuple[dict[str, str], ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "kernel_release": self.kernel_release,
+            "kernel_version": list(self.kernel_version) if self.kernel_version else None,
+            "arch": self.arch,
+            "cpu_count": self.cpu_count,
+            "ram_total_gib": round(self.ram_total_gib, 2),
+            "swap_total_gib": round(self.swap_total_gib, 2),
+            "disk_free_gib": round(self.disk_free_gib, 2),
+            "disk_fstype": self.disk_fstype,
+            "gpus": [dict(gpu) for gpu in self.gpus],
+        }
+
+
+@dataclass(frozen=True)
+class DoctorReport:
+    """Aggregated host verification report produced by simbox doctor."""
+
+    host: HostInfo
+    checks: tuple[CheckResult, ...]
+    profile_name: str | None = None
+
+    @property
+    def ok(self) -> bool:
+        return not any(check.severity is Severity.FAIL for check in self.checks)
+
+    @property
+    def has_warnings(self) -> bool:
+        return any(check.severity is Severity.WARN for check in self.checks)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "has_warnings": self.has_warnings,
+            "profile": self.profile_name,
+            "host": self.host.to_dict(),
+            "checks": [check.to_dict() for check in self.checks],
+        }
+
+
+def parse_kernel_version(release: str) -> tuple[int, int, int]:
+    """Parse a Linux kernel release string (e.g. '7.2.15-4-omarchy') into (major, minor, patch)."""
+    match = _KERNEL_RE.match(release)
+    if not match:
+        raise HostCheckError(f"Unable to parse kernel version from release string: {release!r}")
+    major = int(match.group(1))
+    minor = int(match.group(2))
+    patch = int(match.group(3)) if match.group(3) is not None else 0
+    return (major, minor, patch)
+
+
+def parse_meminfo(content: str) -> tuple[float, float]:
+    """Parse /proc/meminfo text and return (ram_total_gib, swap_total_gib)."""
+    values_kib: dict[str, int] = {}
+    for line in content.splitlines():
+        match = _MEMINFO_LINE_RE.match(line.strip())
+        if match:
+            values_kib[match.group(1)] = int(match.group(2))
+
+    if "MemTotal" not in values_kib:
+        raise HostCheckError("MemTotal not found in /proc/meminfo content")
+
+    ram_gib = values_kib["MemTotal"] / _KIB_PER_GIB
+    swap_gib = values_kib.get("SwapTotal", 0) / _KIB_PER_GIB
+    return (ram_gib, swap_gib)
+
+
+def _append_valid_gpu(gpus: list[dict[str, str]], candidate: dict[str, str] | None) -> None:
+    if candidate is not None and ("device_name" in candidate or "api_version" in candidate):
+        gpus.append(candidate)
+
+
+def parse_vulkaninfo_summary(output: str) -> list[dict[str, str]]:
+    """Extract GPU device summaries from `vulkaninfo --summary` output."""
+    gpus: list[dict[str, str]] = []
+    current: dict[str, str] | None = None
+    in_devices = False
+
+    key_map = {
+        "deviceName": "device_name",
+        "driverName": "driver_name",
+        "driverInfo": "driver_info",
+        "apiVersion": "api_version",
+        "driverVersion": "driver_version",
+        "deviceType": "device_type",
+        "vendorID": "vendor_id",
+        "deviceID": "device_id",
+    }
+
+    for raw_line in output.splitlines():
+        stripped = raw_line.strip()
+        is_indented = bool(raw_line) and raw_line[0].isspace()
+
+        if not in_devices:
+            if not is_indented and stripped == "Devices:":
+                in_devices = True
+            continue
+
+        if not stripped:
+            continue
+
+        if not is_indented:
+            # Skip underline separator lines like "========" or "--------".
+            if set(stripped) <= {"=", "-"}:
+                continue
+            header_match = _GPU_HEADER_RE.match(stripped)
+            if header_match:
+                _append_valid_gpu(gpus, current)
+                current = {"id": header_match.group(1)}
+                continue
+            # Any other non-indented section header ends the Devices: section.
+            if stripped.endswith(":"):
+                _append_valid_gpu(gpus, current)
+                current = None
+                break
+            continue
+
+        if current is None:
+            continue
+
+        kv_match = _KV_RE.match(raw_line)
+        if kv_match:
+            raw_key, value = kv_match.group(1), kv_match.group(2)
+            mapped = key_map.get(raw_key)
+            if mapped is not None:
+                current[mapped] = value
+
+    _append_valid_gpu(gpus, current)
+    return gpus
+
+
+def _unescape_mount_path(raw: str) -> str:
+    return _OCTAL_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 8)), raw)
+
+
+def _normalize_posix_parts(path: Path | str) -> tuple[str, ...]:
+    raw = str(path)
+    if not raw.startswith("/"):
+        raw = str(Path.cwd() / raw)
+    parts: list[str] = ["/"]
+    for part in raw.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if len(parts) > 1:
+                parts.pop()
+            continue
+        parts.append(part)
+    return tuple(parts)
+
+
+def parse_mount_fstype(mounts_content: str, target_path: Path) -> str | None:
+    """Find the filesystem type for target_path via longest mountpoint prefix match."""
+    target_parts = _normalize_posix_parts(target_path)
+    best_len = -1
+    best_fstype: str | None = None
+
+    for line in mounts_content.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        fields = stripped.split()
+        if len(fields) < 3:
+            continue
+        mountpoint = _unescape_mount_path(fields[1])
+        fstype = fields[2]
+        mount_parts = _normalize_posix_parts(mountpoint)
+
+        if len(mount_parts) > len(target_parts):
+            continue
+        if target_parts[: len(mount_parts)] != mount_parts:
+            continue
+
+        # Prefer longest mountpoint; on equal length, later entries shadow earlier ones.
+        if len(mount_parts) >= best_len:
+            best_len = len(mount_parts)
+            best_fstype = fstype
+
+    return best_fstype
+
+
+def parse_ldconfig_libs(output: str, *, machine: str | None = None) -> set[str]:
+    """Parse `ldconfig -p` output into a set of available 64-bit/native shared library sonames."""
+    arch = (machine if machine is not None else platform.machine()).strip().lower()
+    required_abi = _MACHINE_ABI_QUALIFIER.get(arch)
+
+    libs: set[str] = set()
+    for line in output.splitlines():
+        if "=>" not in line:
+            continue
+        left, right = line.split("=>", 1)
+        lib_path = right.strip()
+        # Skip 32-bit compatibility directories as defense-in-depth.
+        if "/lib32/" in lib_path or "/i386-linux-gnu/" in lib_path:
+            continue
+
+        match = _LDCONFIG_LEFT_RE.match(left)
+        if match:
+            soname = match.group(1)
+            abi_tokens = {token.strip().lower() for token in match.group(2).split(",")}
+            if required_abi is not None and required_abi not in abi_tokens:
+                continue
+            libs.add(soname)
+            continue
+
+        if required_abi is None:
+            tokens = left.strip().split()
+            if tokens:
+                libs.add(tokens[0])
+    return libs
+
+
+def _nearest_existing_path(path: Path) -> Path:
+    candidate = path.expanduser()
+    while not candidate.exists() and candidate != candidate.parent:
+        candidate = candidate.parent
+    return candidate
+
+
+def _check_kernel(release: str) -> tuple[CheckResult, tuple[int, int, int] | None]:
+    try:
+        version = parse_kernel_version(release)
+    except HostCheckError as exc:
+        return (
+            CheckResult(
+                name="kernel",
+                severity=Severity.FAIL,
+                summary=f"Could not parse kernel version ({release})",
+                detail=str(exc),
+                fix_hint="Verify uname -r reports a valid Linux 7.2+ kernel.",
+            ),
+            None,
+        )
+
+    if version >= MIN_KERNEL_VERSION:
+        return (
+            CheckResult(
+                name="kernel",
+                severity=Severity.OK,
+                summary=f"Linux {release} (>= 7.2.0)",
+                detail="Meets Linux 7.2+ requirement for reims-vgpu AMD GPU guest-memory safety.",
+            ),
+            version,
+        )
+
+    return (
+        CheckResult(
+            name="kernel",
+            severity=Severity.FAIL,
+            summary=f"Linux {release} is older than required 7.2.0",
+            detail=(
+                "reims-vgpu requires Linux 7.2+ for safe AMD GPU guest-memory mapping "
+                "and udmabuf stability."
+            ),
+            fix_hint="Upgrade the host kernel to Linux 7.2 or newer and reboot.",
+        ),
+        version,
+    )
+
+
+def _check_device_rw(name: str, device_path: Path, fix_hint: str) -> CheckResult:
+    if not device_path.exists():
+        return CheckResult(
+            name=name,
+            severity=Severity.FAIL,
+            summary=f"{device_path} not found",
+            detail=f"Required kernel device {device_path} is missing.",
+            fix_hint=fix_hint,
+        )
+    if not os.access(device_path, os.R_OK | os.W_OK):
+        return CheckResult(
+            name=name,
+            severity=Severity.FAIL,
+            summary=f"{device_path} is not readable/writable by current user",
+            detail=f"Current user lacks R/W permissions on {device_path}.",
+            fix_hint=fix_hint,
+        )
+    return CheckResult(
+        name=name,
+        severity=Severity.OK,
+        summary=f"{device_path} available (R/W)",
+    )
+
+
+def _is_software_vulkan_gpu(gpu: dict[str, str]) -> bool:
+    if gpu.get("device_type") == "PHYSICAL_DEVICE_TYPE_CPU":
+        return True
+    name_lower = gpu.get("device_name", "").lower()
+    driver_lower = gpu.get("driver_name", "").lower()
+    return any(marker in name_lower or marker in driver_lower for marker in _SW_RENDERER_MARKERS)
+
+
+def _check_vulkan() -> tuple[CheckResult, tuple[dict[str, str], ...]]:
+    vulkaninfo = shutil.which("vulkaninfo")
+    if not vulkaninfo:
+        return (
+            CheckResult(
+                name="vulkan",
+                severity=Severity.FAIL,
+                summary="vulkaninfo not found in PATH",
+                detail="Cannot verify Vulkan GPU acceleration required by reims-vgpu.",
+                fix_hint="Install vulkan-tools (Arch: sudo pacman -S vulkan-tools).",
+            ),
+            (),
+        )
+
+    try:
+        proc = subprocess.run(
+            [vulkaninfo, "--summary"],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "LC_ALL": "C"},
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return (
+            CheckResult(
+                name="vulkan",
+                severity=Severity.FAIL,
+                summary="vulkaninfo --summary failed to run",
+                detail=str(exc),
+                fix_hint="Verify Vulkan ICD drivers are installed and functional.",
+            ),
+            (),
+        )
+
+    gpus = parse_vulkaninfo_summary(proc.stdout)
+    if not gpus:
+        stderr_snippet = proc.stderr.strip().splitlines()[:3]
+        detail = " | ".join(stderr_snippet)
+        if proc.returncode != 0:
+            summary = f"vulkaninfo --summary failed (exit {proc.returncode})"
+            detail = detail or f"vulkaninfo exited with status {proc.returncode}."
+        else:
+            summary = "No Vulkan GPUs detected"
+            detail = detail or "vulkaninfo returned no devices."
+        return (
+            CheckResult(
+                name="vulkan",
+                severity=Severity.FAIL,
+                summary=summary,
+                detail=detail,
+                fix_hint="Install Vulkan GPU drivers (e.g. vulkan-radeon / vulkan-intel / nvidia).",
+            ),
+            (),
+        )
+
+    hw_gpus = [gpu for gpu in gpus if not _is_software_vulkan_gpu(gpu)]
+    if hw_gpus:
+        primary = hw_gpus[0]
+        name = primary.get("device_name", "Unknown GPU")
+        driver = primary.get("driver_name", "unknown")
+        api = primary.get("api_version", "unknown")
+        return (
+            CheckResult(
+                name="vulkan",
+                severity=Severity.OK,
+                summary=f"{name} ({driver}, Vulkan {api})",
+                detail=f"Detected {len(hw_gpus)} hardware Vulkan device(s).",
+            ),
+            tuple(gpus),
+        )
+
+    names = ", ".join(gpu.get("device_name", "unknown") for gpu in gpus)
+    return (
+        CheckResult(
+            name="vulkan",
+            severity=Severity.WARN,
+            summary=f"Only software Vulkan renderer detected ({names})",
+            detail="Hardware Vulkan GPU acceleration is strongly recommended for Metal vGPU.",
+            fix_hint="Install hardware Vulkan ICD drivers (e.g. vulkan-radeon).",
+        ),
+        tuple(gpus),
+    )
+
+
+def _check_resources(
+    cpu_count: int,
+    ram_gib: float | None,
+    swap_gib: float,
+    profile: VmProfile | None,
+    *,
+    meminfo_error: str | None = None,
+) -> CheckResult:
+    if ram_gib is None or ram_gib <= 0:
+        return CheckResult(
+            name="resources",
+            severity=Severity.FAIL,
+            summary="Unable to read host memory from /proc/meminfo",
+            detail=meminfo_error or "/proc/meminfo reported 0 GiB RAM.",
+            fix_hint="Ensure /proc/meminfo is readable on this Linux host.",
+        )
+
+    detail_parts = [f"{cpu_count} vCPUs, {ram_gib:.1f} GiB RAM, {swap_gib:.1f} GiB swap"]
+    if profile is not None:
+        rec = recommend_resources(profile, cpu_count, ram_gib)
+        detail_parts.append(
+            f"Recommended for {profile.name}: {rec.cpus} vCPUs / {rec.memory_gb} GiB RAM"
+        )
+        if rec.notes:
+            detail_parts.extend(rec.notes)
+
+    if ram_gib < 6.0 or cpu_count < 2:
+        return CheckResult(
+            name="resources",
+            severity=Severity.FAIL,
+            summary=f"Insufficient host resources ({cpu_count} CPUs, {ram_gib:.1f} GiB RAM)",
+            detail="; ".join(detail_parts),
+            fix_hint="macOS VMs require at least 2 host CPUs and 8 GiB RAM (16 GiB recommended).",
+        )
+    if ram_gib < 12.0 or cpu_count < 4:
+        return CheckResult(
+            name="resources",
+            severity=Severity.WARN,
+            summary=f"Limited host resources ({cpu_count} CPUs, {ram_gib:.1f} GiB RAM)",
+            detail="; ".join(detail_parts),
+            fix_hint="16 GiB+ RAM and 4+ CPUs are recommended for smooth Xcode & Simulator runs.",
+        )
+    return CheckResult(
+        name="resources",
+        severity=Severity.OK,
+        summary=f"{cpu_count} CPUs, {ram_gib:.1f} GiB RAM, {swap_gib:.1f} GiB swap",
+        detail="; ".join(detail_parts),
+    )
+
+
+def _check_disk(paths: SimboxPaths, min_free_gb: int) -> tuple[CheckResult, float, str | None]:
+    target = _nearest_existing_path(paths.home)
+    try:
+        usage = shutil.disk_usage(target)
+    except OSError as exc:
+        return (
+            CheckResult(
+                name="disk",
+                severity=Severity.FAIL,
+                summary=f"Unable to query disk usage at {target}",
+                detail=str(exc),
+                fix_hint="Verify SIMBOX_HOME points to an accessible mounted filesystem.",
+            ),
+            0.0,
+            None,
+        )
+
+    free_gib = usage.free / _BYTES_PER_GIB
+
+    fstype: str | None = None
+    if _PROC_MOUNTS.is_file():
+        try:
+            fstype = parse_mount_fstype(
+                _PROC_MOUNTS.read_text(encoding="utf-8"),
+                target.resolve(),
+            )
+        except OSError:
+            fstype = None
+
+    cow_supported = fstype in COW_REFLINK_FSTYPES
+    fs_note = (
+        f"{fstype} (CoW reflink snapshots supported)"
+        if cow_supported
+        else f"{fstype or 'unknown'} (no CoW reflink; full disk copy snapshots)"
+    )
+
+    if free_gib >= min_free_gb:
+        return (
+            CheckResult(
+                name="disk",
+                severity=Severity.OK,
+                summary=f"{free_gib:.1f} GiB free at {target} (need >= {min_free_gb} GiB)",
+                detail=f"Filesystem: {fs_note}",
+            ),
+            free_gib,
+            fstype,
+        )
+
+    if free_gib >= min_free_gb * 0.5:
+        return (
+            CheckResult(
+                name="disk",
+                severity=Severity.WARN,
+                summary=f"{free_gib:.1f} GiB free at {target} (recommended >= {min_free_gb} GiB)",
+                detail=f"Filesystem: {fs_note}",
+                fix_hint=(
+                    f"Free up disk space or set SIMBOX_HOME on a volume with >= {min_free_gb} GiB."
+                ),
+            ),
+            free_gib,
+            fstype,
+        )
+
+    return (
+        CheckResult(
+            name="disk",
+            severity=Severity.FAIL,
+            summary=f"Only {free_gib:.1f} GiB free at {target} (need >= {min_free_gb} GiB)",
+            detail=f"Filesystem: {fs_note}",
+            fix_hint=(
+                f"Free up disk space or set SIMBOX_HOME to a disk with >= {min_free_gb} GiB free."
+            ),
+        ),
+        free_gib,
+        fstype,
+    )
+
+
+def _check_host_libs() -> CheckResult:
+    ldconfig = shutil.which("ldconfig") or (
+        "/sbin/ldconfig" if Path("/sbin/ldconfig").is_file() else None
+    )
+    if not ldconfig:
+        return CheckResult(
+            name="host_libs",
+            severity=Severity.WARN,
+            summary="ldconfig not found; skipped shared library cache check",
+            fix_hint="Verify required QEMU/reims-vgpu shared libraries are installed.",
+        )
+
+    try:
+        proc = subprocess.run(
+            [ldconfig, "-p"],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "LC_ALL": "C"},
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return CheckResult(
+            name="host_libs",
+            severity=Severity.WARN,
+            summary="ldconfig -p failed",
+            detail=str(exc),
+        )
+
+    if proc.returncode != 0:
+        detail = (
+            proc.stderr.strip()
+            or proc.stdout.strip()
+            or f"ldconfig -p exited with status {proc.returncode}"
+        )
+        return CheckResult(
+            name="host_libs",
+            severity=Severity.WARN,
+            summary=f"ldconfig -p failed (exit {proc.returncode})",
+            detail=detail,
+            fix_hint="Verify /etc/ld.so.cache is readable or run 'sudo ldconfig'.",
+        )
+
+    available = parse_ldconfig_libs(proc.stdout)
+    missing = [lib for lib in REQUIRED_HOST_LIBS if lib not in available]
+    if not missing:
+        return CheckResult(
+            name="host_libs",
+            severity=Severity.OK,
+            summary=f"All {len(REQUIRED_HOST_LIBS)} required host shared libraries found",
+        )
+
+    pkg_hints = sorted({_LIB_PACKAGE_HINTS[lib] for lib in missing if lib in _LIB_PACKAGE_HINTS})
+    return CheckResult(
+        name="host_libs",
+        severity=Severity.WARN,
+        summary=f"Missing {len(missing)} host shared lib(s): {', '.join(missing)}",
+        detail=(
+            f"Found {len(REQUIRED_HOST_LIBS) - len(missing)}/{len(REQUIRED_HOST_LIBS)} "
+            "QEMU/reims-vgpu runtime libraries in ldconfig cache."
+        ),
+        fix_hint=(
+            f"Install missing distro packages (e.g. Arch: sudo pacman -S {' '.join(pkg_hints)})."
+            if pkg_hints
+            else "Install the missing runtime shared libraries."
+        ),
+    )
+
+
+def _check_engine(paths: SimboxPaths, profile: VmProfile | None = None) -> CheckResult:
+    reims_ctl = find_reims_ctl(paths)
+    qemu_x64 = find_qemu_binary("x86_64", paths)
+    qemu_arm64 = find_qemu_binary("aarch64", paths)
+    companions = {
+        tool: find_engine_tool(tool, paths)
+        for tool in ("reims-vgpu-compile", "reims-restore", "reims-util")
+    }
+
+    if reims_ctl is None:
+        return CheckResult(
+            name="engine",
+            severity=Severity.WARN,
+            summary="reims-vgpu engine not installed yet",
+            detail=(
+                "reims-ctl was not found in SIMBOX_HOME, ~/.cargo/bin, /opt/reims-vgpu, or PATH."
+            ),
+            fix_hint=(
+                "Run 'simbox engine install' to download and verify a pinned reims-vgpu release."
+            ),
+        )
+
+    found_parts = [f"reims-ctl={reims_ctl}"]
+    if qemu_x64:
+        found_parts.append(f"qemu-x86_64={qemu_x64}")
+    if qemu_arm64:
+        found_parts.append(f"qemu-aarch64={qemu_arm64}")
+    missing_tools = [name for name, path in companions.items() if path is None]
+
+    if profile is not None:
+        if profile.arch is Architecture.ARM64 and qemu_arm64 is None:
+            return CheckResult(
+                name="engine",
+                severity=Severity.WARN,
+                summary=(
+                    f"reims-ctl found, but qemu-system-aarch64 is missing "
+                    f"(required for {profile.name})"
+                ),
+                detail=", ".join(found_parts),
+                fix_hint="Run 'simbox engine install --force' to install bundled QEMU binaries.",
+            )
+        if profile.arch is Architecture.X86_64 and qemu_x64 is None:
+            return CheckResult(
+                name="engine",
+                severity=Severity.WARN,
+                summary=(
+                    f"reims-ctl found, but qemu-system-x86_64 is missing "
+                    f"(required for {profile.name})"
+                ),
+                detail=", ".join(found_parts),
+                fix_hint="Run 'simbox engine install --force' to install bundled QEMU binaries.",
+            )
+    elif not qemu_x64 and not qemu_arm64:
+        return CheckResult(
+            name="engine",
+            severity=Severity.WARN,
+            summary="reims-ctl found, but no qemu-system binary detected",
+            detail=", ".join(found_parts),
+            fix_hint="Run 'simbox engine install --force' to install bundled QEMU binaries.",
+        )
+
+    if missing_tools:
+        return CheckResult(
+            name="engine",
+            severity=Severity.WARN,
+            summary=f"reims-vgpu installed; optional tools missing: {', '.join(missing_tools)}",
+            detail=", ".join(found_parts),
+            fix_hint=(
+                "Run 'simbox engine status' or 'simbox engine check-libs' to inspect binaries."
+            ),
+        )
+
+    return CheckResult(
+        name="engine",
+        severity=Severity.OK,
+        summary="reims-vgpu engine and QEMU binaries ready",
+        detail=", ".join(found_parts),
+    )
+
+
+def run_doctor(paths: SimboxPaths, profile_name: str | None = None) -> DoctorReport:
+    """Run all host readiness checks and return a structured DoctorReport."""
+    profile: VmProfile | None = None
+    min_free_gb = DEFAULT_MIN_FREE_GB
+    if profile_name is not None:
+        profile = get_profile(profile_name)
+        min_free_gb = profile.min_free_gb
+
+    kernel_release = platform.release()
+    kernel_check, kernel_version = _check_kernel(kernel_release)
+
+    kvm_check = _check_device_rw(
+        "kvm",
+        _DEV_KVM,
+        "Enable SVM/VT-x in BIOS and add your user to the 'kvm' group "
+        "(sudo usermod -aG kvm $USER).",
+    )
+    udmabuf_check = _check_device_rw(
+        "udmabuf",
+        _DEV_UDMABUF,
+        "Ensure CONFIG_UDMABUF is enabled and udev grants your user/kvm group "
+        "R/W access to /dev/udmabuf.",
+    )
+
+    vulkan_check, gpus = _check_vulkan()
+
+    cpu_count = os.cpu_count() or 1
+    ram_gib: float | None = None
+    swap_gib = 0.0
+    meminfo_error: str | None = None
+    try:
+        ram_gib, swap_gib = parse_meminfo(_PROC_MEMINFO.read_text(encoding="utf-8"))
+    except (OSError, HostCheckError) as exc:
+        ram_gib = None
+        swap_gib = 0.0
+        meminfo_error = str(exc)
+
+    resources_check = _check_resources(
+        cpu_count,
+        ram_gib,
+        swap_gib,
+        profile,
+        meminfo_error=meminfo_error,
+    )
+
+    disk_check, disk_free_gib, disk_fstype = _check_disk(paths, min_free_gb)
+    host_libs_check = _check_host_libs()
+    engine_check = _check_engine(paths, profile=profile)
+
+    host_info = HostInfo(
+        kernel_release=kernel_release,
+        kernel_version=kernel_version,
+        arch=platform.machine(),
+        cpu_count=cpu_count,
+        ram_total_gib=ram_gib if ram_gib is not None else 0.0,
+        swap_total_gib=swap_gib,
+        disk_free_gib=disk_free_gib,
+        disk_fstype=disk_fstype,
+        gpus=gpus,
+    )
+
+    checks = (
+        kernel_check,
+        kvm_check,
+        udmabuf_check,
+        vulkan_check,
+        resources_check,
+        disk_check,
+        host_libs_check,
+        engine_check,
+    )
+    return DoctorReport(host=host_info, checks=checks, profile_name=profile_name)
+
+
+def format_doctor_report(report: DoctorReport) -> str:
+    """Format a DoctorReport into crisp, human-readable terminal output."""
+    lines: list[str] = ["simbox doctor — Linux Host Readiness"]
+    if report.profile_name:
+        lines.append(f"Profile: {report.profile_name}")
+    lines.append(
+        f"Host: Linux {report.host.kernel_release} ({report.host.arch}) | "
+        f"{report.host.cpu_count} CPUs | {report.host.ram_total_gib:.1f} GiB RAM | "
+        f"{report.host.disk_free_gib:.1f} GiB free ({report.host.disk_fstype or 'unknown'})"
+    )
+    lines.append("")
+
+    badges = {
+        Severity.OK: "[OK]  ",
+        Severity.WARN: "[WARN]",
+        Severity.FAIL: "[FAIL]",
+    }
+    for check in report.checks:
+        lines.append(f"{badges[check.severity]} {check.name:<10} {check.summary}")
+        if check.detail:
+            lines.append(f"                  {check.detail}")
+        if check.fix_hint and check.severity is not Severity.OK:
+            lines.append(f"                  Hint: {check.fix_hint}")
+
+    lines.append("")
+    if not report.ok:
+        fail_count = sum(1 for c in report.checks if c.severity is Severity.FAIL)
+        lines.append(f"Result: FAILED ({fail_count} blocking check(s))")
+    elif report.has_warnings:
+        warn_count = sum(1 for c in report.checks if c.severity is Severity.WARN)
+        lines.append(f"Result: READY WITH WARNINGS ({warn_count} warning(s))")
+    else:
+        lines.append("Result: ALL CHECKS PASSED")
+
+    return "\n".join(lines)
