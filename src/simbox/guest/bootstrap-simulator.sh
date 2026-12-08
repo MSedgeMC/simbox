@@ -123,6 +123,7 @@ if rt_doc is not None:
 
     existing_udid = ""
     existing_state = ""
+    existing_runtime = ""
     dev_proc = run_simctl(["list", "devices", "--json"])
     dev_doc = (
         parse_json_dict(dev_proc.stdout)
@@ -138,22 +139,30 @@ if rt_doc is not None:
                     isinstance(d, dict)
                     and d.get("name") == target_name
                     and d.get("isAvailable", False)
+                    and d.get("udid")
                 ):
                     existing_udid = str(d.get("udid", ""))
                     existing_state = str(d.get("state", ""))
+                    existing_runtime = str(_rt)
                     break
             if existing_udid:
                 break
 
     selected_devicetype = ""
+    no_supported_iphone = False
     if not existing_udid and selected_rt_obj is not None:
         supported = selected_rt_obj.get("supportedDeviceTypes")
-        candidate_types = [
-            dt
-            for dt in (supported if isinstance(supported, list) else [])
-            if isinstance(dt, dict) and "iphone" in str(dt.get("name", "")).lower()
-        ]
-        if not candidate_types:
+        has_supported_list = isinstance(supported, list)
+        if has_supported_list:
+            candidate_types = [
+                dt
+                for dt in supported
+                if isinstance(dt, dict)
+                and "iphone" in str(dt.get("name") or dt.get("identifier") or "").lower()
+                and dt.get("identifier")
+            ]
+        else:
+            candidate_types = []
             dt_proc = run_simctl(["list", "devicetypes", "--json"])
             dt_doc = (
                 parse_json_dict(dt_proc.stdout)
@@ -165,25 +174,37 @@ if rt_doc is not None:
                 candidate_types = [
                     dt
                     for dt in raw_types
-                    if isinstance(dt, dict) and "iphone" in str(dt.get("name", "")).lower()
+                    if isinstance(dt, dict)
+                    and "iphone" in str(dt.get("name") or dt.get("identifier") or "").lower()
+                    and dt.get("identifier")
                 ]
-        candidate_types.sort(key=lambda dt: ver_key(str(dt.get("name", ""))), reverse=True)
+        candidate_types.sort(
+            key=lambda dt: ver_key(str(dt.get("name") or dt.get("identifier") or "")),
+            reverse=True,
+        )
         if candidate_types:
             selected_devicetype = str(candidate_types[0].get("identifier", ""))
+        else:
+            no_supported_iphone = True
 
     sim_udid = existing_udid
+    sim_runtime = existing_runtime if existing_udid else selected_runtime
     sim_created = False
     sim_booted = existing_state == "Booted"
     boot_status = "skipped"
 
-    if not sim_udid and selected_runtime and selected_devicetype:
-        create_proc = run_simctl(["create", target_name, selected_devicetype, selected_runtime])
-        if create_proc is not None and create_proc.returncode == 0:
-            sim_udid = create_proc.stdout.strip()
-            sim_created = bool(sim_udid)
-            existing_state = "Shutdown"
-        else:
-            boot_status = "create_failed"
+    if not sim_udid:
+        if selected_runtime and selected_devicetype:
+            create_proc = run_simctl(["create", target_name, selected_devicetype, selected_runtime])
+            if create_proc is not None and create_proc.returncode == 0:
+                sim_udid = create_proc.stdout.strip()
+                sim_created = bool(sim_udid)
+                existing_state = "Shutdown"
+                sim_runtime = selected_runtime
+            else:
+                boot_status = "create_failed"
+        elif no_supported_iphone:
+            boot_status = "no_supported_iphone_devicetype"
 
     if do_boot and sim_udid:
         if existing_state == "Booted":
@@ -200,7 +221,7 @@ if rt_doc is not None:
     simulator_info = {
         "name": target_name,
         "udid": sim_udid or None,
-        "runtime": selected_runtime or None,
+        "runtime": sim_runtime or None,
         "created": sim_created,
         "booted": sim_booted,
         "boot_status": boot_status,

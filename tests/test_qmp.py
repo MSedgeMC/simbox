@@ -29,7 +29,7 @@ HandlerFn = Callable[[dict[str, Any]], list[dict[str, Any]]]
 @contextlib.contextmanager
 def _short_tmp_dir() -> Iterator[Path]:
     """Create a short /tmp directory so AF_UNIX sun_path stays well under 104 bytes."""
-    with tempfile.TemporaryDirectory(prefix="sbx-") as td:
+    with tempfile.TemporaryDirectory(prefix="sbx-", dir="/tmp") as td:
         yield Path(td)
 
 

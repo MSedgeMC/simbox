@@ -3,12 +3,17 @@ from __future__ import annotations
 import contextlib
 import ipaddress
 import json
+import logging
 import math
 import os
 import re
 import secrets
 import shlex
+import shutil
+import stat
 import subprocess
+import tarfile
+import tempfile
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -18,6 +23,8 @@ from typing import Any
 from simbox.errors import IphoneBridgeError, SshError
 from simbox.paths import SimboxPaths
 from simbox.vm import validate_vm_name
+
+logger = logging.getLogger(__name__)
 
 _SSH_USER_RE = re.compile(r"^[a-z_][a-z0-9_.-]{0,63}\Z")
 _SSH_HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?\Z")
@@ -71,22 +78,21 @@ def _validate_ssh_config_path(path: Path, field_name: str) -> Path:
         or _has_control_chars(expanded_str)
         or '"' in expanded_str
         or "%" in expanded_str
+        or "${" in expanded_str
     ):
         raise SshError(
             f"Invalid {field_name}: {expanded_str!r}",
             hint=(
                 "SSH config paths must not start with '-' or contain control characters, "
-                "double quotes, or '%' tokens."
+                "double quotes, '%', or '${...}' tokens."
             ),
         )
     return expanded
 
 
-def _quote_ssh_option_path(path: Path) -> str:
-    text = str(path)
-    if any(ch.isspace() for ch in text):
-        return f'"{text}"'
-    return text
+def _format_ssh_config_path(path: Path) -> str:
+    escaped = str(path).replace("\\", "\\\\")
+    return f'"{escaped}"'
 
 
 def _validate_ssh_host(host: str) -> str:
@@ -232,7 +238,7 @@ class GuestSshClient:
             "-o",
             "StrictHostKeyChecking=accept-new",
             "-o",
-            f"UserKnownHostsFile={_quote_ssh_option_path(self.known_hosts_path)}",
+            f"UserKnownHostsFile={_format_ssh_config_path(self.known_hosts_path)}",
             "-o",
             "LogLevel=ERROR",
         ]
@@ -303,6 +309,16 @@ class GuestSshClient:
             str(resolved_local),
         ]
 
+    def _ensure_known_hosts_dir(self) -> Path:
+        known_hosts_dir = self.known_hosts_path.parent
+        try:
+            known_hosts_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise SshError(
+                f"Failed to create known_hosts directory {known_hosts_dir}: {exc}"
+            ) from exc
+        return known_hosts_dir
+
     def _exec(
         self,
         argv: list[str],
@@ -318,7 +334,7 @@ class GuestSshClient:
         ):
             raise SshError(f"timeout must be a finite number > 0, got {timeout!r}")
 
-        self.known_hosts_path.parent.mkdir(parents=True, exist_ok=True)
+        self._ensure_known_hosts_dir()
         try:
             proc = subprocess.run(
                 argv,
@@ -329,8 +345,9 @@ class GuestSshClient:
                 check=False,
             )
         except subprocess.TimeoutExpired as exc:
+            formatted_timeout = f"{timeout:.2f}s" if timeout < 1 else f"{timeout:.0f}s"
             raise SshError(
-                f"{action} timed out after {timeout:.0f}s",
+                f"{action} timed out after {formatted_timeout}",
                 hint=(
                     f"Verify SSH is enabled in the macOS guest and port {self.config.port} "
                     "is forwarded."
@@ -381,7 +398,10 @@ class GuestSshClient:
     ) -> subprocess.CompletedProcess[str]:
         """Copy a remote file from the macOS guest to local_path over SCP."""
         dest = _validate_local_path_raw(local_path, "local path", err_cls=SshError).expanduser()
-        dest.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise SshError(f"Failed to create destination directory {dest.parent}: {exc}") from exc
         argv = self.build_scp_from_guest_argv(remote_path, dest)
         return self._exec(argv, timeout=timeout, action=f"SCP download from {remote_path}")
 
@@ -402,14 +422,16 @@ class GuestSshClient:
         ):
             raise SshError(f"poll_interval must be >= 0, got {poll_interval!r}")
 
+        self._ensure_known_hosts_dir()
+
         deadline = time.monotonic() + float(timeout_seconds)
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return False
-            probe_timeout = min(float(self.config.connect_timeout) + 5.0, remaining)
+            probe_timeout = min(float(self.config.connect_timeout), remaining)
             try:
-                self.run("true", timeout=max(1.0, probe_timeout))
+                self.run("true", timeout=probe_timeout)
                 return True
             except SshError:
                 remaining_after = deadline - time.monotonic()
@@ -510,6 +532,8 @@ def _extract_runtime_names(runtimes_json: str) -> list[str]:
     except json.JSONDecodeError:
         return []
     raw_runtimes = parsed.get("runtimes", []) if isinstance(parsed, dict) else []
+    if not isinstance(raw_runtimes, list):
+        return []
     names: list[str] = []
     for item in raw_runtimes:
         if not isinstance(item, dict):
@@ -579,6 +603,211 @@ def parse_guest_environment(output: str) -> GuestEnvironmentInfo:
         simctl_available=simctl_available,
         runtimes=runtimes,
     )
+
+
+_MAX_SYMLINK_HOPS = 40
+
+
+def _validate_app_bundle_symlink(entry_path: Path, raw_target: str, resolved_root: Path) -> None:
+    if not raw_target or "\x00" in raw_target:
+        raise IphoneBridgeError(f"Invalid symlink target in app bundle: {entry_path}")
+    if os.path.isabs(raw_target) or Path(raw_target).is_absolute():
+        raise IphoneBridgeError(
+            f"App bundle symlink {entry_path} must not use an absolute target ({raw_target!r})"
+        )
+
+    rel_parent = entry_path.parent.relative_to(resolved_root)
+    current_parts: list[str] = list(rel_parent.parts)
+    pending: list[str] = raw_target.split("/")
+    hops = 0
+
+    while pending:
+        part = pending.pop(0)
+        if not part or part == ".":
+            continue
+        if part == "..":
+            if not current_parts:
+                raise IphoneBridgeError(
+                    f"App bundle symlink {entry_path} escapes bundle root ({raw_target!r})"
+                )
+            current_parts.pop()
+            continue
+
+        current_parts.append(part)
+        candidate = resolved_root.joinpath(*current_parts)
+        try:
+            st = os.lstat(candidate)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise IphoneBridgeError(
+                f"Failed to resolve symlink {entry_path} in app bundle: {exc}"
+            ) from exc
+
+        if stat.S_ISLNK(st.st_mode):
+            hops += 1
+            if hops > _MAX_SYMLINK_HOPS:
+                raise IphoneBridgeError(
+                    f"Symlink loop or excessive symlink depth at {entry_path} ({raw_target!r})"
+                )
+            try:
+                next_target = os.readlink(candidate)
+            except OSError as exc:
+                raise IphoneBridgeError(
+                    f"Failed to read chained symlink {candidate} in app bundle: {exc}"
+                ) from exc
+            if not next_target or "\x00" in next_target:
+                raise IphoneBridgeError(
+                    f"Invalid chained symlink target in app bundle: {candidate}"
+                )
+            if os.path.isabs(next_target) or Path(next_target).is_absolute():
+                raise IphoneBridgeError(
+                    f"Chained symlink {candidate} escapes via absolute target ({next_target!r})"
+                )
+            current_parts.pop()
+            pending = next_target.split("/") + pending
+
+    final_path = resolved_root.joinpath(*current_parts)
+    if not final_path.is_relative_to(resolved_root):
+        raise IphoneBridgeError(
+            f"App bundle symlink {entry_path} resolves outside bundle root ({raw_target!r})"
+        )
+
+
+def _validate_app_bundle_tree(bundle_root: Path) -> None:
+    """Validate that every entry inside a .app bundle is safe and stays within bundle_root."""
+    try:
+        resolved_root = bundle_root.resolve()
+    except OSError as exc:
+        raise IphoneBridgeError(f"Failed to resolve app bundle {bundle_root}: {exc}") from exc
+    if not resolved_root.is_dir():
+        raise IphoneBridgeError(f"App bundle is not a directory: {bundle_root}")
+
+    def _on_walk_error(exc: OSError) -> None:
+        raise IphoneBridgeError(
+            f"Failed to inspect app bundle entry {exc.filename}: {exc}"
+        ) from exc
+
+    for dirpath, dirnames, filenames in os.walk(
+        resolved_root, topdown=True, followlinks=False, onerror=_on_walk_error
+    ):
+        dirnames.sort()
+        filenames.sort()
+        current_dir = Path(dirpath)
+        for name in (*dirnames, *filenames):
+            entry_path = current_dir / name
+            try:
+                st = os.lstat(entry_path)
+            except OSError as exc:
+                raise IphoneBridgeError(
+                    f"Failed to inspect app bundle entry {entry_path}: {exc}"
+                ) from exc
+            mode = st.st_mode
+            if stat.S_ISLNK(mode):
+                try:
+                    raw_target = os.readlink(entry_path)
+                except OSError as exc:
+                    raise IphoneBridgeError(
+                        f"Failed to read symlink {entry_path} in app bundle: {exc}"
+                    ) from exc
+                _validate_app_bundle_symlink(entry_path, raw_target, resolved_root)
+            elif stat.S_ISREG(mode) or stat.S_ISDIR(mode):
+                continue
+            else:
+                raise IphoneBridgeError(f"Unsupported special file in app bundle: {entry_path}")
+
+
+def _pack_app_bundle_tar(bundle_root: Path, tar_path: Path) -> None:
+    """Package a validated .app directory into a tar archive rooted strictly at 'app.app/'."""
+    try:
+        resolved_root = bundle_root.resolve()
+    except OSError as exc:
+        raise IphoneBridgeError(f"Failed to resolve app bundle {bundle_root}: {exc}") from exc
+    _validate_app_bundle_tree(resolved_root)
+
+    def _on_walk_error(exc: OSError) -> None:
+        raise IphoneBridgeError(f"Failed to read app bundle entry {exc.filename}: {exc}") from exc
+
+    try:
+        root_stat = os.lstat(resolved_root)
+    except OSError as exc:
+        raise IphoneBridgeError(
+            f"Failed to inspect app bundle root {resolved_root}: {exc}"
+        ) from exc
+
+    completed = False
+    try:
+        with tarfile.open(tar_path, mode="w") as tar:
+            root_info = tarfile.TarInfo("app.app")
+            root_info.type = tarfile.DIRTYPE
+            root_info.mode = (stat.S_IMODE(root_stat.st_mode) & 0o777) | 0o700
+            root_info.mtime = int(root_stat.st_mtime)
+            tar.addfile(root_info)
+
+            for dirpath, dirnames, filenames in os.walk(
+                resolved_root, topdown=True, followlinks=False, onerror=_on_walk_error
+            ):
+                dirnames.sort()
+                filenames.sort()
+                current_dir = Path(dirpath)
+                for name in (*dirnames, *filenames):
+                    entry_path = current_dir / name
+                    rel_posix = entry_path.relative_to(resolved_root).as_posix()
+                    arcname = f"app.app/{rel_posix}"
+                    st = os.lstat(entry_path)
+                    mode = st.st_mode
+                    if stat.S_ISLNK(mode):
+                        raw_target = os.readlink(entry_path)
+                        _validate_app_bundle_symlink(entry_path, raw_target, resolved_root)
+                        info = tarfile.TarInfo(arcname)
+                        info.type = tarfile.SYMTYPE
+                        info.linkname = raw_target
+                        info.mode = 0o777
+                        info.mtime = int(st.st_mtime)
+                        tar.addfile(info)
+                    elif stat.S_ISDIR(mode):
+                        info = tarfile.TarInfo(arcname)
+                        info.type = tarfile.DIRTYPE
+                        info.mode = (stat.S_IMODE(mode) & 0o777) | 0o700
+                        info.mtime = int(st.st_mtime)
+                        tar.addfile(info)
+                    elif stat.S_ISREG(mode):
+                        open_flags = (
+                            os.O_RDONLY
+                            | getattr(os, "O_NOFOLLOW", 0)
+                            | getattr(os, "O_NONBLOCK", 0)
+                        )
+                        fd = os.open(entry_path, open_flags)
+                        try:
+                            fstat = os.fstat(fd)
+                            if not stat.S_ISREG(fstat.st_mode):
+                                raise IphoneBridgeError(
+                                    f"Unsupported non-regular file in app bundle: {entry_path}"
+                                )
+                            info = tarfile.TarInfo(arcname)
+                            info.type = tarfile.REGTYPE
+                            info.size = fstat.st_size
+                            info.mode = (stat.S_IMODE(fstat.st_mode) & 0o777) | 0o600
+                            info.mtime = int(fstat.st_mtime)
+                            with os.fdopen(fd, "rb") as fh:
+                                fd = -1
+                                tar.addfile(info, fh)
+                        finally:
+                            if fd >= 0:
+                                os.close(fd)
+                    else:
+                        raise IphoneBridgeError(
+                            f"Unsupported special file in app bundle: {entry_path}"
+                        )
+        completed = True
+    except IphoneBridgeError:
+        raise
+    except (OSError, tarfile.TarError) as exc:
+        raise IphoneBridgeError(f"Failed to package app bundle {bundle_root}: {exc}") from exc
+    finally:
+        if not completed:
+            with contextlib.suppress(OSError):
+                tar_path.unlink(missing_ok=True)
 
 
 class IphoneBridge:
@@ -656,46 +885,72 @@ class IphoneBridge:
         raw_path = _validate_local_path_raw(
             local_app_bundle, "app bundle path", err_cls=IphoneBridgeError
         )
-        app_path = raw_path.expanduser().resolve()
+        input_path = raw_path.expanduser()
+        try:
+            app_path = input_path.resolve()
+        except OSError as exc:
+            raise IphoneBridgeError(
+                f"Failed to resolve app bundle path {input_path}: {exc}"
+            ) from exc
         if not app_path.exists():
             raise IphoneBridgeError(f"App bundle not found: {app_path}")
-        suffix = app_path.suffix.lower()
-        if suffix == ".ipa":
+        input_suffix = input_path.suffix.lower()
+        resolved_suffix = app_path.suffix.lower()
+        if input_suffix == ".ipa" or resolved_suffix == ".ipa":
             raise IphoneBridgeError(
-                f"Unsupported .ipa archive {app_path.name!r}: 'xcrun simctl install' requires "
+                f"Unsupported .ipa archive {input_path.name!r}: 'xcrun simctl install' requires "
                 "a simulator-built .app bundle directory",
                 hint=(
                     "Build your app for the iOS Simulator (iphonesimulator SDK) and pass the "
                     "resulting .app directory instead of a device .ipa."
                 ),
             )
-        if suffix != ".app" or not app_path.is_dir():
+        if (input_suffix != ".app" and resolved_suffix != ".app") or not app_path.is_dir():
             raise IphoneBridgeError(
-                f"Unsupported app bundle {app_path.name!r}; expected a simulator-built "
+                f"Unsupported app bundle {input_path.name!r}; expected a simulator-built "
                 ".app bundle directory"
             )
 
+        _validate_app_bundle_tree(app_path)
+
         udid = self._resolve_target(target)
         remote_tmp = f"/tmp/simbox-app-{secrets.token_hex(8)}"
+        remote_tar = f"{remote_tmp}/app.tar"
         remote_bundle = f"{remote_tmp}/app.app"
         quoted_tmp = shlex.quote(remote_tmp)
 
         try:
-            self.ssh.run(f"mkdir -p -- {quoted_tmp} && chmod 700 -- {quoted_tmp}", timeout=30.0)
-            self.ssh.copy_to_guest(
-                app_path,
-                remote_bundle,
-                recursive=True,
-                timeout=300.0,
-            )
-            proc = self.ssh.run(
-                f"xcrun simctl install {shlex.quote(udid)} {shlex.quote(remote_bundle)}",
-                timeout=180.0,
-            )
-            return proc.stdout.strip() or f"Installed {app_path.name} on {udid}"
+            local_stage = Path(tempfile.mkdtemp(prefix="simbox-app-"))
+        except OSError as exc:
+            raise IphoneBridgeError(f"Failed to create temporary staging directory: {exc}") from exc
+
+        try:
+            local_tar = local_stage / "app.tar"
+            _pack_app_bundle_tar(app_path, local_tar)
+            try:
+                self.ssh.run(f"mkdir -p -- {quoted_tmp} && chmod 700 -- {quoted_tmp}", timeout=30.0)
+                self.ssh.copy_to_guest(local_tar, remote_tar, timeout=300.0)
+                self.ssh.run(f"tar -xf {shlex.quote(remote_tar)} -C {quoted_tmp}", timeout=120.0)
+                proc = self.ssh.run(
+                    f"xcrun simctl install {shlex.quote(udid)} {shlex.quote(remote_bundle)}",
+                    timeout=180.0,
+                )
+                return proc.stdout.strip() or f"Installed {input_path.name} on {udid}"
+            finally:
+                try:
+                    self.ssh.run(
+                        f"chmod -R u+w -- {quoted_tmp} 2>/dev/null || true; rm -rf -- {quoted_tmp}",
+                        timeout=30.0,
+                    )
+                except SshError as exc:
+                    logger.warning("Failed to remove temporary guest path %s: %s", remote_tmp, exc)
         finally:
-            with contextlib.suppress(SshError):
-                self.ssh.run(f"rm -rf -- {quoted_tmp}", timeout=30.0)
+            try:
+                shutil.rmtree(local_stage)
+            except OSError as exc:
+                logger.warning(
+                    "Failed to remove temporary local staging dir %s: %s", local_stage, exc
+                )
 
     def launch_app(self, target: str, bundle_id: str, args: Sequence[str] = ()) -> str:
         """Launch an installed app by bundle ID inside the target simulator."""
@@ -731,23 +986,37 @@ class IphoneBridge:
             local_out_path, "screenshot output path", err_cls=IphoneBridgeError
         )
         udid = self._resolve_target(target)
-        dest = raw_out.expanduser().resolve()
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        local_tmp = dest.parent / f".{dest.name}.{secrets.token_hex(6)}.tmp"
+        try:
+            dest = raw_out.expanduser().resolve()
+            dest.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise IphoneBridgeError(
+                f"Failed to prepare screenshot output directory for {raw_out}: {exc}"
+            ) from exc
+        local_tmp = dest.parent / f".simbox-shot-{os.getpid()}-{secrets.token_hex(6)}.tmp"
         remote_tmp = f"/tmp/simbox-shot-{secrets.token_hex(8)}.png"
 
         try:
-            self.ssh.run(
-                f"xcrun simctl io {shlex.quote(udid)} screenshot {shlex.quote(remote_tmp)}",
-                timeout=60.0,
-            )
-            self.ssh.copy_from_guest(remote_tmp, local_tmp, timeout=60.0)
-            os.replace(local_tmp, dest)
-            return dest
+            try:
+                self.ssh.run(
+                    f"xcrun simctl io {shlex.quote(udid)} screenshot {shlex.quote(remote_tmp)}",
+                    timeout=60.0,
+                )
+                self.ssh.copy_from_guest(remote_tmp, local_tmp, timeout=60.0)
+                os.replace(local_tmp, dest)
+                return dest
+            finally:
+                try:
+                    local_tmp.unlink(missing_ok=True)
+                except OSError as exc:
+                    logger.warning(
+                        "Failed to remove temporary local screenshot %s: %s", local_tmp, exc
+                    )
         finally:
-            local_tmp.unlink(missing_ok=True)
-            with contextlib.suppress(SshError):
+            try:
                 self.ssh.run(f"rm -f -- {shlex.quote(remote_tmp)}", timeout=30.0)
+            except SshError as exc:
+                logger.warning("Failed to remove temporary guest path %s: %s", remote_tmp, exc)
 
     def run_guest_script(
         self,
@@ -778,8 +1047,10 @@ class IphoneBridge:
             proc = self.ssh.run(cmd, timeout=timeout)
             return proc.stdout
         finally:
-            with contextlib.suppress(SshError):
+            try:
                 self.ssh.run(f"rm -rf -- {quoted_dir}", timeout=30.0)
+            except SshError as exc:
+                logger.warning("Failed to remove temporary guest path %s: %s", remote_dir, exc)
 
 
 def render_ssh_config_entry(vm_name: str, ssh: SshConfig) -> str:
@@ -798,14 +1069,14 @@ def render_ssh_config_entry(vm_name: str, ssh: SshConfig) -> str:
         f"    Port {ssh.port}",
         f"    User {ssh.user}",
         "    StrictHostKeyChecking accept-new",
-        f"    UserKnownHostsFile {_quote_ssh_option_path(known_hosts)}",
+        f"    UserKnownHostsFile {_format_ssh_config_path(known_hosts)}",
         "    ServerAliveInterval 30",
         "    ServerAliveCountMax 3",
     ]
     if ssh.identity_file is not None:
         identity = _validate_ssh_config_path(ssh.identity_file, "identity_file")
         lines.append("    IdentitiesOnly yes")
-        lines.append(f"    IdentityFile {_quote_ssh_option_path(identity)}")
+        lines.append(f"    IdentityFile {_format_ssh_config_path(identity)}")
     lines.extend(
         [
             "    # Expose host Metro bundler (8081) inside the macOS guest Simulator:",
