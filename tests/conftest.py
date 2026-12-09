@@ -39,6 +39,7 @@ def _isolate_host_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iter
         monkeypatch.delenv("SIMBOX_HOME", raising=False)
         monkeypatch.delenv("REIMS_CTL_DATA_DIR", raising=False)
         monkeypatch.delenv("REIMS_CTL_CONFIG_DIR", raising=False)
+        monkeypatch.delenv("PKG_CONFIG", raising=False)
         monkeypatch.delenv("PKG_CONFIG_PATH", raising=False)
         monkeypatch.delenv("PKG_CONFIG_LIBDIR", raising=False)
         monkeypatch.delenv("RUSTFLAGS", raising=False)

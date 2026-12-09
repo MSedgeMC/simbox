@@ -88,6 +88,7 @@ _KIB_PER_GIB = 1024.0 * 1024.0
 _BYTES_PER_GIB = 1024.0**3
 _MAX_SYSFS_BYTES = 64 * 1024
 _MAX_PROC_BYTES = 4 * 1024 * 1024
+_REIMS_MAX_SAVE_CPUS = 256
 
 
 def _read_bounded_text(path: Path, max_bytes: int) -> str:
@@ -922,9 +923,11 @@ def _check_kvm_tuning() -> CheckResult:
 
 
 def _format_discovery_error(env_var: str, fallback_label: str, exc: Exception) -> str:
-    msg = _escape_control_chars(str(exc))
+    msg = _escape_control_chars(str(exc)) or type(exc).__name__
     if os.environ.get(env_var, "").strip():
-        return msg if env_var in msg else f"{env_var}: {msg}"
+        if msg.startswith((f"{env_var}:", f"Invalid {env_var} ")):
+            return msg
+        return f"{env_var}: {msg}"
     return f"{fallback_label}: {msg}"
 
 
@@ -932,13 +935,16 @@ def _discovery_fix_hint(discovery_errors: list[str]) -> str:
     failed_env_vars = [
         var
         for var in (REIMS_CTL_CONFIG_DIR_ENV, REIMS_CTL_DATA_DIR_ENV)
-        if any(var in err for err in discovery_errors)
+        if any(err.startswith((f"{var}:", f"Invalid {var} ")) for err in discovery_errors)
     ]
     if len(failed_env_vars) == 1:
         return f"Fix or unset invalid {failed_env_vars[0]} environment variable"
     if len(failed_env_vars) > 1:
         return f"Fix or unset invalid {' and '.join(failed_env_vars)} environment variables"
-    return "Verify HOME, XDG_CONFIG_HOME, XDG_DATA_HOME, and reims-ctl directory permissions"
+    return (
+        "Verify HOME, XDG_CONFIG_HOME, XDG_DATA_HOME, vms.toml validity, "
+        "and reims-ctl directory permissions"
+    )
 
 
 def _collect_reims_vm_dirs(
@@ -998,19 +1004,51 @@ def _collect_reims_vm_dirs(
                     except (RuntimeError, ValueError, OSError):
                         continue
                     candidates.append((expanded_dir, reg_name))
-        except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError, ValueError, RecursionError):
+        except FileNotFoundError:
             pass
+        except (
+            OSError,
+            tomllib.TOMLDecodeError,
+            UnicodeDecodeError,
+            ValueError,
+            RecursionError,
+        ) as exc:
+            if errors is not None:
+                err_detail = _escape_control_chars(str(exc)) or type(exc).__name__
+                errors.append(
+                    f"reims-ctl registry ({_escape_control_chars(str(registry_path))}): "
+                    f"{err_detail}"
+                )
 
     try:
-        vms_root = reims_data_dir() / "vms"
-        if vms_root.is_dir():
-            for entry in sorted(vms_root.iterdir()):
-                candidates.append((entry, None))
+        vms_root: Path | None = reims_data_dir() / "vms"
     except (ValueError, RuntimeError, OSError) as exc:
+        vms_root = None
         if errors is not None:
             errors.append(
                 _format_discovery_error(REIMS_CTL_DATA_DIR_ENV, "reims-ctl data directory", exc)
             )
+    if vms_root is not None and "\x00" in str(vms_root):
+        if errors is not None:
+            errors.append(
+                _format_discovery_error(
+                    REIMS_CTL_DATA_DIR_ENV,
+                    "reims-ctl data directory",
+                    ValueError("embedded null byte in path"),
+                )
+            )
+        vms_root = None
+    if vms_root is not None:
+        try:
+            for entry in sorted(vms_root.iterdir()):
+                candidates.append((entry, None))
+        except FileNotFoundError:
+            pass
+        except (ValueError, RuntimeError, OSError) as exc:
+            if errors is not None:
+                errors.append(
+                    _format_discovery_error(REIMS_CTL_DATA_DIR_ENV, "reims-ctl data directory", exc)
+                )
 
     deduped: list[tuple[Path, str | None]] = []
     seen_resolved: set[Path] = set()
@@ -1349,7 +1387,7 @@ def _check_arm64_tcg(
         else None
     )
 
-    net_disabled_vms: list[tuple[str, str | None, bool]] = []
+    net_disabled_vms: list[tuple[str, str | None, bool, bool]] = []
     malformed_net_table_vms: list[tuple[str, str | None]] = []
     malformed_net_enabled_vms: list[tuple[str, str | None]] = []
     malformed_net_ssh_port_vms: list[tuple[str, str | None]] = []
@@ -1359,6 +1397,7 @@ def _check_arm64_tcg(
     missing_cpu_vms: list[tuple[str, str | None]] = []
     for vm_label, reg_name, doc in arm64_vms:
         cpus_valid = False
+        cpus_saveable = False
         high_cpus: int | None = None
         if "cpus" not in doc:
             missing_cpu_vms.append((vm_label, reg_name))
@@ -1370,6 +1409,7 @@ def _check_arm64_tcg(
                 out_of_range_cpu_vms.append((vm_label, reg_name))
             else:
                 cpus_valid = True
+                cpus_saveable = raw_cpus <= _REIMS_MAX_SAVE_CPUS
                 if not is_arm64 and raw_cpus > 4:
                     high_cpus = raw_cpus
 
@@ -1399,7 +1439,9 @@ def _check_arm64_tcg(
                         network_valid = False
                         malformed_net_ssh_port_vms.append((vm_label, reg_name))
         if net_disabled:
-            net_disabled_vms.append((vm_label, reg_name, cpus_valid and network_valid))
+            net_disabled_vms.append(
+                (vm_label, reg_name, cpus_valid and network_valid, cpus_saveable)
+            )
 
         if high_cpus is not None:
             high_cpu_vms.append((vm_label, reg_name, high_cpus, network_valid))
@@ -1432,37 +1474,55 @@ def _check_arm64_tcg(
                 reims_ctl_path = resolved_status.reims_ctl
             else:
                 reims_ctl_path = None
-            summary_parts.append(
-                f"network.enabled=false on {', '.join(label for label, _, _ in net_disabled_vms)}"
-            )
+            net_disabled_labels = ", ".join(label for label, _, _, _ in net_disabled_vms)
+            summary_parts.append(f"network.enabled=false on {net_disabled_labels}")
             detail_parts.append(
                 "Disabling networking on vmapple-arm64 shifts reims-graphics-pci from "
                 "PCI slot 00:05.0 to 00:04.0 and can hang macOS 27 boot at 50%."
             )
             cli_net_targets = [
                 reg
-                for _, reg, cfg_ok in net_disabled_vms
-                if cfg_ok and reg is not None and not reg.startswith("-")
+                for _, reg, cfg_ok, cpus_saveable in net_disabled_vms
+                if cfg_ok and cpus_saveable and reg is not None and not reg.startswith("-")
             ]
-            has_invalid_cfg_net = any(not cfg_ok for _, _, cfg_ok in net_disabled_vms)
+            has_invalid_cfg_net = any(not cfg_ok for _, _, cfg_ok, _ in net_disabled_vms)
+            has_over_save_cpus_net = any(
+                cfg_ok and not cpus_saveable for _, _, cfg_ok, cpus_saveable in net_disabled_vms
+            )
             has_unreg_valid_net = any(
-                cfg_ok and (reg is None or reg.startswith("-"))
-                for _, reg, cfg_ok in net_disabled_vms
+                cfg_ok and cpus_saveable and (reg is None or reg.startswith("-"))
+                for _, reg, cfg_ok, cpus_saveable in net_disabled_vms
             )
             if reims_ctl_path is not None and cli_net_targets:
-                _add_hint(
+                net_cmd = (
                     f"{shlex.quote(str(reims_ctl_path))} set "
-                    f"{shlex.quote(cli_net_targets[0])} --network true "
-                    "(or set [network] enabled = true in vm.toml)"
+                    f"{shlex.quote(cli_net_targets[0])} --network true"
                 )
+                _add_hint(f"Run `{net_cmd}` or set [network] enabled = true in vm.toml")
             if has_invalid_cfg_net:
                 _add_hint(
                     "Fix invalid/missing fields and set [network] enabled = true "
                     "in the VM's vm.toml"
                 )
-            elif has_unreg_valid_net and reims_ctl_path is not None:
+            if has_over_save_cpus_net:
+                if is_arm64:
+                    _add_hint(
+                        f"Set cpus <= {_REIMS_MAX_SAVE_CPUS} and [network] enabled = true "
+                        "in the VM's vm.toml"
+                    )
+                else:
+                    _add_hint(
+                        f"Set cpus <= 4 (max {_REIMS_MAX_SAVE_CPUS} for reims-ctl) and "
+                        "[network] enabled = true in the VM's vm.toml"
+                    )
+            if (
+                not has_invalid_cfg_net
+                and not has_over_save_cpus_net
+                and has_unreg_valid_net
+                and reims_ctl_path is not None
+            ):
                 _add_hint("Set [network] enabled = true in the VM's vm.toml")
-            elif reims_ctl_path is None:
+            elif not has_invalid_cfg_net and not has_over_save_cpus_net and reims_ctl_path is None:
                 _add_hint(
                     "Install the engine ('simbox engine install') or set "
                     "[network] enabled = true in the VM's vm.toml"
@@ -1503,10 +1563,8 @@ def _check_arm64_tcg(
                 for _, reg, _, net_ok in high_cpu_vms
             )
             if cli_cpu_targets:
-                _add_hint(
-                    f"simbox vm optimize {shlex.quote(cli_cpu_targets[0])} --cpus 4 "
-                    "(or set cpus = 4 in vm.toml)"
-                )
+                cpu_cmd = f"simbox vm optimize {shlex.quote(cli_cpu_targets[0])} --cpus 4"
+                _add_hint(f"Run `{cpu_cmd}` or set cpus = 4 in vm.toml")
             if has_manual_cpu:
                 _add_hint("Set cpus = 4 in the VM's vm.toml")
         if out_of_range_cpu_vms:

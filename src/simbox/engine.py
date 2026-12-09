@@ -866,7 +866,7 @@ def _append_configure_flags(configure_block: str, flags: Sequence[str]) -> str:
             return f"{before_last_nl}\n{continuation_break}{injected}{closing_indent})"
         sep = "" if _ends_with_unescaped_separator(inner) else " "
         return f"{inner}{sep}{' '.join(flags)})"
-    sep = "" if inner.endswith("(") or _ends_with_unescaped_separator(inner) else " "
+    sep = "" if inner == "(" or _ends_with_unescaped_separator(inner) else " "
     return f"{inner}{sep}{' '.join(flags)})"
 
 
@@ -1019,13 +1019,53 @@ def _detect_host_ram_bytes() -> int | None:
     return None
 
 
+def _has_unsafe_pkg_config_chars(value: str) -> bool:
+    """Return True if value contains control chars or non-space whitespace."""
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F or (ch.isspace() and ch != " ") for ch in value)
+
+
+def _has_path_separator(value: str) -> bool:
+    return "/" in value or (os.sep != "/" and os.sep in value)
+
+
+def _is_executable_file(path: str | Path) -> bool:
+    try:
+        return os.path.isfile(path) and os.access(path, os.X_OK)
+    except (OSError, ValueError):
+        return False
+
+
 def _normalize_pkg_config_env(
     env: dict[str, str],
     *,
     base_dir: Path | None = None,
 ) -> None:
-    """Absolutize non-empty relative path entries in PKG_CONFIG_PATH and PKG_CONFIG_LIBDIR."""
+    """Absolutize relative path entries in PKG_CONFIG, PKG_CONFIG_PATH, and PKG_CONFIG_LIBDIR."""
     anchor: Path | None = None
+
+    def _get_anchor() -> Path | None:
+        nonlocal anchor
+        if anchor is None:
+            try:
+                anchor = (base_dir if base_dir is not None else Path.cwd()).absolute()
+            except OSError:
+                return None
+        return anchor
+
+    raw_pkg_config = env.get("PKG_CONFIG")
+    if (
+        raw_pkg_config
+        and not _has_unsafe_pkg_config_chars(raw_pkg_config)
+        and _has_path_separator(raw_pkg_config)
+        and not Path(raw_pkg_config).is_absolute()
+    ):
+        resolved_anchor = _get_anchor()
+        if resolved_anchor is None:
+            return
+        candidate_pkg_config = resolved_anchor / raw_pkg_config
+        if " " not in raw_pkg_config or _is_executable_file(candidate_pkg_config):
+            env["PKG_CONFIG"] = str(candidate_pkg_config)
+
     for var_name in ("PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR"):
         raw = env.get(var_name)
         if not raw:
@@ -1037,12 +1077,10 @@ def _normalize_pkg_config_env(
             if not entry or os.path.isabs(entry):
                 normalized.append(entry)
                 continue
-            if anchor is None:
-                try:
-                    anchor = (base_dir if base_dir is not None else Path.cwd()).absolute()
-                except OSError:
-                    return
-            normalized.append(str(anchor / entry))
+            resolved_anchor = _get_anchor()
+            if resolved_anchor is None:
+                return
+            normalized.append(str(resolved_anchor / entry))
             changed = True
         if changed:
             env[var_name] = os.pathsep.join(normalized)
@@ -1054,7 +1092,7 @@ def _pkg_config_exists(
     min_version: str | None = None,
     env: Mapping[str, str] | None = None,
 ) -> bool:
-    """Return True if `pkg-config` confirms ``pkg`` (optionally >= ``min_version``) exists."""
+    """Return True if ``${PKG_CONFIG:-pkg-config}`` confirms ``pkg`` (>= ``min_version``) exists."""
     if not isinstance(pkg, str) or not _PKG_CONFIG_NAME_RE.match(pkg):
         return False
     if min_version is not None:
@@ -1063,11 +1101,24 @@ def _pkg_config_exists(
         probe_flag = f"--atleast-version={min_version}"
     else:
         probe_flag = "--exists"
-    pkg_config = shutil.which("pkg-config")
-    if pkg_config is None:
-        return False
     probe_env = dict(os.environ if env is None else env)
     probe_env["LC_ALL"] = "C"
+    pkg_config_override = probe_env.get("PKG_CONFIG")
+    if pkg_config_override:
+        if _has_unsafe_pkg_config_chars(pkg_config_override):
+            return False
+        if _has_path_separator(pkg_config_override):
+            if " " in pkg_config_override and not _is_executable_file(pkg_config_override):
+                return False
+            pkg_config: str | None = pkg_config_override
+        else:
+            if " " in pkg_config_override:
+                return False
+            pkg_config = shutil.which(pkg_config_override)
+    else:
+        pkg_config = shutil.which("pkg-config")
+    if pkg_config is None:
+        return False
     try:
         proc = subprocess.run(
             [pkg_config, probe_flag, "--", pkg],
@@ -2530,7 +2581,15 @@ def install_engine_from_source(
     optimize_tcg: bool = True,
     native_cpu: bool = False,
 ) -> EngineStatus:
-    """Shallow-clone reims-vgpu (no --recursive) and run scripts/install-ctl.sh --yes."""
+    """Shallow-clone reims-vgpu (no --recursive) and run scripts/install-ctl.sh --yes.
+
+    When ``optimize_tcg=True``, relative path values in ``PKG_CONFIG``,
+    ``PKG_CONFIG_PATH``, and ``PKG_CONFIG_LIBDIR`` are resolved once against the
+    invoking working directory so both the ``liburing`` probe and
+    ``scripts/install-ctl.sh`` (which runs with ``cwd=src_dir``) observe
+    identical ``pkg-config`` settings. When ``optimize_tcg=False``, those
+    environment variables are passed through unmodified.
+    """
     validated_ref = _validate_git_ref(ref)
     if disable_spice is not None and not isinstance(disable_spice, bool):
         raise EngineInstallError(
@@ -2571,7 +2630,8 @@ def install_engine_from_source(
     src_dir = paths.engine_source_dir
     _check_source_dir_symlinks(paths, src_dir)
     env = dict(os.environ)
-    _normalize_pkg_config_env(env)
+    if optimize_tcg:
+        _normalize_pkg_config_env(env)
     env["REIMS_INSTALL_SKIP_HOST_CHECKS"] = "1"
     resolved_cargo_root = _resolve_cargo_install_root(env, src_dir)
     if not env.get("CARGO_INSTALL_ROOT") and resolved_cargo_root is not None:

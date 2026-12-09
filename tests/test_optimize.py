@@ -2238,3 +2238,98 @@ class TestWave3Arm64Optimize:
         assert rep_ext4.ok is True
         assert all(s.name != "btrfs_aux_compression" for s in rep_ext4.steps)
         assert not any("aux.img.trimmed" in note for note in rep_ext4.notes)
+
+    def test_wave3_round7_regular_aux_trimmed_uses_parent_fstype(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path / "simbox_r7")
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(tmp_path / "reims_r7"))
+        mgr = VmManager(paths)
+        vm_dir = mgr.vm_dir("bindaux")
+        vm_dir.mkdir(parents=True)
+
+        disk = vm_dir / "disk.img"
+        aux_file = vm_dir / "aux.img"
+        disk.write_bytes(b"disk")
+        aux_file.write_bytes(b"aux")
+        # aux.img.trimmed intentionally absent (pre-first-boot)
+        (vm_dir / "vm.toml").write_text(
+            'name = "bindaux"\nprofile = "vmapple-arm64"\ncpus = 4\nmemory_mib = 8192\n'
+            'disk = "disk.img"\n'
+            f'[logs]\nlevel = "{OPTIMAL_REIMS_VGPU_LOG_LEVEL}"\n'
+            "[extra_env]\n"
+            f'MESA_SHADER_CACHE_MAX_SIZE = "{RECOMMENDED_MESA_SHADER_CACHE_MAX_SIZE}"\n'
+            '[vmapple]\naux = "aux.img"\n',
+            encoding="utf-8",
+        )
+
+        # Case 1: Regular aux.img bind-mounted on btrfs inside an ext4 parent directory ->
+        # aux.img IS tuned, and NO pending aux.img.trimmed rerun hint is emitted.
+        mounts_aux_btrfs_parent_ext4 = tmp_path / "mounts_aux_btrfs_parent_ext4"
+        mounts_aux_btrfs_parent_ext4.write_text(
+            f"/dev/nvme0n1p1 {_mount_escape(tmp_path)} ext4 rw 0 0\n"
+            f"/dev/nvme0n1p2 {_mount_escape(aux_file.resolve())} btrfs rw 0 0\n",
+            encoding="utf-8",
+        )
+        tuned_case1: list[Path] = []
+        with (
+            patch("simbox.optimize.platform.machine", return_value="x86_64"),
+            patch("simbox.optimize.detect_btrfs_nocomp", return_value=False),
+            patch(
+                "simbox.optimize.set_btrfs_compression_none",
+                side_effect=lambda p: tuned_case1.append(p) or True,
+            ),
+        ):
+            rep1 = optimize_vm(
+                mgr,
+                "bindaux",
+                mounts_path=mounts_aux_btrfs_parent_ext4,
+                proc_root=tmp_path / "p",
+            )
+
+        assert rep1.ok is True
+        assert tuned_case1 == [aux_file]
+        steps1 = {s.name: s for s in rep1.steps}
+        assert steps1["btrfs_aux_compression"].status == "applied"
+        assert "aux.img.trimmed" not in steps1["btrfs_aux_compression"].detail
+        assert not any("aux.img.trimmed" in note for note in rep1.notes)
+
+        # Case 2: Regular aux.img bind-mounted on ext4 inside a btrfs parent directory ->
+        # aux.img is NOT tuned, and pending aux.img.trimmed rerun hint IS emitted!
+        mounts_aux_ext4_parent_btrfs = tmp_path / "mounts_aux_ext4_parent_btrfs"
+        mounts_aux_ext4_parent_btrfs.write_text(
+            f"/dev/nvme0n1p2 {_mount_escape(tmp_path)} btrfs rw 0 0\n"
+            f"/dev/nvme0n1p1 {_mount_escape(aux_file.resolve())} ext4 rw 0 0\n",
+            encoding="utf-8",
+        )
+        tuned_case2: list[Path] = []
+        with (
+            patch("simbox.optimize.platform.machine", return_value="x86_64"),
+            patch("simbox.optimize.detect_btrfs_nocomp", return_value=True),
+            patch(
+                "simbox.optimize.set_btrfs_compression_none",
+                side_effect=lambda p: tuned_case2.append(p) or True,
+            ),
+        ):
+            rep2 = optimize_vm(
+                mgr,
+                "bindaux",
+                mounts_path=mounts_aux_ext4_parent_btrfs,
+                proc_root=tmp_path / "p",
+            )
+
+        assert rep2.ok is True
+        assert tuned_case2 == []
+        steps2 = {s.name: s for s in rep2.steps}
+        assert "btrfs_aux_compression" in steps2
+        assert steps2["btrfs_aux_compression"].status == "skipped"
+        assert (
+            "aux.img.trimmed not yet created; rerun after first start"
+            in steps2["btrfs_aux_compression"].detail
+        )
+        assert any(
+            "aux.img.trimmed does not exist yet" in note
+            and "simbox vm optimize bindaux" in note
+            and "after first start" in note
+            for note in rep2.notes
+        )

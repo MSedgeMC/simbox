@@ -1295,12 +1295,11 @@ def optimize_vm(
         aux_optimal: list[str] = []
         aux_unverified: list[str] = []
         aux_failed: list[str] = []
-        aux_on_btrfs = False
         trimmed_deferred: str | None = None
 
-        def _tune_regular_aux(aux_file: Path) -> bool:
+        def _tune_regular_aux(aux_file: Path) -> None:
             if _detect_path_fstype(aux_file, mounts_path) != "btrfs":
-                return False
+                return
             aux_nocomp = detect_btrfs_nocomp(aux_file)
             if aux_nocomp is True:
                 aux_optimal.append(aux_file.name)
@@ -1313,31 +1312,35 @@ def optimize_vm(
                     aux_applied.append(aux_file.name)
             else:
                 aux_unverified.append(aux_file.name)
-            return True
 
         try:
             aux_st = os.lstat(aux_path)
         except OSError:
             aux_st = None
-        if aux_st is not None and not stat.S_ISLNK(aux_st.st_mode) and stat.S_ISREG(aux_st.st_mode):
-            aux_on_btrfs = _tune_regular_aux(aux_path)
+        aux_is_regular = (
+            aux_st is not None and not stat.S_ISLNK(aux_st.st_mode) and stat.S_ISREG(aux_st.st_mode)
+        )
+        if aux_is_regular:
+            _tune_regular_aux(aux_path)
 
         trimmed_candidate = aux_path.with_name(f"{aux_path.name}.trimmed")
         try:
             trimmed_st = os.lstat(trimmed_candidate)
         except FileNotFoundError:
             trimmed_st = None
-            trimmed_on_btrfs = aux_on_btrfs
-            if not trimmed_on_btrfs and aux_st is not None and stat.S_ISLNK(aux_st.st_mode):
+            aux_backs_regular = aux_is_regular
+            if not aux_backs_regular and aux_st is not None and stat.S_ISLNK(aux_st.st_mode):
                 try:
                     aux_target_st = os.stat(aux_path)
                 except OSError:
                     aux_target_st = None
-                if aux_target_st is not None and stat.S_ISREG(aux_target_st.st_mode):
-                    trimmed_on_btrfs = (
-                        _detect_path_fstype(trimmed_candidate.parent, mounts_path) == "btrfs"
-                    )
-            if trimmed_on_btrfs:
+                aux_backs_regular = aux_target_st is not None and stat.S_ISREG(
+                    aux_target_st.st_mode
+                )
+            if (
+                aux_backs_regular
+                and _detect_path_fstype(trimmed_candidate.parent, mounts_path) == "btrfs"
+            ):
                 trimmed_deferred = trimmed_candidate.name
         except OSError as exc:
             trimmed_st = None

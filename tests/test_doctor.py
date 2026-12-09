@@ -1882,10 +1882,10 @@ class TestArm64TcgDoctorCheck:
         import shlex
 
         expected_mixed_hints = [
-            f"{shlex.quote(str(ctl_bin))} set broken-ok --network true "
-            "(or set [network] enabled = true in vm.toml)",
+            f"Run `{shlex.quote(str(ctl_bin))} set broken-ok --network true` "
+            "or set [network] enabled = true in vm.toml",
             "Set [network] enabled = true in the VM's vm.toml",
-            "simbox vm optimize broken-ok --cpus 4 (or set cpus = 4 in vm.toml)",
+            "Run `simbox vm optimize broken-ok --cpus 4` or set cpus = 4 in vm.toml",
             "Set cpus = 4 in the VM's vm.toml",
         ]
         assert res_mixed.fix_hint == "; ".join(expected_mixed_hints)
@@ -1984,13 +1984,34 @@ class TestArm64TcgDoctorCheck:
         monkeypatch.setattr("simbox.doctor._PROC_MOUNTS", mounts)
         with patch("simbox.doctor.detect_btrfs_nocomp", return_value=True):
             res_storage_rec = _check_vm_storage()
-        assert res_storage_rec.severity is Severity.OK
-        assert "All 1 btrfs VM disk(s) have compression=none" in res_storage_rec.summary
+        assert res_storage_rec.severity is Severity.WARN
+        assert (
+            "Confirmed compression=none on 1 btrfs VM disk(s), but VM discovery was incomplete"
+            in res_storage_rec.summary
+        )
+        assert "vms.toml" in res_storage_rec.detail
 
         with patch("simbox.doctor.platform.machine", return_value="x86_64"):
             res_arm_rec = _check_arm64_tcg(paths)
-        assert res_arm_rec.severity is Severity.OK
-        assert "1 arm64 vmapple VM(s) healthy" in res_arm_rec.summary
+        assert res_arm_rec.severity is Severity.WARN
+        assert (
+            "1 discovered arm64 vmapple VM(s) healthy, but VM discovery was incomplete"
+            in res_arm_rec.summary
+        )
+        assert "vms.toml" in res_arm_rec.detail
+
+        # Removing the unreadable/deeply-nested vms.toml while keeping broken_nested_vm/vm.toml
+        # still skips the malformed sibling VM cleanly and reports OK for the healthy sibling.
+        (reims_cfg / "vms.toml").unlink()
+        with patch("simbox.doctor.detect_btrfs_nocomp", return_value=True):
+            res_storage_rec_clean = _check_vm_storage()
+        assert res_storage_rec_clean.severity is Severity.OK
+        assert "All 1 btrfs VM disk(s) have compression=none" in res_storage_rec_clean.summary
+
+        with patch("simbox.doctor.platform.machine", return_value="x86_64"):
+            res_arm_rec_clean = _check_arm64_tcg(paths)
+        assert res_arm_rec_clean.severity is Severity.OK
+        assert "1 arm64 vmapple VM(s) healthy" in res_arm_rec_clean.summary
 
         # optimize.py parity for RecursionError (mock tomllib.loads for Python 3.12 compatibility)
         with patch("tomllib.loads", side_effect=RecursionError):
@@ -2298,9 +2319,225 @@ class TestArm64TcgDoctorCheck:
             res_valid_fallback = _check_arm64_tcg(paths)
         assert res_valid_fallback.severity is Severity.WARN
         assert (
-            f"{expected_ctl} set reg-r6 --network true (or set [network] enabled = true in vm.toml)"
+            f"Run `{expected_ctl} set reg-r6 --network true` "
+            "or set [network] enabled = true in vm.toml"
         ) in res_valid_fallback.fix_hint
         assert (
-            "simbox vm optimize reg-r6 --cpus 4 (or set cpus = 4 in vm.toml)"
+            "Run `simbox vm optimize reg-r6 --cpus 4` or set cpus = 4 in vm.toml"
             in res_valid_fallback.fix_hint
         )
+
+    def test_wave3_round7_registry_vms_root_discovery_and_reims_max_save_cpus(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import errno
+        import shlex
+
+        from simbox.doctor import (
+            _check_arm64_tcg,
+            _check_vm_storage,
+            _collect_reims_vm_dirs,
+            _discovery_fix_hint,
+        )
+
+        paths = SimboxPaths(home=tmp_path / "simbox_r7")
+        # Include REIMS_CTL_CONFIG_DIR as a directory-name substring to verify prefix matching.
+        cfg_dir = tmp_path / "dir_REIMS_CTL_CONFIG_DIR_r7"
+        data_dir = tmp_path / "data_r7"
+        cfg_dir.mkdir(parents=True)
+        data_dir.mkdir(parents=True)
+        monkeypatch.setenv("REIMS_CTL_CONFIG_DIR", str(cfg_dir))
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(data_dir))
+        mounts = tmp_path / "mounts_r7"
+        mounts.write_text(
+            f"/dev/nvme0n1p2 {_mount_escape(tmp_path)} btrfs rw 0 0\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr("simbox.doctor._PROC_MOUNTS", mounts)
+
+        # 1. Finding 1: Unreadable (PermissionError) or corrupted vms.toml with an empty data tree
+        #    MUST report Severity.WARN (incomplete discovery), never Severity.OK, and must NOT
+        #    falsely blame REIMS_CTL_CONFIG_DIR merely because the path contains that substring.
+        reg_file = cfg_dir / "vms.toml"
+        reg_file.write_text('[[vm]]\nname = "a"\ndir = "/tmp/a"\n', encoding="utf-8")
+
+        def fail_perm(path: Path, max_bytes: int, *, follow_symlinks: bool = False) -> bytes:
+            if path == reg_file:
+                raise PermissionError(errno.EACCES, "Permission denied", str(path))
+            raise FileNotFoundError(path)
+
+        with (
+            patch("simbox.doctor._read_bounded_regular_bytes", side_effect=fail_perm),
+            patch("simbox.doctor.platform.machine", return_value="x86_64"),
+        ):
+            res_perm_arm = _check_arm64_tcg(paths)
+            res_perm_storage = _check_vm_storage()
+        assert res_perm_arm.severity is Severity.WARN
+        assert "vms.toml" in res_perm_arm.summary
+        assert "No arm64 vmapple VMs configured" not in res_perm_arm.summary
+        assert "Fix or unset invalid REIMS_CTL_CONFIG_DIR" not in res_perm_arm.fix_hint
+        assert "vms.toml validity" in res_perm_arm.fix_hint
+        assert res_perm_storage.severity is Severity.WARN
+        assert "vms.toml" in res_perm_storage.summary
+        assert "No reims-ctl VM disks found yet" not in res_perm_storage.summary
+
+        # Corrupted vms.toml with empty data tree -> Severity.WARN
+        reg_file.write_text("[[vm]\nbroken = [\n", encoding="utf-8")
+        with patch("simbox.doctor.platform.machine", return_value="x86_64"):
+            res_corrupt_arm = _check_arm64_tcg(paths)
+            res_corrupt_storage = _check_vm_storage()
+        assert res_corrupt_arm.severity is Severity.WARN
+        assert "vms.toml" in res_corrupt_arm.summary
+        assert res_corrupt_storage.severity is Severity.WARN
+        assert "vms.toml" in res_corrupt_storage.summary
+
+        # Non-regular vms.toml (directory) -> Severity.WARN
+        reg_file.unlink()
+        reg_file.mkdir()
+        with patch("simbox.doctor.platform.machine", return_value="x86_64"):
+            res_dir_reg = _check_arm64_tcg(paths)
+        assert res_dir_reg.severity is Severity.WARN
+        assert "vms.toml" in res_dir_reg.summary
+        reg_file.rmdir()
+
+        # Prefix-only check in _discovery_fix_hint
+        assert "REIMS_CTL_CONFIG_DIR" not in _discovery_fix_hint(
+            ["reims-ctl registry (/tmp/REIMS_CTL_CONFIG_DIR/vms.toml): Permission denied"]
+        )
+        assert "Fix or unset invalid REIMS_CTL_CONFIG_DIR" in _discovery_fix_hint(
+            ["Invalid REIMS_CTL_CONFIG_DIR override: '~missing'"]
+        )
+        assert "Fix or unset invalid REIMS_CTL_DATA_DIR" in _discovery_fix_hint(
+            ["REIMS_CTL_DATA_DIR: Permission denied"]
+        )
+
+        # Readable VM in vms_root is STILL discovered even when vms.toml is corrupt
+        reg_file.write_text("[[vm]\nbroken = [\n", encoding="utf-8")
+        vm_in_data = data_dir / "vms" / "readable27"
+        vm_in_data.mkdir(parents=True)
+        (vm_in_data / "disk.img").write_bytes(b"raw")
+        (vm_in_data / "vm.toml").write_text(
+            'name = "readable27"\nprofile = "vmapple-arm64"\ncpus = 4\n'
+            'disk = "disk.img"\n[network]\nenabled = true\n',
+            encoding="utf-8",
+        )
+        with (
+            patch("simbox.doctor.platform.machine", return_value="x86_64"),
+            patch("simbox.doctor.detect_btrfs_nocomp", return_value=True),
+        ):
+            res_partial_arm = _check_arm64_tcg(paths)
+            res_partial_storage = _check_vm_storage()
+        assert res_partial_arm.severity is Severity.WARN
+        assert "1 discovered arm64 vmapple VM(s) healthy" in res_partial_arm.summary
+        assert "vms.toml" in res_partial_arm.detail
+        assert res_partial_storage.severity is Severity.WARN
+        assert "Confirmed compression=none on 1 btrfs VM disk(s)" in res_partial_storage.summary
+        assert "vms.toml" in res_partial_storage.detail
+        reg_file.unlink()
+
+        # 2. Finding 2: Inaccessible vms_root (PermissionError where Python 3.14 Path.is_dir()
+        #    returns False, and NotADirectoryError when vms_root is a file) MUST report
+        #    Severity.WARN instead of Severity.OK.
+        vms_root = data_dir / "vms"
+        orig_is_dir = Path.is_dir
+        orig_iterdir = Path.iterdir
+
+        def fake_is_dir(self: Path) -> bool:
+            if self == vms_root:
+                return False
+            return orig_is_dir(self)
+
+        def fake_iterdir(self: Path) -> object:
+            if self == vms_root:
+                raise PermissionError(errno.EACCES, "Permission denied", str(self))
+            return orig_iterdir(self)
+
+        with (
+            patch.object(Path, "is_dir", fake_is_dir),
+            patch.object(Path, "iterdir", fake_iterdir),
+            patch("simbox.doctor.platform.machine", return_value="x86_64"),
+        ):
+            disc_errs: list[str] = []
+            assert _collect_reims_vm_dirs(errors=disc_errs) == []
+            assert any("Permission denied" in err for err in disc_errs)
+            res_vms_perm_arm = _check_arm64_tcg(paths)
+            res_vms_perm_storage = _check_vm_storage()
+        assert res_vms_perm_arm.severity is Severity.WARN
+        assert "Permission denied" in res_vms_perm_arm.summary
+        assert "No arm64 vmapple VMs configured" not in res_vms_perm_arm.summary
+        assert res_vms_perm_storage.severity is Severity.WARN
+        assert "Permission denied" in res_vms_perm_storage.summary
+
+        # Non-directory regular file at <data_dir>/vms -> NotADirectoryError -> Severity.WARN
+        file_data_dir = tmp_path / "file_data_r7"
+        file_data_dir.mkdir()
+        (file_data_dir / "vms").write_text("not a dir", encoding="utf-8")
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(file_data_dir))
+        with patch("simbox.doctor.platform.machine", return_value="x86_64"):
+            res_notdir_arm = _check_arm64_tcg(paths)
+            res_notdir_storage = _check_vm_storage()
+        assert res_notdir_arm.severity is Severity.WARN
+        assert "No arm64 vmapple VMs configured" not in res_notdir_arm.summary
+        assert res_notdir_storage.severity is Severity.WARN
+
+        # 3. Finding 3 & Finding 4: Upstream Vm::save() cpus <= 256 limit suppresses
+        #    `reims-ctl set <name> --network true` when cpus=257 (both arm64 and x86_64),
+        #    while cpus=256 preserves it in clean backtick-separated format.
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(data_dir))
+        fake_home = tmp_path / "home_r7"
+        monkeypatch.setenv("HOME", str(fake_home))
+        ctl_bin = fake_home / ".cargo" / "bin" / "reims-ctl"
+        ctl_bin.parent.mkdir(parents=True, exist_ok=True)
+        ctl_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        ctl_bin.chmod(0o755)
+        expected_ctl = shlex.quote(str(ctl_bin))
+
+        reg_file.write_text(
+            f'[[vm]]\nname = "reg-r7"\ndir = {_toml_str(vm_in_data)}\n',
+            encoding="utf-8",
+        )
+        (vm_in_data / "vm.toml").write_text(
+            'name = "readable27"\nprofile = "vmapple-arm64"\ncpus = 257\n'
+            "[network]\nenabled = false\nssh_port = 2222\n",
+            encoding="utf-8",
+        )
+
+        # Native ARM64 host: cpus=257 + network.enabled=false -> no `reims-ctl set`, manual hint
+        with patch("simbox.doctor.platform.machine", return_value="aarch64"):
+            res_257_arm64 = _check_arm64_tcg(paths)
+        assert res_257_arm64.severity is Severity.WARN
+        assert "network.enabled=false on readable27" in res_257_arm64.summary
+        assert f"{expected_ctl} set" not in res_257_arm64.fix_hint
+        assert "cpus <= 256" in res_257_arm64.fix_hint
+        assert "[network] enabled = true" in res_257_arm64.fix_hint
+
+        # x86_64 host: cpus=257 + network.enabled=false -> no `reims-ctl set`, manual hint for
+        # network+cpus AND copyable `simbox vm optimize reg-r7 --cpus 4` for high_cpu_vms!
+        with patch("simbox.doctor.platform.machine", return_value="x86_64"):
+            res_257_x64 = _check_arm64_tcg(paths)
+        assert res_257_x64.severity is Severity.WARN
+        assert "network.enabled=false on readable27" in res_257_x64.summary
+        assert "cpus > 4 on readable27 (257 vCPUs)" in res_257_x64.summary
+        assert f"{expected_ctl} set" not in res_257_x64.fix_hint
+        assert "256" in res_257_x64.fix_hint
+        assert (
+            "Run `simbox vm optimize reg-r7 --cpus 4` or set cpus = 4 in vm.toml"
+            in res_257_x64.fix_hint
+        )
+
+        # Boundary cpus=256 + network.enabled=false -> `reims-ctl set` IS allowed in backticks
+        (vm_in_data / "vm.toml").write_text(
+            'name = "readable27"\nprofile = "vmapple-arm64"\ncpus = 256\n'
+            "[network]\nenabled = false\nssh_port = 2222\n",
+            encoding="utf-8",
+        )
+        expected_net_hint = (
+            f"Run `{expected_ctl} set reg-r7 --network true` "
+            "or set [network] enabled = true in vm.toml"
+        )
+        for arch in ("aarch64", "x86_64"):
+            with patch("simbox.doctor.platform.machine", return_value=arch):
+                res_256 = _check_arm64_tcg(paths)
+            assert res_256.severity is Severity.WARN
+            assert expected_net_hint in res_256.fix_hint
+            assert "--network true (" not in res_256.fix_hint
