@@ -899,6 +899,13 @@ class TestMilestone3CliCommands:
                 "AABBCCDD-1111-2222-3333-444455556666",
             ]
 
+            assert main(["vm", "debloat", "macos26", "--restore-ui"]) == 0
+            capsys.readouterr()
+            assert mock_script.call_args.kwargs["args"] == ["--restore-ui"]
+
+        assert main(["vm", "debloat", "macos26", "--minimal-ui", "--restore-ui"]) == 1
+        assert "Cannot combine --minimal-ui with --restore-ui" in capsys.readouterr().err
+
         assert main(["vm", "debloat", "macos26", "--sim-udid=-bad"]) == 1
         assert "Invalid --sim-udid" in capsys.readouterr().err
         assert main(["vm", "debloat", "macos26", "--sim-udid", ""]) == 1
@@ -954,3 +961,61 @@ class TestMilestone3CliCommands:
         stanza = capsys.readouterr().out
         assert "Port 2222" in stanza
         mock_rec.assert_called_once()
+
+        # 5. Unregistered VM with network.enabled = false rejects implicit SSH port resolution
+        #    (even when ssh_port is retained in vm.toml), while explicit --port still succeeds.
+        no_net_dir = reims_data / "vms" / "offline-vm"
+        no_net_dir.mkdir(parents=True)
+        (no_net_dir / "vm.toml").write_text(
+            "[network]\nenabled = false\nssh_port = 2299\n",
+            encoding="utf-8",
+        )
+        assert main(["iphone", "ssh-config", "offline-vm"]) == 1
+        err_out = capsys.readouterr().err
+        assert "networking disabled" in err_out
+        assert "--port" in err_out
+
+        assert main(["iphone", "status", "offline-vm", "--json"]) == 1
+        err_json = json.loads(capsys.readouterr().out)
+        assert err_json["ok"] is False
+        assert err_json["type"] == "SshError"
+        assert "networking disabled" in err_json["error"]
+
+        assert main(["iphone", "ssh-config", "offline-vm", "--port", "2255"]) == 0
+        explicit_stanza = capsys.readouterr().out
+        assert "Port 2255" in explicit_stanza
+
+        # 6. Registered VM with network.enabled = false in vm.toml ALSO rejects implicit SSH
+        #    resolution (never silently falls back to stale state.json ssh_port), while explicit
+        #    --port still succeeds.
+        from simbox.paths import SimboxPaths
+        from simbox.vm import VmRecord, register_vm
+
+        register_vm(
+            SimboxPaths(),
+            VmRecord(
+                name="offline-reg",
+                profile="macos26-x64",
+                arch="x86_64",
+                ssh_port=2222,
+            ),
+        )
+        no_net_reg_dir = reims_data / "vms" / "offline-reg"
+        no_net_reg_dir.mkdir(parents=True)
+        (no_net_reg_dir / "vm.toml").write_text(
+            "[network]\nenabled = false\nssh_port = 2222\n",
+            encoding="utf-8",
+        )
+        assert main(["iphone", "ssh-config", "offline-reg"]) == 1
+        reg_err = capsys.readouterr().err
+        assert "networking disabled" in reg_err
+        assert "--port" in reg_err
+
+        assert main(["iphone", "status", "offline-reg", "--json"]) == 1
+        reg_err_json = json.loads(capsys.readouterr().out)
+        assert reg_err_json["ok"] is False
+        assert reg_err_json["type"] == "SshError"
+        assert "networking disabled" in reg_err_json["error"]
+
+        assert main(["iphone", "ssh-config", "offline-reg", "--port", "2266"]) == 0
+        assert "Port 2266" in capsys.readouterr().out

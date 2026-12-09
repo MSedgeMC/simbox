@@ -32,6 +32,7 @@ OPTIMAL_REIMS_VGPU_LOG_LEVEL = (
     "warn,reims_vgpu_vulkan::rt_platform=info,reims_vgpu_vulkan::device_choice=info"
 )
 RECOMMENDED_MESA_SHADER_CACHE_MAX_SIZE = "4G"
+DEFAULT_Q35_CPU_FLAGS = "+ssse3,+sse4.2,+popcnt,+avx,+aes,+xsave,+xsaveopt,check"
 SAFE_X86_EXTRA_CPU_FLAGS: tuple[tuple[str, str], ...] = (
     ("clflushopt", "+clflushopt"),
     ("fsrm", "+fsrm"),
@@ -56,6 +57,7 @@ _MAX_TOML_BYTES = 2 * 1024 * 1024
 _MAX_CPUINFO_BYTES = 4 * 1024 * 1024
 _MAX_MOUNTS_BYTES = 4 * 1024 * 1024
 _MAX_SYSFS_BYTES = 64
+_VM_LIFECYCLE_LOCK_NAME = ".simbox-vm.lock"
 MAX_VM_CPUS = 1024
 MAX_VM_MEMORY_GB = 4096
 
@@ -143,6 +145,54 @@ def _read_bounded_regular_bytes(
     return _read_bounded_regular_bytes_with_mode(path, max_bytes, follow_symlinks=follow_symlinks)[
         0
     ]
+
+
+@contextlib.contextmanager
+def vm_lifecycle_lock(vm_dir: Path, *, action: str) -> Iterator[None]:
+    """Acquire a non-blocking exclusive advisory lock guarding VM start/--defrag concurrency."""
+    lock_path = vm_dir / _VM_LIFECYCLE_LOCK_NAME
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = -1
+    try:
+        fd = os.open(lock_path, flags, 0o600)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise VmError(
+                f"Refusing to use non-regular VM lifecycle lock file {lock_path}",
+                hint="Remove the unexpected non-regular lock file and retry.",
+            )
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise VmError(
+                f"Cannot {action}: another VM lifecycle operation (such as start or --defrag) "
+                f"is currently in progress for {vm_dir.name!r}",
+                hint="Wait for the concurrent operation to finish and retry.",
+            ) from exc
+    except OSError as exc:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+            raise VmError(
+                f"Cannot {action}: another VM lifecycle operation (such as start or --defrag) "
+                f"is currently in progress for {vm_dir.name!r}",
+                hint="Wait for the concurrent operation to finish and retry.",
+            ) from exc
+        raise VmError(f"Failed to acquire VM lifecycle lock {lock_path}: {exc}") from exc
+    except BaseException:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        raise
+
+    try:
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        with contextlib.suppress(OSError):
+            os.close(fd)
 
 
 def detect_btrfs_nocomp(path: Path) -> bool | None:
@@ -720,10 +770,12 @@ def update_vm_toml_cpu_flags(
             raise VmError(f"Invalid QEMU CPU flag token: {flag!r}")
         validated_extra.append(flag)
 
-    raw_existing = q35.get("cpu_flags")
-    if raw_existing is None:
-        existing_tokens: list[str] = []
-    elif isinstance(raw_existing, str):
+    cpu_flags_present = "cpu_flags" in q35
+    if not cpu_flags_present:
+        raw_existing: Any = DEFAULT_Q35_CPU_FLAGS
+    else:
+        raw_existing = q35["cpu_flags"]
+    if isinstance(raw_existing, str):
         existing_tokens = [tok.strip() for tok in raw_existing.split(",") if tok.strip()]
     else:
         raise VmError(f"Malformed [q35].cpu_flags in {toml_path}: expected string")
@@ -795,7 +847,7 @@ def update_vm_toml_cpu_flags(
         multiline_delim, bracket_depth = _advance_toml_state(body, multiline_delim, bracket_depth)
 
     if not replaced:
-        if raw_existing is not None:
+        if cpu_flags_present:
             raise VmError(f"Could not locate single-line [q35].cpu_flags assignment in {toml_path}")
         if q35_header_idx is None:
             raise VmError(f"Could not locate [q35] table header in {toml_path}")
@@ -1061,7 +1113,7 @@ def optimize_vm(
     if isinstance(disk_raw, str) and disk_raw.strip():
         if _has_control_chars(disk_raw):
             raise VmError(f"Invalid disk path in {toml_path}: {disk_raw!r}")
-        raw_disk_p = Path(disk_raw.strip())
+        raw_disk_p = Path(disk_raw)
         if raw_disk_p.is_absolute():
             disk_path = raw_disk_p
         else:
@@ -1186,12 +1238,16 @@ def optimize_vm(
     if defrag:
         if disk_path is None or not os.path.lexists(disk_path):
             raise VmError(f"Cannot defragment: disk image not found for VM {clean_name!r}")
-        if resolve_live_vm_pid(vm_dir, proc_root=proc_root) is not None:
-            raise VmError(
-                f"Refusing to defragment {disk_path.name}: VM {clean_name!r} is running",
-                hint=f"Stop the VM first ('simbox vm stop {clean_name}') before running --defrag.",
-            )
-        _defrag_btrfs_disk(vm_dir, clean_name, disk_path, fstype)
+        with vm_lifecycle_lock(vm_dir, action=f"defragment VM {clean_name!r}"):
+            if resolve_live_vm_pid(vm_dir, proc_root=proc_root) is not None:
+                raise VmError(
+                    f"Refusing to defragment {disk_path.name}: VM {clean_name!r} is running",
+                    hint=(
+                        f"Stop the VM first ('simbox vm stop {clean_name}') "
+                        "before running --defrag."
+                    ),
+                )
+            _defrag_btrfs_disk(vm_dir, clean_name, disk_path, fstype)
         steps.append(
             OptimizeStep(
                 name="btrfs_defrag",

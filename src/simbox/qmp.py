@@ -182,7 +182,7 @@ def discover_qmp_socket(
                 config_dir=cfg_override,
                 data_dir=data_override,
             )
-        except (OSError, tomllib.TOMLDecodeError, ValueError) as exc:
+        except (OSError, tomllib.TOMLDecodeError, ValueError, RuntimeError) as exc:
             raise QmpError(f"Failed to resolve VM directory for {clean_name!r}: {exc}") from exc
 
     if not resolved_vm_dir.is_dir():

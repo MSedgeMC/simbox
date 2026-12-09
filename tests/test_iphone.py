@@ -66,6 +66,10 @@ def _controlled_bash_env(bin_dir: Path | None = None) -> dict[str, str]:
             "SIMBOX_SSHD_ETC_DIR",
             str(Path(tempfile.gettempdir()) / "_isolated_etc_ssh"),
         ),
+        "SIMBOX_GUEST_STATE_DIR": os.environ.get(
+            "SIMBOX_GUEST_STATE_DIR",
+            str(Path(tempfile.gettempdir()) / "_isolated_guest_state"),
+        ),
     }
     if "HOME" in os.environ:
         env["HOME"] = os.environ["HOME"]
@@ -3087,7 +3091,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
             encoding="utf-8",
         )
         (bin_dir / "defaults").chmod(0o755)
-        for tool in ("mdutil", "pmset"):
+        for tool in ("mdutil", "pmset", "launchctl", "xcrun", "sysctl"):
             (bin_dir / tool).write_text("#!/bin/sh\ncat >/dev/null\nexit 0\n", encoding="utf-8")
             (bin_dir / tool).chmod(0o755)
         (bin_dir / "sudo").write_text(
@@ -3099,6 +3103,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
         # 1. debloat-macos.sh piped into `bash -O compat32 -s -- --minimal-ui`
         debloat_env = _controlled_bash_env(bin_dir)
         debloat_env["SIMBOX_SSHD_ETC_DIR"] = str(tmp_path / "isolated_pipe_etc_ssh")
+        debloat_env["SIMBOX_GUEST_STATE_DIR"] = str(tmp_path / "isolated_pipe_state")
         debloat_res = importlib.resources.files("simbox.guest").joinpath("debloat-macos.sh")
         with importlib.resources.as_file(debloat_res) as script_path:
             proc_debloat = subprocess.run(
@@ -3177,13 +3182,31 @@ class TestCompoundProbeFastXcodeAndDebloat:
         bin_dir = tmp_path / "debloat_bin"
         bin_dir.mkdir()
         defaults_log = tmp_path / "defaults.log"
+        guest_state_dir = tmp_path / "isolated_guest_state"
 
+        # Stateful-read / recording defaults stub:
+        #   com.apple.universalaccess reduceMotion       -> 1 (user enabled Reduce Motion)
+        #   com.apple.universalaccess reduceTransparency -> 0 (explicitly false)
+        #   NSGlobalDomain NSAutomaticWindowAnimationsEnabled -> unset (exit 1)
         (bin_dir / "defaults").write_text(
-            f'#!/bin/sh\necho "$*" >> {shlex.quote(str(defaults_log))}\n',
+            "#!/bin/sh\n"
+            f'echo "$*" >> {shlex.quote(str(defaults_log))}\n'
+            'if [ "$1" = "read" ]; then\n'
+            '  if [ "$2" = "com.apple.universalaccess" ] && [ "$3" = "reduceMotion" ]; then\n'
+            "    echo 1\n"
+            "    exit 0\n"
+            "  fi\n"
+            '  if [ "$2" = "com.apple.universalaccess" ] && [ "$3" = "reduceTransparency" ]; then\n'
+            "    echo 0\n"
+            "    exit 0\n"
+            "  fi\n"
+            "  exit 1\n"
+            "fi\n"
+            "exit 0\n",
             encoding="utf-8",
         )
         (bin_dir / "defaults").chmod(0o755)
-        for tool in ("mdutil", "pmset"):
+        for tool in ("mdutil", "pmset", "launchctl", "xcrun", "sysctl"):
             t = bin_dir / tool
             t.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
             t.chmod(0o755)
@@ -3193,6 +3216,8 @@ class TestCompoundProbeFastXcodeAndDebloat:
 
         isolated_env = _controlled_bash_env(bin_dir)
         isolated_env["SIMBOX_SSHD_ETC_DIR"] = str(tmp_path / "isolated_etc_ssh")
+        isolated_env["SIMBOX_GUEST_STATE_DIR"] = str(guest_state_dir)
+        state_file = guest_state_dir / "minimal-ui.state"
 
         with importlib.resources.as_file(resource) as script_path:
             # 1. Bash 3.2 syntax check
@@ -3205,7 +3230,8 @@ class TestCompoundProbeFastXcodeAndDebloat:
             )
             assert syn.returncode == 0, syn.stderr
 
-            # 2. Default lossless run (under compat32 source)
+            # 2. Default lossless run with NO state file leaves user UI accessibility prefs
+            #    100% untouched (never clobbers user-enabled Reduce Motion!).
             proc_default = subprocess.run(
                 [
                     _bash_executable(),
@@ -3224,20 +3250,13 @@ class TestCompoundProbeFastXcodeAndDebloat:
             assert "autohide-time-modifier" in default_calls
             assert "Assistant Enabled" in default_calls
             assert "idleTime" in default_calls
-            assert "write com.apple.universalaccess reduceMotion -bool false" in default_calls
-            assert "write com.apple.universalaccess reduceTransparency -bool false" in default_calls
-            assert (
-                "write NSGlobalDomain NSAutomaticWindowAnimationsEnabled -bool true"
-                in default_calls
-            )
-            assert "reduceMotion -bool true" not in default_calls
-            assert "reduceTransparency -bool true" not in default_calls
-            assert "NSAutomaticWindowAnimationsEnabled -bool false" not in default_calls
-            assert "ui:restore-motion" in proc_default.stdout
-            assert "ui:restore-transparency" in proc_default.stdout
-            assert "ui:restore-window-anim" in proc_default.stdout
+            assert "reduceMotion" not in default_calls
+            assert "reduceTransparency" not in default_calls
+            assert "NSAutomaticWindowAnimationsEnabled" not in default_calls
+            assert not state_file.exists()
 
-            # 3. Opt-in --minimal-ui run
+            # 3. Opt-in --minimal-ui run snapshots pre-existing values into 0600 state file
+            #    and applies minimal UI overrides.
             defaults_log.unlink()
             proc_min = subprocess.run(
                 [
@@ -3260,14 +3279,115 @@ class TestCompoundProbeFastXcodeAndDebloat:
             assert (
                 "write NSGlobalDomain NSAutomaticWindowAnimationsEnabled -bool false" in min_calls
             )
-            assert "reduceMotion -bool false" not in min_calls
-            assert "reduceTransparency -bool false" not in min_calls
-            assert "NSAutomaticWindowAnimationsEnabled -bool true" not in min_calls
             assert "ui:reduce-motion" in proc_min.stdout
             assert "ui:reduce-transparency" in proc_min.stdout
             assert "ui:disable-window-anim" in proc_min.stdout
+            assert state_file.is_file()
+            assert (state_file.stat().st_mode & 0o777) == 0o600
+            saved_state_text = state_file.read_text(encoding="utf-8")
+            assert "reduceMotion=true\n" in saved_state_text
+            assert "reduceTransparency=false\n" in saved_state_text
+            assert "NSAutomaticWindowAnimationsEnabled=__UNSET__\n" in saved_state_text
 
-            # 4. --help exits 0; unknown flag exits 2.
+            # Running --minimal-ui a second time after defaults now read post---minimal-ui
+            # values (1 / 1 / 0) MUST NOT overwrite the original pre---minimal-ui snapshot!
+            (bin_dir / "defaults").write_text(
+                "#!/bin/sh\n"
+                f'echo "$*" >> {shlex.quote(str(defaults_log))}\n'
+                'if [ "$1" = "read" ]; then\n'
+                '  if [ "$2" = "com.apple.universalaccess" ]'
+                ' && [ "$3" = "reduceMotion" ]; then\n'
+                "    echo 1\n"
+                "    exit 0\n"
+                "  fi\n"
+                '  if [ "$2" = "com.apple.universalaccess" ]'
+                ' && [ "$3" = "reduceTransparency" ]; then\n'
+                "    echo 1\n"
+                "    exit 0\n"
+                "  fi\n"
+                '  if [ "$2" = "NSGlobalDomain" ]'
+                ' && [ "$3" = "NSAutomaticWindowAnimationsEnabled" ]; then\n'
+                "    echo 0\n"
+                "    exit 0\n"
+                "  fi\n"
+                "  exit 1\n"
+                "fi\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            (bin_dir / "defaults").chmod(0o755)
+            proc_min_2 = subprocess.run(
+                [_bash_executable(), "-O", "compat32", str(script_path), "--minimal-ui"],
+                capture_output=True,
+                text=True,
+                env=isolated_env,
+                check=False,
+            )
+            assert proc_min_2.returncode == 0, proc_min_2.stderr
+            assert state_file.read_text(encoding="utf-8") == saved_state_text
+
+            # 4. Subsequent default run restores exact pre---minimal-ui values (including
+            #    preserving user's reduceMotion=true and deleting originally-unset key)
+            #    and removes minimal-ui.state on success.
+            defaults_log.unlink()
+            proc_restore_from_state = subprocess.run(
+                [_bash_executable(), "-O", "compat32", str(script_path)],
+                capture_output=True,
+                text=True,
+                env=isolated_env,
+                check=False,
+            )
+            assert proc_restore_from_state.returncode == 0, proc_restore_from_state.stderr
+            restored_calls = defaults_log.read_text(encoding="utf-8")
+            assert "write com.apple.universalaccess reduceMotion -bool true" in restored_calls
+            assert (
+                "write com.apple.universalaccess reduceTransparency -bool false" in restored_calls
+            )
+            assert "delete NSGlobalDomain NSAutomaticWindowAnimationsEnabled" in restored_calls
+            assert "ui:restore-motion" in proc_restore_from_state.stdout
+            assert "ui:restore-transparency" in proc_restore_from_state.stdout
+            assert "ui:restore-window-anim" in proc_restore_from_state.stdout
+            assert not state_file.exists()
+
+            # 5. Explicit --restore-ui resets legacy VM defaults even without a state file.
+            defaults_log.unlink()
+            proc_explicit_restore = subprocess.run(
+                [_bash_executable(), "-O", "compat32", str(script_path), "--restore-ui"],
+                capture_output=True,
+                text=True,
+                env=isolated_env,
+                check=False,
+            )
+            assert proc_explicit_restore.returncode == 0, proc_explicit_restore.stderr
+            explicit_calls = defaults_log.read_text(encoding="utf-8")
+            assert "write com.apple.universalaccess reduceMotion -bool false" in explicit_calls
+            assert (
+                "write com.apple.universalaccess reduceTransparency -bool false" in explicit_calls
+            )
+            assert (
+                "write NSGlobalDomain NSAutomaticWindowAnimationsEnabled -bool true"
+                in explicit_calls
+            )
+
+            # 6. Combining --minimal-ui and --restore-ui exits 2.
+            conflict_proc = subprocess.run(
+                [
+                    _bash_executable(),
+                    "-O",
+                    "compat32",
+                    str(script_path),
+                    "--minimal-ui",
+                    "--restore-ui",
+                ],
+                capture_output=True,
+                text=True,
+                env=isolated_env,
+                check=False,
+            )
+            assert conflict_proc.returncode == 2
+            assert "cannot combine --minimal-ui with --restore-ui" in conflict_proc.stderr
+
+            # 7. --help exits 0; unknown flag exits 2.
             help_proc = subprocess.run(
                 [_bash_executable(), str(script_path), "--help"],
                 capture_output=True,
@@ -3277,6 +3397,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
             )
             assert help_proc.returncode == 0
             assert "--minimal-ui" in help_proc.stdout
+            assert "--restore-ui" in help_proc.stdout
 
             bad_proc = subprocess.run(
                 [_bash_executable(), str(script_path), "--unknown-flag"],
@@ -3386,11 +3507,11 @@ class TestCompoundProbeFastXcodeAndDebloat:
             # BSD chmod syntax: -- BEFORE mode 644
             chmod_calls = chmod_log.read_text(encoding="utf-8")
             assert "-- 644 " in chmod_calls
-            # sshd_config.d/99-simbox.conf installed & validated via sshd -t
+            # sshd_config.d/99-simbox.conf installed & validated via sshd -t (without UseDNS)
             conf_file = sshd_conf_d / "99-simbox.conf"
             assert conf_file.is_file()
             conf_text = conf_file.read_text(encoding="utf-8")
-            assert "UseDNS no" in conf_text
+            assert "UseDNS" not in conf_text
             assert "MaxSessions 32" in conf_text
             assert "MaxStartups 32:30:64" in conf_text
             assert "sshd -t -f " in calls
@@ -3398,8 +3519,44 @@ class TestCompoundProbeFastXcodeAndDebloat:
             assert "Skipped/Warnings (0):" in proc.stdout
             assert "\n  - " not in proc.stdout
 
-            # 2. Failed sshd -t rolls back to previous 99-simbox.conf cleanly
-            conf_file.write_text("# original backup content\n", encoding="utf-8")
+            # 2. Legacy simbox-managed 99-simbox.conf (with UseDNS no) upgrades cleanly
+            #    when sshd -t passes, removing UseDNS no.
+            legacy_managed = "# Managed by simbox\nUseDNS no\nMaxSessions 16\n"
+            conf_file.write_text(legacy_managed, encoding="utf-8")
+            proc_upgrade = subprocess.run(
+                [_bash_executable(), "-O", "compat32", "-s", "--", "--no-sim-tune"],
+                input=script_text,
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            assert proc_upgrade.returncode == 0, proc_upgrade.stderr
+            upgraded_text = conf_file.read_text(encoding="utf-8")
+            assert "UseDNS" not in upgraded_text
+            assert "MaxSessions 32" in upgraded_text
+
+            # 3. Administrator-owned 99-simbox.conf (no simbox header OR extra custom
+            #    directive alongside simbox header) is NEVER overwritten or deleted.
+            for admin_content in (
+                "# Custom admin sshd settings\nClientAliveInterval 60\n",
+                "# Managed by simbox\nMaxSessions 32\nClientAliveInterval 60\n",
+            ):
+                conf_file.write_text(admin_content, encoding="utf-8")
+                proc_admin = subprocess.run(
+                    [_bash_executable(), "-O", "compat32", "-s", "--", "--no-sim-tune"],
+                    input=script_text,
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    check=False,
+                )
+                assert proc_admin.returncode == 0, proc_admin.stderr
+                assert conf_file.read_text(encoding="utf-8") == admin_content
+                assert "custom administrator settings; left untouched" in proc_admin.stdout
+
+            # 4. Failed sshd -t rolls back a simbox-managed 99-simbox.conf cleanly
+            conf_file.write_text(legacy_managed, encoding="utf-8")
             sshd_mode.write_text("fail", encoding="utf-8")
             call_log.unlink()
             proc_rb = subprocess.run(
@@ -3418,7 +3575,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
                 check=False,
             )
             assert proc_rb.returncode == 0, proc_rb.stderr
-            assert conf_file.read_text(encoding="utf-8") == "# original backup content\n"
+            assert conf_file.read_text(encoding="utf-8") == legacy_managed
             assert "rolled back" in proc_rb.stdout
             assert "xcrun simctl spawn" not in call_log.read_text(encoding="utf-8")
 
@@ -3532,8 +3689,9 @@ class TestCompoundProbeFastXcodeAndDebloat:
             assert "NOT-A-UUID" not in calls
             assert "IDEBuildOperationMaxNumberOfConcurrentCompileTasks -int 4" in calls
 
-            # 2. Existing 99-simbox.conf with mode 0600 preserves exact mode 0600 on rollback
-            conf_file.write_text("# secret custom config\n", encoding="utf-8")
+            # 2. Existing simbox-managed 99-simbox.conf with mode 0600 preserves mode on rollback
+            managed_prev = "# Managed by simbox\nMaxSessions 16\n"
+            conf_file.write_text(managed_prev, encoding="utf-8")
             conf_file.chmod(0o600)
             proc_keep_mode = subprocess.run(
                 [_bash_executable(), "-O", "compat32", "-s", "--", "--no-sim-tune"],
@@ -3544,7 +3702,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
                 check=False,
             )
             assert proc_keep_mode.returncode == 0, proc_keep_mode.stderr
-            assert conf_file.read_text(encoding="utf-8") == "# secret custom config\n"
+            assert conf_file.read_text(encoding="utf-8") == managed_prev
             assert (conf_file.stat().st_mode & 0o777) == 0o600
             assert [p.name for p in sshd_conf_d.iterdir()] == ["99-simbox.conf"]
 
@@ -3582,7 +3740,8 @@ class TestCompoundProbeFastXcodeAndDebloat:
             conf_file.rmdir()
 
             # 4. Failed rollback preserves backup_tmp intact and reports its exact path
-            conf_file.write_text("# original keep me\n", encoding="utf-8")
+            managed_keep = "# Managed by simbox\nMaxSessions 24\n"
+            conf_file.write_text(managed_keep, encoding="utf-8")
             conf_file.chmod(0o600)
             sshd_mode.write_text("fail", encoding="utf-8")
             real_mv = next((p for p in ("/usr/bin/mv", "/bin/mv") if os.path.exists(p)), None)
@@ -3610,7 +3769,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
             assert proc_rb_fail.returncode == 0, proc_rb_fail.stderr
             preserved = [p for p in sshd_conf_d.iterdir() if p.name.startswith(".99-simbox.tmp.")]
             assert len(preserved) == 1
-            assert preserved[0].read_text(encoding="utf-8") == "# original keep me\n"
+            assert preserved[0].read_text(encoding="utf-8") == managed_keep
             assert str(preserved[0]) in proc_rb_fail.stderr
             assert str(preserved[0]) in proc_rb_fail.stdout
             (bin_dir / "mv").unlink()
@@ -3661,7 +3820,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
         )
         conf_file = sshd_conf_d / "99-simbox.conf"
 
-        for tool in ("defaults", "launchctl", "mdutil", "pmset"):
+        for tool in ("defaults", "launchctl", "xcrun", "mdutil", "pmset"):
             (bin_dir / tool).write_text("#!/bin/sh\ncat >/dev/null\nexit 0\n", encoding="utf-8")
         (bin_dir / "sysctl").write_text("#!/bin/sh\ncat >/dev/null\necho 4\n", encoding="utf-8")
         (bin_dir / "sudo").write_text(
@@ -3709,8 +3868,10 @@ class TestCompoundProbeFastXcodeAndDebloat:
             (bin_dir / "rm").unlink()
             conf_file.unlink()
 
-            # 2. Signal during sshd -t preserves pre-existing backup on disk
-            conf_file.write_text("# pre-signal original\n", encoding="utf-8")
+            # 2a. SIGTERM during sshd -t actively rolls back pre-existing simbox-managed config
+            #     to the live 99-simbox.conf path (leaving zero stray temp files).
+            pre_sig_content = "# Managed by simbox\nMaxSessions 16\n"
+            conf_file.write_text(pre_sig_content, encoding="utf-8")
             ready_file = tmp_path / "sshd_ready"
             ready_tmp = tmp_path / "sshd_ready.tmp"
             (bin_dir / "sshd").write_text(
@@ -3751,14 +3912,61 @@ class TestCompoundProbeFastXcodeAndDebloat:
                 if proc_sig.stderr is not None:
                     proc_sig.stderr.close()
 
-            preserved = [p for p in sshd_conf_d.iterdir() if p.name.startswith(".99-simbox.tmp.")]
-            assert len(preserved) == 1
-            assert preserved[0].read_text(encoding="utf-8") == "# pre-signal original\n"
+            assert proc_sig.returncode == 143
+            assert conf_file.is_file()
+            assert conf_file.read_text(encoding="utf-8") == pre_sig_content
+            assert [p.name for p in sshd_conf_d.iterdir()] == ["99-simbox.conf"]
+
+            # 2b. SIGTERM during sshd -t on a first-time install removes the unvalidated
+            #     live 99-simbox.conf cleanly (leaving sshd_config.d empty).
+            conf_file.unlink()
+            ready_file.unlink()
+            proc_sig_new = subprocess.Popen(
+                [_bash_executable(), "-O", "compat32", "-s", "--", "--no-sim-tune"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+                start_new_session=True,
+            )
+            try:
+                assert proc_sig_new.stdin is not None
+                proc_sig_new.stdin.write(script_text)
+                proc_sig_new.stdin.close()
+                deadline = time.monotonic() + 10.0
+                while not ready_file.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                assert ready_file.exists(), "sshd stub did not reach validation step (first-time)"
+                os.killpg(proc_sig_new.pid, signal.SIGTERM)
+                proc_sig_new.wait(timeout=10.0)
+            finally:
+                if proc_sig_new.poll() is None:
+                    with contextlib.suppress(OSError):
+                        os.killpg(proc_sig_new.pid, signal.SIGKILL)
+                    proc_sig_new.wait(timeout=5.0)
+                if proc_sig_new.stdout is not None:
+                    proc_sig_new.stdout.close()
+                if proc_sig_new.stderr is not None:
+                    proc_sig_new.stderr.close()
+
+            assert proc_sig_new.returncode == 143
+            assert not conf_file.exists()
+            assert list(sshd_conf_d.iterdir()) == []
 
             # 3. Empty APPLIED array prints zero stray blank bullets under Bash 3.2
             empty_bin = tmp_path / "empty_applied_bin"
             empty_bin.mkdir()
-            for tool in ("defaults", "launchctl", "mdutil", "pmset", "sudo", "xcrun", "sshd"):
+            for tool in (
+                "defaults",
+                "launchctl",
+                "mdutil",
+                "pmset",
+                "sudo",
+                "sysctl",
+                "xcrun",
+                "sshd",
+            ):
                 t = empty_bin / tool
                 t.write_text("#!/bin/sh\ncat >/dev/null\nexit 1\n", encoding="utf-8")
                 t.chmod(0o755)
@@ -3775,3 +3983,247 @@ class TestCompoundProbeFastXcodeAndDebloat:
             assert proc_empty.returncode == 0, proc_empty.stderr
             assert "Applied (0):" in proc_empty.stdout
             assert "\n  + " not in proc_empty.stdout
+
+    def test_debloat_script_state_and_privileged_sshd_edge_cases_under_compat32(
+        self, tmp_path: Path
+    ) -> None:
+        resource = importlib.resources.files("simbox.guest").joinpath("debloat-macos.sh")
+        bin_dir = tmp_path / "edge_bin"
+        bin_dir.mkdir()
+        defaults_log = tmp_path / "defaults.log"
+        defaults_fail_key = tmp_path / "defaults_fail_key.txt"
+        defaults_fail_key.write_text("", encoding="utf-8")
+
+        (bin_dir / "defaults").write_text(
+            "#!/bin/sh\n"
+            f'echo "$*" >> {shlex.quote(str(defaults_log))}\n'
+            f'fail_key="$(cat {shlex.quote(str(defaults_fail_key))})"\n'
+            'if [ -n "$fail_key" ] && [ "$1" = "write" ] && [ "$3" = "$fail_key" ]; then\n'
+            "  exit 1\n"
+            "fi\n"
+            'if [ "$1" = "read" ]; then exit 1; fi\n'
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        for tool in ("mdutil", "pmset", "launchctl", "xcrun"):
+            (bin_dir / tool).write_text("#!/bin/sh\ncat >/dev/null\nexit 0\n", encoding="utf-8")
+        (bin_dir / "sysctl").write_text("#!/bin/sh\ncat >/dev/null\necho 4\n", encoding="utf-8")
+        (bin_dir / "sudo").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        for script in bin_dir.iterdir():
+            script.chmod(0o755)
+
+        with importlib.resources.as_file(resource) as script_path:
+            script_text = script_path.read_text(encoding="utf-8")
+
+            # 1. Partial restore failure preserves minimal-ui.state intact
+            state_dir = tmp_path / "partial_state"
+            state_dir.mkdir()
+            state_file = state_dir / "minimal-ui.state"
+            state_payload = (
+                "reduceMotion=true\n"
+                "reduceTransparency=false\n"
+                "NSAutomaticWindowAnimationsEnabled=__UNSET__\n"
+            )
+            state_file.write_text(state_payload, encoding="utf-8")
+            defaults_fail_key.write_text("reduceTransparency", encoding="utf-8")
+            env_partial = _controlled_bash_env(bin_dir)
+            env_partial["SIMBOX_SSHD_ETC_DIR"] = str(tmp_path / "missing_etc_ssh")
+            env_partial["SIMBOX_GUEST_STATE_DIR"] = str(state_dir)
+
+            proc_partial = subprocess.run(
+                [_bash_executable(), "-O", "compat32", "-s", "--", "--no-sim-tune"],
+                input=script_text,
+                capture_output=True,
+                text=True,
+                env=env_partial,
+                check=False,
+            )
+            assert proc_partial.returncode == 0, proc_partial.stderr
+            assert state_file.is_file()
+            assert state_file.read_text(encoding="utf-8") == state_payload
+            assert "ui:restore-transparency (defaults write failed)" in proc_partial.stdout
+            defaults_fail_key.write_text("", encoding="utf-8")
+
+            # 2. Symlinked $STATE_DIR is rejected across --minimal-ui (fail-closed),
+            #    default restore, and --restore-ui cleanup (never deletes through symlink)
+            real_target_dir = tmp_path / "real_state_target"
+            real_target_dir.mkdir()
+            sentinel_state = real_target_dir / "minimal-ui.state"
+            sentinel_state.write_text(state_payload, encoding="utf-8")
+            symlink_state_dir = tmp_path / "symlink_state_dir"
+            symlink_state_dir.symlink_to(real_target_dir)
+
+            env_sym = _controlled_bash_env(bin_dir)
+            env_sym["SIMBOX_SSHD_ETC_DIR"] = str(tmp_path / "missing_etc_ssh")
+            env_sym["SIMBOX_GUEST_STATE_DIR"] = str(symlink_state_dir)
+
+            defaults_log.unlink(missing_ok=True)
+            proc_sym_min = subprocess.run(
+                [_bash_executable(), "-O", "compat32", "-s", "--", "--minimal-ui", "--no-sim-tune"],
+                input=script_text,
+                capture_output=True,
+                text=True,
+                env=env_sym,
+                check=False,
+            )
+            assert proc_sym_min.returncode == 0, proc_sym_min.stderr
+            assert "is a symlink or non-directory" in proc_sym_min.stdout
+            assert "ui:minimal-ui (skipped" in proc_sym_min.stdout
+            sym_min_calls = defaults_log.read_text(encoding="utf-8")
+            assert "reduceMotion" not in sym_min_calls
+            assert "reduceTransparency" not in sym_min_calls
+            assert "NSAutomaticWindowAnimationsEnabled" not in sym_min_calls
+            assert sentinel_state.read_text(encoding="utf-8") == state_payload
+
+            defaults_log.unlink(missing_ok=True)
+            proc_sym_def = subprocess.run(
+                [_bash_executable(), "-O", "compat32", "-s", "--", "--no-sim-tune"],
+                input=script_text,
+                capture_output=True,
+                text=True,
+                env=env_sym,
+                check=False,
+            )
+            assert proc_sym_def.returncode == 0, proc_sym_def.stderr
+            assert "ui:restore-state (" in proc_sym_def.stdout
+            assert "symlink or non-directory" in proc_sym_def.stdout
+            assert sentinel_state.is_file()
+            sym_def_calls = defaults_log.read_text(encoding="utf-8")
+            assert "reduceMotion" not in sym_def_calls
+
+            defaults_log.unlink(missing_ok=True)
+            proc_sym_restore = subprocess.run(
+                [_bash_executable(), "-O", "compat32", "-s", "--", "--restore-ui", "--no-sim-tune"],
+                input=script_text,
+                capture_output=True,
+                text=True,
+                env=env_sym,
+                check=False,
+            )
+            assert proc_sym_restore.returncode == 0, proc_sym_restore.stderr
+            assert sentinel_state.is_file()
+            assert sentinel_state.read_text(encoding="utf-8") == state_payload
+
+            # 3. Unreadable minimal-ui.state is non-fatal under set -e and runs steps 4-8
+            unreadable_dir = tmp_path / "unreadable_state"
+            unreadable_dir.mkdir()
+            unreadable_file = unreadable_dir / "minimal-ui.state"
+            unreadable_file.write_text(state_payload, encoding="utf-8")
+            env_unreadable = _controlled_bash_env(bin_dir)
+            env_unreadable["SIMBOX_SSHD_ETC_DIR"] = str(tmp_path / "missing_etc_ssh")
+            env_unreadable["SIMBOX_GUEST_STATE_DIR"] = str(unreadable_dir)
+            if os.geteuid() != 0:
+                unreadable_file.chmod(0o000)
+                try:
+                    proc_unread = subprocess.run(
+                        [_bash_executable(), "-O", "compat32", "-s", "--", "--no-sim-tune"],
+                        input=script_text,
+                        capture_output=True,
+                        text=True,
+                        env=env_unreadable,
+                        check=False,
+                    )
+                finally:
+                    unreadable_file.chmod(0o600)
+                assert proc_unread.returncode == 0, proc_unread.stderr
+                assert "ui:restore-state (state file unreadable)" in proc_unread.stdout
+                assert "screensaver:off" in proc_unread.stdout
+                assert "xcode:max-compile-tasks" in proc_unread.stdout
+                assert unreadable_file.is_file()
+
+            # 4. Restricted 0700 root-owned sshd_config.d (simulated via 0000 dir + sudo stub
+            #    temporarily opening perms) never fails open to overwrite custom 99-simbox.conf
+            etc_ssh = tmp_path / "restricted_etc_ssh"
+            sshd_conf_d = etc_ssh / "sshd_config.d"
+            sshd_conf_d.mkdir(parents=True)
+            sshd_conf = etc_ssh / "sshd_config"
+            sshd_conf.write_text("Include /etc/ssh/sshd_config.d/*.conf\n", encoding="utf-8")
+            custom_conf = sshd_conf_d / "99-simbox.conf"
+            custom_admin = "# Custom admin sshd settings\nClientAliveInterval 60\n"
+            custom_conf.write_text(custom_admin, encoding="utf-8")
+
+            priv_bin = tmp_path / "priv_sshd_bin"
+            priv_bin.mkdir()
+            for tool in ("defaults", "mdutil", "pmset", "launchctl", "xcrun", "sshd"):
+                (priv_bin / tool).write_text(
+                    "#!/bin/sh\ncat >/dev/null\nexit 0\n", encoding="utf-8"
+                )
+            (priv_bin / "sysctl").write_text(
+                "#!/bin/sh\ncat >/dev/null\necho 4\n", encoding="utf-8"
+            )
+            sudo_log = tmp_path / "sudo_priv.log"
+            real_chmod = next(
+                (p for p in ("/usr/bin/chmod", "/bin/chmod") if os.path.exists(p)), None
+            )
+            assert real_chmod is not None
+            (priv_bin / "sudo").write_text(
+                "#!/bin/sh\n"
+                'if [ "$1" = "-n" ]; then shift; fi\n'
+                f'echo "$*" >> {shlex.quote(str(sudo_log))}\n'
+                f"{shlex.quote(real_chmod)} 700 {shlex.quote(str(sshd_conf_d))}\n"
+                f"{shlex.quote(real_chmod)} 600 {shlex.quote(str(sshd_conf))}\n"
+                '"$@"\n'
+                "rc=$?\n"
+                f"{shlex.quote(real_chmod)} 000 {shlex.quote(str(sshd_conf))}\n"
+                f"{shlex.quote(real_chmod)} 000 {shlex.quote(str(sshd_conf_d))}\n"
+                'exit "$rc"\n',
+                encoding="utf-8",
+            )
+            for script in priv_bin.iterdir():
+                script.chmod(0o755)
+
+            env_priv = _controlled_bash_env(priv_bin)
+            env_priv["SIMBOX_SSHD_ETC_DIR"] = str(etc_ssh)
+            env_priv["SIMBOX_GUEST_STATE_DIR"] = str(tmp_path / "priv_state")
+            sshd_conf.chmod(0o000)
+            sshd_conf_d.chmod(0o000)
+            try:
+                proc_priv = subprocess.run(
+                    [_bash_executable(), "-O", "compat32", "-s", "--", "--no-sim-tune"],
+                    input=script_text,
+                    capture_output=True,
+                    text=True,
+                    env=env_priv,
+                    check=False,
+                )
+            finally:
+                sshd_conf_d.chmod(0o700)
+                sshd_conf.chmod(0o600)
+
+            assert proc_priv.returncode == 0, proc_priv.stderr
+            assert "custom administrator settings; left untouched" in proc_priv.stdout
+            assert custom_conf.read_text(encoding="utf-8") == custom_admin
+            if os.geteuid() != 0:
+                sudo_calls = sudo_log.read_text(encoding="utf-8")
+                assert "test -f " in sudo_calls
+                assert "grep -Eiq " in sudo_calls
+
+            # 5. Unset HOME (and unset SIMBOX_GUEST_STATE_DIR) does not crash under set -u
+            env_no_home = _controlled_bash_env(bin_dir)
+            env_no_home.pop("HOME", None)
+            env_no_home.pop("SIMBOX_GUEST_STATE_DIR", None)
+            env_no_home["SIMBOX_SSHD_ETC_DIR"] = str(tmp_path / "missing_etc_ssh")
+
+            proc_no_home_def = subprocess.run(
+                [_bash_executable(), "-O", "compat32", "-s", "--", "--no-sim-tune"],
+                input=script_text,
+                capture_output=True,
+                text=True,
+                env=env_no_home,
+                check=False,
+            )
+            assert proc_no_home_def.returncode == 0, proc_no_home_def.stderr
+            assert "ui:dock-no-delay" in proc_no_home_def.stdout
+
+            defaults_log.unlink(missing_ok=True)
+            proc_no_home_min = subprocess.run(
+                [_bash_executable(), "-O", "compat32", "-s", "--", "--minimal-ui", "--no-sim-tune"],
+                input=script_text,
+                capture_output=True,
+                text=True,
+                env=env_no_home,
+                check=False,
+            )
+            assert proc_no_home_min.returncode == 0, proc_no_home_min.stderr
+            assert "HOME and SIMBOX_GUEST_STATE_DIR are unset" in proc_no_home_min.stdout
+            assert "reduceMotion" not in defaults_log.read_text(encoding="utf-8")

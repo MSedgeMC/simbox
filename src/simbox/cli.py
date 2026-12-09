@@ -384,11 +384,19 @@ def _build_ssh_config(
     user = args.user if args.user is not None else (record.ssh_user if record else "simbox")
     if args.port is not None:
         port = args.port
-    elif record is not None:
-        port = record.ssh_port
     else:
-        resolved_port = VmManager(paths)._resolve_vm_toml_ssh_port(clean_name)
-        port = resolved_port if resolved_port is not None else 2222
+        resolution = VmManager(paths)._resolve_vm_toml_ssh_port(clean_name)
+        if resolution.network_disabled:
+            raise SshError(
+                f"VM {clean_name!r} has networking disabled in vm.toml (network.enabled = false)",
+                hint="Enable networking on the VM or pass an explicit --port <PORT>.",
+            )
+        if record is not None:
+            port = record.ssh_port
+        elif resolution.port is not None:
+            port = resolution.port
+        else:
+            port = 2222
     identity = _optional_cli_path(args.identity, "--identity", err_cls=SshError)
     return SshConfig(
         host="127.0.0.1",
@@ -687,6 +695,11 @@ def _register_vm_parsers(subparsers: argparse._SubParsersAction[argparse.Argumen
         "--minimal-ui",
         action="store_true",
         help="Also disable macOS transparency, motion, and window animations.",
+    )
+    vm_debloat.add_argument(
+        "--restore-ui",
+        action="store_true",
+        help="Explicitly reset macOS transparency, motion, and window animations to defaults.",
     )
     vm_debloat.add_argument(
         "--no-sim-tune",
@@ -1184,10 +1197,19 @@ def _handle_vm_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
         return 0
 
     if args.vm_cmd == "debloat":
+        if args.minimal_ui and args.restore_ui:
+            raise VmError(
+                "Cannot combine --minimal-ui with --restore-ui",
+                hint=(
+                    "Pass either --minimal-ui or --restore-ui, or omit both for lossless defaults."
+                ),
+            )
         ssh_cfg = _build_ssh_config(paths, args.name, args)
         script_args: list[str] = []
         if args.minimal_ui:
             script_args.append("--minimal-ui")
+        if args.restore_ui:
+            script_args.append("--restore-ui")
         if args.no_sim_tune:
             script_args.append("--no-sim-tune")
         if args.sim_udid is not None:

@@ -28,6 +28,7 @@ from simbox.optimize import (
     _read_bounded_regular_bytes,
     pin_vm_threads,
     resolve_live_vm_pid,
+    vm_lifecycle_lock,
 )
 from simbox.paths import (
     SimboxPaths,
@@ -323,6 +324,14 @@ class EacsResult:
             "message": self.message,
             "raw_output": self.raw_output,
         }
+
+
+@dataclass(frozen=True)
+class VmTomlSshResolution:
+    """Result of resolving a VM's SSH port from `<vm_dir>/vm.toml`."""
+
+    port: int | None
+    network_disabled: bool = False
 
 
 @dataclass(frozen=True)
@@ -664,7 +673,7 @@ class VmManager:
                 config_dir=self.reims_config_dir(),
                 data_dir=self.reims_data_dir(),
             )
-        except (OSError, tomllib.TOMLDecodeError, ValueError) as exc:
+        except (OSError, tomllib.TOMLDecodeError, ValueError, RuntimeError) as exc:
             raise VmError(f"Failed to resolve VM directory for {clean_name!r}: {exc}") from exc
 
     def _require_reims_ctl(self) -> Path:
@@ -1000,7 +1009,19 @@ class VmManager:
             argv.append("--headless")
         argv.append(clean_name)
         deadline = time.monotonic() + clean_timeout
-        proc = self._run_cmd(argv, timeout=clean_timeout, action=f"reims-ctl start {clean_name}")
+        try:
+            target_dir: Path | None = self.vm_dir(clean_name)
+        except VmError:
+            target_dir = None
+        lock_ctx: AbstractContextManager[None] = (
+            vm_lifecycle_lock(target_dir, action=f"start VM {clean_name!r}")
+            if target_dir is not None and target_dir.is_dir()
+            else contextlib.nullcontext()
+        )
+        with lock_ctx:
+            proc = self._run_cmd(
+                argv, timeout=clean_timeout, action=f"reims-ctl start {clean_name}"
+            )
         if pin:
             remaining = deadline - time.monotonic()
             if remaining <= 0.0:
@@ -1017,31 +1038,39 @@ class VmManager:
                 ) from exc
         return proc.stdout
 
-    def _resolve_vm_toml_ssh_port(self, clean_name: str) -> int | None:
+    def _resolve_vm_toml_ssh_port(self, clean_name: str) -> VmTomlSshResolution:
         """Resolve a VM's SSH port strictly from `<vm_dir>/vm.toml` via bounded O_NOFOLLOW I/O."""
         try:
             toml_path = self.vm_dir(clean_name) / "vm.toml"
         except VmError:
-            return None
+            return VmTomlSshResolution(port=None)
 
         try:
             raw_bytes = _read_bounded_regular_bytes(toml_path, _MAX_TOML_BYTES)
             parsed = tomllib.loads(raw_bytes.decode("utf-8"))
         except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError, ValueError):
-            return None
+            return VmTomlSshResolution(port=None)
 
         network = parsed.get("network")
         if not isinstance(network, dict):
-            return None
+            return VmTomlSshResolution(port=None)
+        enabled = network.get("enabled", True)
+        if not isinstance(enabled, bool):
+            return VmTomlSshResolution(port=None)
+        if not enabled:
+            return VmTomlSshResolution(port=None, network_disabled=True)
         raw_port = network.get("ssh_port")
         if isinstance(raw_port, bool) or not isinstance(raw_port, int):
-            return None
+            return VmTomlSshResolution(port=None)
         if not (1 <= raw_port <= 65535):
-            return None
-        return raw_port
+            return VmTomlSshResolution(port=None)
+        return VmTomlSshResolution(port=raw_port)
 
     def _resolve_vm_ssh_port(self, clean_name: str, *, check_state: bool = True) -> int | None:
         """Resolve a VM's SSH port from state.json, falling back to `<vm_dir>/vm.toml`."""
+        resolution = self._resolve_vm_toml_ssh_port(clean_name)
+        if resolution.network_disabled:
+            return None
         if check_state:
             try:
                 record = get_vm_record(self.paths, clean_name)
@@ -1049,7 +1078,7 @@ class VmManager:
                 record = None
             if record is not None:
                 return record.ssh_port
-        return self._resolve_vm_toml_ssh_port(clean_name)
+        return resolution.port
 
     def _close_vm_ssh_masters(self, name: str, *, ssh_port: int | None = None) -> None:
         """Best-effort cleanup of persistent OpenSSH ControlMaster sockets for a VM's SSH port."""
@@ -1217,6 +1246,18 @@ class VmManager:
                     qmp.resume()
                     _refresh_qmp_timeout(qmp, "QMP post-resume status check")
                     status = qmp.query_status()
+                    post_running = status.get("running")
+                    if post_running is not True:
+                        post_state = status.get("status")
+                        raise VmError(
+                            f"VM {clean_name!r} did not enter running state after QMP resume "
+                            f"(status={post_state!r}, running={post_running!r})",
+                            hint=(
+                                "Inspect VM logs or restart the VM "
+                                f"('simbox vm stop {clean_name} --force "
+                                f"&& simbox vm start {clean_name}')."
+                            ),
+                        )
                     action = "resumed"
                 elif status_str == "running" or (status_str is None and is_running is True):
                     status = qmp_status

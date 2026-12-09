@@ -627,3 +627,59 @@ class TestHostPerformanceChecks:
         # Valid mounts + non-UTF-8 vm.toml must also not crash
         bad_mounts.write_text(f"/dev/root {tmp_path.resolve()} btrfs rw 0 0\n", encoding="utf-8")
         assert _check_vm_storage().severity is Severity.OK
+
+    def test_check_vm_storage_skips_bad_tilde_user_and_preserves_unstripped_disk_filename(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from simbox.doctor import _check_vm_storage
+
+        reims_data = tmp_path / "reims_data"
+        reims_cfg = tmp_path / "reims_cfg"
+        reims_cfg.mkdir(parents=True)
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(reims_data))
+        monkeypatch.setenv("REIMS_CTL_CONFIG_DIR", str(reims_cfg))
+
+        mounts = tmp_path / "mounts"
+        mounts.write_text(f"/dev/root {tmp_path.resolve()} btrfs rw 0 0\n", encoding="utf-8")
+        monkeypatch.setattr("simbox.doctor._PROC_MOUNTS", mounts)
+
+        valid_vm = tmp_path / "valid_vm "
+        stripped_vm = tmp_path / "valid_vm"
+        valid_vm.mkdir()
+        stripped_vm.mkdir()
+        # Both vms.toml dir AND disk filename have a trailing space; sibling stripped paths
+        # must NOT be probed.
+        spaced_disk = valid_vm / "guest.img "
+        stripped_disk = valid_vm / "guest.img"
+        spaced_disk.write_bytes(b"real-spaced-disk")
+        stripped_disk.write_bytes(b"wrong-stripped-disk")
+        (valid_vm / "vm.toml").write_text(
+            'name = "validvm"\ndisk = "guest.img "\n',
+            encoding="utf-8",
+        )
+        (stripped_vm / "guest.img ").write_bytes(b"wrong-stripped-dir-disk")
+        (stripped_vm / "vm.toml").write_text(
+            'name = "wrongvm"\ndisk = "guest.img "\n',
+            encoding="utf-8",
+        )
+
+        # First entry uses a nonexistent ~user (triggers RuntimeError in Path.expanduser()),
+        # second entry is valid and MUST still be discovered and checked.
+        (reims_cfg / "vms.toml").write_text(
+            '[[vm]]\nname = "ghost"\ndir = "~simbox_nonexistent_user_999999/vm"\n'
+            f'[[vm]]\nname = "validvm"\ndir = "{valid_vm}"\n',
+            encoding="utf-8",
+        )
+
+        probed: list[Path] = []
+
+        def fake_nocomp(p: Path) -> bool:
+            probed.append(p)
+            return False
+
+        with patch("simbox.doctor.detect_btrfs_nocomp", side_effect=fake_nocomp):
+            res = _check_vm_storage()
+
+        assert res.severity is Severity.WARN
+        assert "validvm" in res.summary
+        assert probed == [spaced_disk]

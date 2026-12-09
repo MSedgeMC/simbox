@@ -1099,3 +1099,120 @@ class TestWave2VmLifecycle:
         ):
             mgr.wake_vm("macos26", timeout=2.0)
         assert resume_called is False
+
+    def test_start_vm_lifecycle_lock_network_disabled_ssh_and_wake_post_resume_verify(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from simbox.optimize import vm_lifecycle_lock
+        from simbox.vm import VmTomlSshResolution
+
+        paths = SimboxPaths(home=tmp_path / "simbox")
+        _install_fake_engine(paths)
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(tmp_path / "reims"))
+        mgr = VmManager(paths)
+        vm_dir = mgr.vm_dir("macos26")
+        vm_dir.mkdir(parents=True)
+
+        # 1. start_vm refuses to start while vm_lifecycle_lock is held (e.g., by --defrag)
+        with (
+            vm_lifecycle_lock(vm_dir, action="defragment VM 'macos26'"),
+            patch("simbox.vm.subprocess.run") as mock_sub,
+            pytest.raises(VmError, match="Cannot start VM 'macos26': another VM lifecycle"),
+        ):
+            mgr.start_vm("macos26", headless=True)
+        mock_sub.assert_not_called()
+
+        # Once released, start_vm succeeds cleanly; non-existent vm_dir also degrades cleanly
+        with patch("simbox.vm.subprocess.run", return_value=_completed("started\n")):
+            assert mgr.start_vm("macos26", headless=True) == "started\n"
+            assert mgr.start_vm("not-created-yet", headless=True) == "started\n"
+        assert not mgr.vm_dir("not-created-yet").exists()
+
+        # 2. _resolve_vm_toml_ssh_port distinguishes network.enabled = false, true, and malformed
+        register_vm(
+            paths,
+            VmRecord(
+                name="macos26",
+                profile="macos26-x64",
+                arch="x86_64",
+                ssh_port=2222,
+            ),
+        )
+        (vm_dir / "vm.toml").write_text(
+            "[network]\nenabled = false\nssh_port = 2299\n",
+            encoding="utf-8",
+        )
+        assert mgr._resolve_vm_toml_ssh_port("macos26") == VmTomlSshResolution(
+            port=None, network_disabled=True
+        )
+        assert mgr._resolve_vm_ssh_port("macos26", check_state=False) is None
+        # Registered VM with network.enabled = false MUST also return None (preventing
+        # closing another VM's SSH ControlMaster on a shared port!).
+        assert mgr._resolve_vm_ssh_port("macos26", check_state=True) is None
+
+        # Malformed non-bool network.enabled ("false", 0) returns port=None, network_disabled=False
+        for bad_enabled in ('"false"', "0"):
+            (vm_dir / "vm.toml").write_text(
+                f"[network]\nenabled = {bad_enabled}\nssh_port = 2299\n",
+                encoding="utf-8",
+            )
+            assert mgr._resolve_vm_toml_ssh_port("macos26") == VmTomlSshResolution(
+                port=None, network_disabled=False
+            )
+            assert mgr._resolve_vm_ssh_port("macos26", check_state=False) is None
+            assert mgr._resolve_vm_ssh_port("macos26", check_state=True) == 2222
+
+        (vm_dir / "vm.toml").write_text(
+            "[network]\nenabled = true\nssh_port = 2299\n",
+            encoding="utf-8",
+        )
+        assert mgr._resolve_vm_toml_ssh_port("macos26") == VmTomlSshResolution(
+            port=2299, network_disabled=False
+        )
+        assert mgr._resolve_vm_ssh_port("macos26", check_state=False) == 2299
+        assert mgr._resolve_vm_ssh_port("macos26", check_state=True) == 2222
+
+        # 2b. ~nonexistent_user in vms.toml translates RuntimeError -> VmError/QmpError,
+        #     and trailing spaces in vms.toml dir are preserved verbatim (not stripped).
+        from simbox.errors import QmpError
+        from simbox.qmp import discover_qmp_socket
+
+        reims_cfg = tmp_path / "reims_cfg"
+        reims_cfg.mkdir(parents=True)
+        monkeypatch.setenv("REIMS_CTL_CONFIG_DIR", str(reims_cfg))
+        spaced_dir = tmp_path / "spaced_vm "
+        (reims_cfg / "vms.toml").write_text(
+            '[[vm]]\nname = "ghost"\ndir = "~simbox_nonexistent_user_999999/vm"\n'
+            f'[[vm]]\nname = "spaced"\ndir = "{spaced_dir}"\n',
+            encoding="utf-8",
+        )
+        with pytest.raises(VmError, match="Failed to resolve VM directory for 'ghost'"):
+            mgr.vm_dir("ghost")
+        with pytest.raises(QmpError, match="Failed to resolve VM directory for 'ghost'"):
+            discover_qmp_socket("ghost")
+        assert mgr.vm_dir("spaced") == spaced_dir
+
+        # 3. wake_vm fails with VmError (no start_vm, no pin) if post-resume running != True
+        for post_state in ("io-error", "shutdown", "paused"):
+            fail_qmp = MagicMock()
+            fail_qmp.__enter__.return_value = fail_qmp
+            fail_qmp.query_status.side_effect = [
+                {"running": False, "status": "paused"},
+                {"running": False, "status": post_state},
+            ]
+            with (
+                patch.object(mgr, "qmp_session", return_value=fail_qmp),
+                patch.object(mgr, "start_vm") as mock_start,
+                patch("simbox.vm.pin_vm_threads") as mock_pin,
+                pytest.raises(
+                    VmError,
+                    match=(
+                        r"did not enter running state after QMP resume "
+                        rf"\(status='{post_state}', running=False\)"
+                    ),
+                ),
+            ):
+                mgr.wake_vm("macos26", pin=True)
+            fail_qmp.resume.assert_called_once()
+            mock_start.assert_not_called()
+            mock_pin.assert_not_called()

@@ -896,7 +896,11 @@ def _collect_reims_vm_dirs() -> list[tuple[Path, str | None]]:
                 reg_name = (
                     raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else None
                 )
-                candidates.append((Path(raw_dir.strip()).expanduser(), reg_name))
+                try:
+                    expanded_dir = Path(raw_dir).expanduser()
+                except (RuntimeError, ValueError, OSError):
+                    continue
+                candidates.append((expanded_dir, reg_name))
     except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError, ValueError):
         pass
 
@@ -961,7 +965,7 @@ def _check_vm_storage() -> CheckResult:
             continue
         if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_disk):
             continue
-        disk_p = Path(raw_disk.strip())
+        disk_p = Path(raw_disk)
         if not disk_p.is_absolute() and ".." in disk_p.parts:
             continue
         disk_path = disk_p if disk_p.is_absolute() else (entry / disk_p)

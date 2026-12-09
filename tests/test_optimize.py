@@ -16,6 +16,7 @@ import pytest
 from simbox.errors import DiskSpaceError, VmError
 from simbox.iphone import SshConfig
 from simbox.optimize import (
+    DEFAULT_Q35_CPU_FLAGS,
     OPTIMAL_REIMS_VGPU_LOG_LEVEL,
     RECOMMENDED_MESA_SHADER_CACHE_MAX_SIZE,
     SAFE_X86_EXTRA_CPU_FLAGS,
@@ -30,6 +31,7 @@ from simbox.optimize import (
     resolve_live_vm_pid,
     set_btrfs_compression_none,
     update_vm_toml_cpu_flags,
+    vm_lifecycle_lock,
 )
 from simbox.paths import SimboxPaths
 from simbox.vm import VmManager
@@ -564,18 +566,37 @@ class TestCpuFlagsAndVmTomlUpdate:
         assert changed is True
         assert added == ["+clflushopt"]
 
-        # Missing cpu_flags line under [q35] inserts cleanly
+        # Missing cpu_flags key under [q35] seeds from DEFAULT_Q35_CPU_FLAGS (preserving check)
         vm_dir2 = tmp_path / "vm2"
         vm_dir2.mkdir()
         (vm_dir2 / "vm.toml").write_text(
             'name = "m2"\nprofile = "q35-x86_64"\n[q35]\ncpu_model = "Skylake"\n',
             encoding="utf-8",
         )
+        # Asking only for a flag already in DEFAULT_Q35_CPU_FLAGS is a no-op
+        assert update_vm_toml_cpu_flags(vm_dir2, ["+avx"]) == (False, [])
+
         changed3, added3 = update_vm_toml_cpu_flags(vm_dir2, ["+clflushopt"])
         assert changed3 is True
         assert added3 == ["+clflushopt"]
         doc2 = tomllib.loads((vm_dir2 / "vm.toml").read_text(encoding="utf-8"))
-        assert doc2["q35"]["cpu_flags"] == "+clflushopt"
+        assert doc2["q35"]["cpu_flags"] == (
+            "+ssse3,+sse4.2,+popcnt,+avx,+aes,+xsave,+xsaveopt,+clflushopt,check"
+        )
+        assert DEFAULT_Q35_CPU_FLAGS.endswith(",check")
+
+        # Explicitly empty cpu_flags = "" stays minimal (does NOT seed DEFAULT_Q35_CPU_FLAGS)
+        vm_dir_empty = tmp_path / "vm_empty"
+        vm_dir_empty.mkdir()
+        (vm_dir_empty / "vm.toml").write_text(
+            'name = "me"\nprofile = "q35-x86_64"\n[q35]\ncpu_flags = ""\n',
+            encoding="utf-8",
+        )
+        changed_e, added_e = update_vm_toml_cpu_flags(vm_dir_empty, ["+clflushopt"])
+        assert changed_e is True
+        assert added_e == ["+clflushopt"]
+        doc_empty = tomllib.loads((vm_dir_empty / "vm.toml").read_text(encoding="utf-8"))
+        assert doc_empty["q35"]["cpu_flags"] == "+clflushopt"
 
         # Non-q35 VM is a no-op
         vm_dir3 = tmp_path / "vm3"
@@ -1041,3 +1062,69 @@ class TestOptimizeVm:
             pytest.raises(VmError, match="Cannot resolve VM directory"),
         ):
             optimize_vm(mgr, "armrun", proc_root=tmp_path / "p")
+
+    def test_optimize_preserves_unstripped_disk_filename_and_vm_lifecycle_lock_guards_defrag(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path / "simbox")
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(tmp_path / "reims"))
+        mgr = VmManager(paths)
+        vm_dir = mgr.vm_dir("spacedisk")
+        vm_dir.mkdir(parents=True)
+
+        # 1. Exact configured disk filename with trailing space is preserved (never stripped)
+        spaced_disk = vm_dir / "guest.img "
+        stripped_disk = vm_dir / "guest.img"
+        spaced_disk.write_bytes(b"real-disk")
+        stripped_disk.write_bytes(b"other-file")
+        (vm_dir / "vm.toml").write_text(
+            'name = "spacedisk"\nprofile = "vmapple-arm64"\ndisk = "guest.img "\n'
+            f'[logs]\nlevel = "{OPTIMAL_REIMS_VGPU_LOG_LEVEL}"\n'
+            "[extra_env]\n"
+            f'MESA_SHADER_CACHE_MAX_SIZE = "{RECOMMENDED_MESA_SHADER_CACHE_MAX_SIZE}"\n',
+            encoding="utf-8",
+        )
+        mounts = tmp_path / "mounts"
+        mounts.write_text(f"/dev/nvme0n1p2 {tmp_path.resolve()} btrfs rw 0 0\n", encoding="utf-8")
+
+        with (
+            patch("simbox.optimize.detect_btrfs_nocomp", return_value=False) as mock_detect,
+            patch("simbox.optimize.set_btrfs_compression_none", return_value=True) as mock_nocomp,
+        ):
+            rep = optimize_vm(mgr, "spacedisk", mounts_path=mounts, proc_root=tmp_path / "p")
+        assert rep.ok is True
+        mock_detect.assert_called_once_with(spaced_disk)
+        mock_nocomp.assert_called_once_with(spaced_disk)
+
+        # 2. Active vm_lifecycle_lock blocks concurrent --defrag immediately
+        with (
+            vm_lifecycle_lock(vm_dir, action="start VM 'spacedisk'"),
+            patch("simbox.optimize.detect_btrfs_nocomp", return_value=True),
+            patch("simbox.optimize.subprocess.run") as mock_sub,
+            pytest.raises(VmError, match="another VM lifecycle operation"),
+        ):
+            optimize_vm(
+                mgr,
+                "spacedisk",
+                defrag=True,
+                mounts_path=mounts,
+                proc_root=tmp_path / "p",
+            )
+        mock_sub.assert_not_called()
+
+        # 3. Symlinked .simbox-vm.lock is rejected via O_NOFOLLOW
+        lock_file = vm_dir / ".simbox-vm.lock"
+        lock_file.unlink()
+        target = tmp_path / "outside.lock"
+        target.write_text("", encoding="utf-8")
+        lock_file.symlink_to(target)
+        with (
+            pytest.raises(VmError, match="Failed to acquire VM lifecycle lock"),
+            vm_lifecycle_lock(vm_dir, action="defragment VM 'spacedisk'"),
+        ):
+            pass
+        lock_file.unlink()
+
+        # 4. Lock mode is 0600 on creation
+        with vm_lifecycle_lock(vm_dir, action="test"):
+            assert (lock_file.stat().st_mode & 0o777) == 0o600
