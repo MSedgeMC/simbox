@@ -14,6 +14,7 @@ from simbox.drivers import DriverArtifact, DriverBundleManifest
 from simbox.engine import EngineStatus, LibCheckResult
 from simbox.iphone import GuestEnvironmentInfo, SimulatorDevice
 from simbox.macos27 import EacsMonitorResult
+from simbox.optimize import OptimizeReport, OptimizeStep
 from simbox.smoke import SmokeTestResult
 from simbox.vm import EacsResult, VmRecord
 
@@ -1188,6 +1189,8 @@ class TestWave3CliCommands:
             manifest_path=Path("/tmp/source-manifest.json"),
             tcg_tb_size_mb=2048,
             native_cpu=True,
+            qemu_native_march=True,
+            rust_native_cpu=True,
             qom_cast_debug_disabled=True,
             io_uring_enabled=True,
         )
@@ -1196,5 +1199,142 @@ class TestWave3CliCommands:
             out = capsys.readouterr().out
             assert "2048 MiB" in out
             assert "Native CPU:" in out
+            assert "yes" in out
             assert "QOM Cast Debug:" in out
             assert "Linux io_uring:" in out
+            assert "enabled" in out
+
+        # Partial native targeting + auto io_uring + restore warning rendering
+        partial_status = EngineStatus(
+            installed=True,
+            version=None,
+            tag="master",
+            source="source",
+            engine_root=Path("/tmp/src"),
+            reims_ctl=Path("/tmp/bin/reims-ctl"),
+            qemu_x86_64=Path("/tmp/qemu/qemu-system-x86_64"),
+            qemu_aarch64=Path("/tmp/qemu/qemu-system-aarch64"),
+            tools={},
+            manifest_path=Path("/tmp/source-manifest.json"),
+            tcg_tb_size_mb=None,
+            native_cpu=False,
+            qemu_native_march=True,
+            rust_native_cpu=False,
+            qom_cast_debug_disabled=False,
+            io_uring_enabled=None,
+            io_uring_state="auto",
+            warnings=(
+                "Failed to restore host.rs; recover with git -C /tmp/src checkout -- host.rs",
+            ),
+        )
+        with patch("simbox.cli.install_engine_from_source", return_value=partial_status):
+            assert main(["engine", "install", "--from-source", "--native"]) == 0
+            out_partial = capsys.readouterr().out
+            assert "partial (QEMU: native, Rust: non-native)" in out_partial
+            assert "auto" in out_partial
+            assert "Warnings:" in out_partial
+            assert "host.rs" in out_partial
+
+            assert main(["engine", "install", "--from-source", "--native", "--json"]) == 0
+            json_partial = json.loads(capsys.readouterr().out)
+            assert json_partial["qemu_native_march"] is True
+            assert json_partial["rust_native_cpu"] is False
+            assert json_partial["native_cpu"] is False
+            assert json_partial["io_uring_enabled"] is None
+            assert json_partial["io_uring_state"] == "auto"
+            assert json_partial["warnings"] == list(partial_status.warnings)
+
+        # Non-native QEMU + native Rust + explicitly disabled io_uring
+        rust_only_status = EngineStatus(
+            installed=True,
+            version=None,
+            tag="master",
+            source="source",
+            engine_root=Path("/tmp/src"),
+            reims_ctl=Path("/tmp/bin/reims-ctl"),
+            qemu_x86_64=None,
+            qemu_aarch64=None,
+            tools={},
+            manifest_path=Path("/tmp/source-manifest.json"),
+            native_cpu=False,
+            qemu_native_march=False,
+            rust_native_cpu=True,
+            io_uring_enabled=False,
+            io_uring_state="disabled",
+        )
+        with patch("simbox.cli.get_engine_status", return_value=rust_only_status):
+            assert main(["engine", "status"]) == 0
+            out_rust_only = capsys.readouterr().out
+            assert "partial (QEMU: non-native, Rust: native)" in out_rust_only
+            assert "disabled" in out_rust_only
+
+        # Mixed unknown component states & legacy/missing io_uring_state suppression
+        from simbox.cli import _format_engine_status
+
+        def _mk_status(**kwargs: object) -> EngineStatus:
+            base: dict[str, object] = {
+                "installed": True,
+                "version": None,
+                "tag": "master",
+                "source": "source",
+                "engine_root": Path("/tmp/src"),
+                "reims_ctl": Path("/tmp/bin/reims-ctl"),
+                "qemu_x86_64": None,
+                "qemu_aarch64": None,
+                "tools": {},
+                "manifest_path": Path("/tmp/source-manifest.json"),
+            }
+            base.update(kwargs)
+            return EngineStatus(**base)  # type: ignore[arg-type]
+
+        # (False, None) and (None, False) MUST render "no (...)", never "partial (...)"
+        out_q_false = _format_engine_status(
+            _mk_status(native_cpu=False, qemu_native_march=False, rust_native_cpu=None)
+        )
+        assert "no (QEMU: non-native, Rust: unknown)" in out_q_false
+        assert "partial (" not in out_q_false
+        assert "Linux io_uring:" not in out_q_false
+
+        out_r_false = _format_engine_status(
+            _mk_status(native_cpu=False, qemu_native_march=None, rust_native_cpu=False)
+        )
+        assert "no (QEMU: unknown, Rust: non-native)" in out_r_false
+        assert "partial (" not in out_r_false
+
+        # (True, None) and (None, True) render "partial (...)" even if native_cpu=True/False
+        out_q_true = _format_engine_status(
+            _mk_status(native_cpu=True, qemu_native_march=True, rust_native_cpu=None)
+        )
+        assert "partial (QEMU: native, Rust: unknown)" in out_q_true
+
+        out_r_true = _format_engine_status(
+            _mk_status(native_cpu=False, qemu_native_march=None, rust_native_cpu=True)
+        )
+        assert "partial (QEMU: unknown, Rust: native)" in out_r_true
+
+        # Legacy fallback when both component fields are None
+        assert "Native CPU:" in _format_engine_status(_mk_status(native_cpu=True))
+        assert "yes" in _format_engine_status(_mk_status(native_cpu=True))
+        assert "no" in _format_engine_status(_mk_status(native_cpu=False))
+
+        # vm optimize prints [FAIL] for failed aux compression while showing [DONE] vm_settings
+        fail_opt = OptimizeReport(
+            vm_name="macos27",
+            vm_dir=Path("/tmp/macos27"),
+            profile="vmapple-arm64",
+            running=False,
+            steps=(
+                OptimizeStep(
+                    "btrfs_aux_compression",
+                    "failed",
+                    "Failed to set btrfs compression=none on aux.img.trimmed (EACCES)",
+                ),
+                OptimizeStep("vm_settings", "applied", "Applied cpus=4"),
+            ),
+            notes=("Failed to disable btrfs compression on auxiliary image(s): aux.img.trimmed",),
+        )
+        with patch("simbox.cli.optimize_vm", return_value=fail_opt):
+            assert main(["vm", "optimize", "macos27", "--cpus", "4"]) == 1
+            opt_out = capsys.readouterr().out
+            assert "[FAIL] btrfs_aux_compression  Failed to set btrfs" in opt_out
+            assert "[DONE] vm_settings            Applied cpus=4" in opt_out

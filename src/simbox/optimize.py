@@ -1283,6 +1283,7 @@ def optimize_vm(
         aux_applied: list[str] = []
         aux_optimal: list[str] = []
         aux_unverified: list[str] = []
+        aux_failed: list[str] = []
         for aux_file in aux_candidates:
             try:
                 aux_st = os.lstat(aux_file)
@@ -1296,12 +1297,35 @@ def optimize_vm(
             if aux_nocomp is True:
                 aux_optimal.append(aux_file.name)
             elif aux_nocomp is False:
-                set_btrfs_compression_none(aux_file)
-                aux_applied.append(aux_file.name)
+                try:
+                    set_btrfs_compression_none(aux_file)
+                except (VmError, OSError) as exc:
+                    aux_failed.append(f"{aux_file.name} ({exc})")
+                else:
+                    aux_applied.append(aux_file.name)
             else:
                 aux_unverified.append(aux_file.name)
 
-        if aux_applied:
+        if aux_failed:
+            detail_parts = [f"Failed to set btrfs compression=none on {', '.join(aux_failed)}"]
+            if aux_applied:
+                detail_parts.append(f"applied: {', '.join(aux_applied)}")
+            if aux_optimal:
+                detail_parts.append(f"already optimal: {', '.join(aux_optimal)}")
+            if aux_unverified:
+                detail_parts.append(f"unverified: {', '.join(aux_unverified)}")
+            steps.append(
+                OptimizeStep(
+                    name="btrfs_aux_compression",
+                    status="failed",
+                    detail="; ".join(detail_parts),
+                )
+            )
+            notes.append(
+                "Failed to disable btrfs compression on auxiliary image(s): "
+                f"{', '.join(aux_failed)}"
+            )
+        elif aux_applied:
             detail_parts = [f"Set btrfs compression=none on {', '.join(aux_applied)}"]
             if aux_optimal:
                 detail_parts.append(f"already optimal: {', '.join(aux_optimal)}")

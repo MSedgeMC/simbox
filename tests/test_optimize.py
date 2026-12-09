@@ -1334,3 +1334,99 @@ class TestWave3Arm64Optimize:
         step_map = {s.name: s for s in rep_live.steps}
         assert step_map["vm_settings"].status == "skipped"
         assert any("8 vCPUs" in note and "MTTCG" in note for note in rep_live.notes)
+
+    def test_vmapple_aux_compression_failure_does_not_block_cpus_or_subsequent_steps(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path / "simbox")
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(tmp_path / "reims"))
+        mgr = VmManager(paths)
+        vm_dir = mgr.vm_dir("auxfail")
+        vm_dir.mkdir(parents=True)
+
+        disk = vm_dir / "disk.img"
+        aux = vm_dir / "aux.img"
+        aux_trimmed = vm_dir / "aux.img.trimmed"
+        disk.write_bytes(b"disk")
+        aux.write_bytes(b"aux")
+        aux_trimmed.write_bytes(b"aux-trimmed")
+        (vm_dir / "vm.toml").write_text(
+            'name = "auxfail"\nprofile = "vmapple-arm64"\ncpus = 8\nmemory_mib = 8192\n'
+            'disk = "disk.img"\n'
+            f'[logs]\nlevel = "{OPTIMAL_REIMS_VGPU_LOG_LEVEL}"\n'
+            "[extra_env]\n"
+            f'MESA_SHADER_CACHE_MAX_SIZE = "{RECOMMENDED_MESA_SHADER_CACHE_MAX_SIZE}"\n'
+            '[vmapple]\naux = "aux.img"\n',
+            encoding="utf-8",
+        )
+        mounts = tmp_path / "mounts"
+        mounts.write_text(f"/dev/nvme0n1p2 {tmp_path.resolve()} btrfs rw 0 0\n", encoding="utf-8")
+
+        def partial_aux_nocomp(p: Path) -> bool:
+            if p == aux_trimmed:
+                raise VmError(f"btrfs property set failed for {p}: permission denied")
+            return True
+
+        with (
+            patch("simbox.optimize.platform.machine", return_value="x86_64"),
+            patch("simbox.optimize.detect_btrfs_nocomp", return_value=False),
+            patch("simbox.optimize.set_btrfs_compression_none", side_effect=partial_aux_nocomp),
+            patch.object(VmManager, "set_vm_options", return_value="ok") as mock_set_opts,
+        ):
+            report = optimize_vm(
+                mgr, "auxfail", cpus=4, mounts_path=mounts, proc_root=tmp_path / "p"
+            )
+
+        # --cpus 4 MUST still have been applied despite aux.img.trimmed failing
+        mock_set_opts.assert_called_once_with(
+            "auxfail",
+            cpus=4,
+            memory_gb=None,
+            disk_controller=None,
+            log_level=None,
+            env_vars=None,
+        )
+        step_map = {s.name: s for s in report.steps}
+        assert step_map["btrfs_compression"].status == "applied"
+        assert step_map["btrfs_aux_compression"].status == "failed"
+        assert "aux.img.trimmed" in step_map["btrfs_aux_compression"].detail
+        assert "permission denied" in step_map["btrfs_aux_compression"].detail
+        assert "applied: aux.img" in step_map["btrfs_aux_compression"].detail
+        assert step_map["vm_settings"].status == "applied"
+        assert "cpus=4" in step_map["vm_settings"].detail
+        assert report.ok is False
+        assert any("aux.img.trimmed" in note for note in report.notes)
+
+        # Reverse order: aux.img raises OSError; aux.img.trimmed + --cpus 4 STILL succeed
+        def first_aux_oserror(p: Path) -> bool:
+            if p == aux:
+                raise OSError("EACCES on aux.img")
+            return True
+
+        with (
+            patch("simbox.optimize.platform.machine", return_value="x86_64"),
+            patch("simbox.optimize.detect_btrfs_nocomp", return_value=False),
+            patch("simbox.optimize.set_btrfs_compression_none", side_effect=first_aux_oserror),
+            patch.object(VmManager, "set_vm_options", return_value="ok") as mock_set_opts_rev,
+        ):
+            report_rev = optimize_vm(
+                mgr, "auxfail", cpus=4, mounts_path=mounts, proc_root=tmp_path / "p"
+            )
+
+        mock_set_opts_rev.assert_called_once_with(
+            "auxfail",
+            cpus=4,
+            memory_gb=None,
+            disk_controller=None,
+            log_level=None,
+            env_vars=None,
+        )
+        step_map_rev = {s.name: s for s in report_rev.steps}
+        assert step_map_rev["btrfs_compression"].status == "applied"
+        assert step_map_rev["btrfs_aux_compression"].status == "failed"
+        assert "aux.img (EACCES on aux.img)" in step_map_rev["btrfs_aux_compression"].detail
+        assert "applied: aux.img.trimmed" in step_map_rev["btrfs_aux_compression"].detail
+        assert step_map_rev["vm_settings"].status == "applied"
+        assert "cpus=4" in step_map_rev["vm_settings"].detail
+        assert report_rev.ok is False
+        assert any("aux.img (EACCES on aux.img)" in note for note in report_rev.notes)

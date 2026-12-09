@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import errno
+import fcntl
 import hashlib
 import hmac
 import http.client
@@ -21,8 +23,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO
@@ -103,16 +105,26 @@ _LINUX_X64_CASE_RE = re.compile(
 _ENABLE_SPICE_FLAG_RE = re.compile(r"(?<=[\s(])--enable-spice(?=\s|\)|$)")
 _DISABLE_SPICE_FLAG_RE = re.compile(r"(?<=[\s(])--disable-spice(?=\s|\)|$)")
 _ENABLE_SPICE_PROTOCOL_FLAG_RE = re.compile(r"(?<=[\s(])--enable-spice-protocol(?=\s|\)|$)")
-_MARCH_FLAG_RE = re.compile(r"(?:^|\s)-march=\S+")
-_MARCH_NATIVE_FLAG_RE = re.compile(r"(?:^|\s)-march=native(?:\s|$)")
-_RUSTFLAGS_TARGET_CPU_RE = re.compile(r"(?:^|\s)(?:-C\s*|--codegen(?:\s+|=))target-cpu=")
+_MARCH_FLAG_RE = re.compile(r"(?:^|\s)-march=(\S+)")
+_RUSTFLAGS_TARGET_CPU_RE = re.compile(r"(?:^|\s)(?:-C\s*|--codegen(?:\s+|=))target[-_]cpu=")
+_TARGET_CPU_PREFIXES: tuple[str, ...] = ("target-cpu=", "target_cpu=")
+_COMBINED_TARGET_CPU_PREFIXES: tuple[str, ...] = (
+    "-Ctarget-cpu=",
+    "-Ctarget_cpu=",
+    "--codegen=target-cpu=",
+    "--codegen=target_cpu=",
+)
 _MAX_SOURCE_PATCH_FILE_BYTES = 2 * 1024 * 1024  # 2 MiB
+_MAX_MANIFEST_BYTES = 256 * 1024  # 256 KiB
+_MAX_TCG_TB_SIZE_MB = 1_048_576
 _PKG_CONFIG_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}\Z")
 _MEMTOTAL_RE = re.compile(r"^MemTotal:\s+([0-9]+)\s*kB\s*$")
 _PROC_MEMINFO = Path("/proc/meminfo")
 _MAX_MEMINFO_BYTES = 256 * 1024
+_MAX_MEMINFO_KB_DIGITS = 20
 _MIN_TCG_TB_2G_RAM_BYTES = 12 * 1024 * 1024 * 1024  # 12 GiB
 _DEFAULT_TCG_TB_SIZE_MB = 2048
+_SOURCE_INSTALL_LOCK_NAME = ".source-install.lock"
 _HOST_RS_VMAPPLE_TCG_LINE = '(Profile::VmappleArm64, "tcg") => "tcg,thread=multi",'
 _COMPANION_TOOLS: tuple[str, ...] = ("reims-vgpu-compile", "reims-restore", "reims-util")
 _BIN_COMPANION_TOOLS: tuple[str, ...] = ("reims-restore", "reims-util")
@@ -178,8 +190,11 @@ class EngineStatus:
     tcg_tb_size_mb: int | None = None
     native_cpu: bool | None = None
     qemu_native_march: bool | None = None
+    rust_native_cpu: bool | None = None
     qom_cast_debug_disabled: bool | None = None
     io_uring_enabled: bool | None = None
+    io_uring_state: str | None = None
+    warnings: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -198,8 +213,11 @@ class EngineStatus:
             "tcg_tb_size_mb": self.tcg_tb_size_mb,
             "native_cpu": self.native_cpu,
             "qemu_native_march": self.qemu_native_march,
+            "rust_native_cpu": self.rust_native_cpu,
             "qom_cast_debug_disabled": self.qom_cast_debug_disabled,
             "io_uring_enabled": self.io_uring_enabled,
+            "io_uring_state": self.io_uring_state,
+            "warnings": list(self.warnings),
         }
 
 
@@ -835,7 +853,10 @@ def _detect_host_ram_bytes() -> int | None:
         for line in raw.splitlines():
             match = _MEMTOTAL_RE.match(line.strip())
             if match:
-                kib = int(match.group(1))
+                kb_token = match.group(1)
+                if len(kb_token) > _MAX_MEMINFO_KB_DIGITS:
+                    return None
+                kib = int(kb_token)
                 return kib * 1024 if kib > 0 else None
     except (OSError, ValueError):
         return None
@@ -885,19 +906,41 @@ def _tokenize_configure_block(configure_block: str) -> list[str]:
         return tokens
 
 
+def _configure_tri_state_flag(
+    tokens: Sequence[str],
+    enable_flag: str,
+    disable_flag: str,
+) -> bool | None:
+    """Return True if enable_flag wins, False if disable_flag wins, or None if neither is set."""
+    state: bool | None = None
+    for tok in tokens:
+        if tok == enable_flag:
+            state = True
+        elif tok == disable_flag:
+            state = False
+    return state
+
+
 def _configure_has_march(tokens: Sequence[str], *, native_only: bool = False) -> bool:
-    """Return True if configure tokens already specify `-march=...` (or `-march=native`)."""
-    pattern = _MARCH_NATIVE_FLAG_RE if native_only else _MARCH_FLAG_RE
-    for idx, tok in enumerate(tokens):
+    """Return True if configure tokens specify `-march=...` (or last `-march=` is `native`)."""
+    last_march: str | None = None
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
         if tok.startswith("--extra-cflags="):
-            if pattern.search(tok.split("=", 1)[1]):
-                return True
+            for match in _MARCH_FLAG_RE.finditer(tok.split("=", 1)[1]):
+                last_march = match.group(1)
         elif tok == "--extra-cflags" and idx + 1 < len(tokens):
-            if pattern.search(tokens[idx + 1]):
-                return True
-        elif pattern.search(tok):
-            return True
-    return False
+            idx += 1
+            for match in _MARCH_FLAG_RE.finditer(tokens[idx]):
+                last_march = match.group(1)
+        else:
+            for match in _MARCH_FLAG_RE.finditer(tok):
+                last_march = match.group(1)
+        idx += 1
+    if native_only:
+        return last_march == "native"
+    return last_march is not None
 
 
 def _patch_install_ctl_perf_flags(
@@ -929,9 +972,25 @@ def _patch_install_ctl_perf_flags(
     tokens = _tokenize_configure_block(configure_block)
 
     missing_flags: list[str] = []
-    if disable_qom_cast_debug and "--disable-qom-cast-debug" not in tokens:
+    if (
+        disable_qom_cast_debug
+        and _configure_tri_state_flag(
+            tokens,
+            "--disable-qom-cast-debug",
+            "--enable-qom-cast-debug",
+        )
+        is not True
+    ):
         missing_flags.append("--disable-qom-cast-debug")
-    if enable_io_uring and "--enable-linux-io-uring" not in tokens:
+    if (
+        enable_io_uring
+        and _configure_tri_state_flag(
+            tokens,
+            "--enable-linux-io-uring",
+            "--disable-linux-io-uring",
+        )
+        is not True
+    ):
         missing_flags.append("--enable-linux-io-uring")
     if native_march and not _configure_has_march(tokens):
         # Never inject -O3 or --enable-lto: empirical Zen 3 benchmarks showed L1i bloat
@@ -1001,15 +1060,44 @@ def _append_native_rustflags(existing: str | None) -> str:
 
 def _encoded_rustflags_has_target_cpu(tokens: Sequence[str]) -> bool:
     for idx, tok in enumerate(tokens):
-        if tok.startswith(("-Ctarget-cpu=", "--codegen=target-cpu=")):
+        if tok.startswith(_COMBINED_TARGET_CPU_PREFIXES):
             return True
         if (
             tok in ("-C", "--codegen")
             and idx + 1 < len(tokens)
-            and tokens[idx + 1].startswith("target-cpu=")
+            and tokens[idx + 1].startswith(_TARGET_CPU_PREFIXES)
         ):
             return True
     return False
+
+
+def _extract_target_cpu_from_tokens(tokens: Sequence[str]) -> str | None:
+    """Return the effective rustc target-cpu value from a flag token sequence, or None."""
+    last_cpu: str | None = None
+    for idx, tok in enumerate(tokens):
+        matched_prefix = next(
+            (prefix for prefix in _COMBINED_TARGET_CPU_PREFIXES if tok.startswith(prefix)),
+            None,
+        )
+        if matched_prefix is not None:
+            last_cpu = tok[len(matched_prefix) :]
+        elif tok in ("-C", "--codegen") and idx + 1 < len(tokens):
+            nxt = tokens[idx + 1]
+            for prefix in _TARGET_CPU_PREFIXES:
+                if nxt.startswith(prefix):
+                    last_cpu = nxt[len(prefix) :]
+                    break
+    return last_cpu
+
+
+def _rust_env_targets_native_cpu(env: Mapping[str, str]) -> bool:
+    """Return True iff the effective Cargo/rustc build env targets target-cpu=native."""
+    if "CARGO_ENCODED_RUSTFLAGS" in env:
+        encoded = env["CARGO_ENCODED_RUSTFLAGS"]
+        tokens = encoded.split("\x1f") if encoded else []
+    else:
+        tokens = (env.get("RUSTFLAGS") or "").split()
+    return _extract_target_cpu_from_tokens(tokens) == "native"
 
 
 def _append_native_encoded_rustflags(existing: str) -> str:
@@ -1020,6 +1108,89 @@ def _append_native_encoded_rustflags(existing: str) -> str:
     if _encoded_rustflags_has_target_cpu(tokens):
         return existing
     return f"{existing}\x1f-C\x1ftarget-cpu=native"
+
+
+@contextlib.contextmanager
+def _source_install_lock(paths: SimboxPaths) -> Iterator[None]:
+    """Acquire an exclusive non-blocking lock serializing concurrent source installs."""
+    engine_dir = paths.engine_dir
+    lock_path = engine_dir / _SOURCE_INSTALL_LOCK_NAME
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    lock_flags = (
+        os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    )
+    dir_fd = -1
+    fd = -1
+    try:
+        try:
+            dir_fd = os.open(engine_dir, dir_flags)
+        except OSError as exc:
+            is_symlink = False
+            if exc.errno == errno.ENOTDIR:
+                with contextlib.suppress(OSError):
+                    is_symlink = engine_dir.is_symlink()
+            if exc.errno == errno.ELOOP or is_symlink:
+                raise EngineInstallError(
+                    f"Refusing symlinked engine directory: {engine_dir}",
+                    hint="Use a regular directory for SIMBOX_HOME/engine.",
+                ) from exc
+            raise EngineInstallError(
+                f"Failed to open engine directory {engine_dir} for lock: {exc}",
+                hint="Verify permissions and ensure SIMBOX_HOME/engine is a regular directory.",
+            ) from exc
+
+        try:
+            fd = os.open(_SOURCE_INSTALL_LOCK_NAME, lock_flags, 0o600, dir_fd=dir_fd)
+        except OSError as exc:
+            raise EngineInstallError(
+                f"Failed to acquire engine source install lock {lock_path}: {exc}",
+                hint="Verify permissions and ensure the lock path is not a symlink.",
+            ) from exc
+        finally:
+            os.close(dir_fd)
+            dir_fd = -1
+
+        try:
+            st = os.fstat(fd)
+        except OSError as exc:
+            raise EngineInstallError(
+                f"Failed to acquire engine source install lock {lock_path}: {exc}",
+                hint="Verify permissions and ensure the lock path is not a symlink.",
+            ) from exc
+        if not stat.S_ISREG(st.st_mode):
+            raise EngineInstallError(
+                f"Refusing non-regular engine source install lock file: {lock_path}",
+                hint="Remove the unexpected non-regular lock file and retry.",
+            )
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if isinstance(exc, BlockingIOError) or exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                raise EngineInstallError(
+                    f"Another engine source install is already in progress ({lock_path})",
+                    hint="Wait for the concurrent 'simbox engine install --from-source' to finish "
+                    "and retry.",
+                ) from exc
+            raise EngineInstallError(
+                f"Failed to acquire engine source install lock {lock_path}: {exc}",
+                hint="Verify filesystem lock support and permissions.",
+            ) from exc
+    except BaseException:
+        if dir_fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(dir_fd)
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        raise
+
+    try:
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        with contextlib.suppress(OSError):
+            os.close(fd)
 
 
 def _read_repo_source_text(
@@ -1107,13 +1278,31 @@ def _read_repo_source_text(
 
 
 def _load_manifest_file(manifest_path: Path) -> tuple[Path | None, dict[str, Any]]:
-    if not manifest_path.is_file():
-        return None, {}
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = -1
     try:
-        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        fd = os.open(manifest_path, flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, {}
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            raw = handle.read(_MAX_MANIFEST_BYTES + 1)
+    except OSError:
+        return None, {}
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+    if len(raw) > _MAX_MANIFEST_BYTES:
+        return manifest_path, {}
+
+    try:
+        data = json.loads(raw.decode("utf-8"))
         if isinstance(data, dict):
             return manifest_path, data
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
         pass
     return manifest_path, {}
 
@@ -1136,15 +1325,21 @@ def get_engine_status(paths: SimboxPaths) -> EngineStatus:
     tools = {name: find_engine_tool(name, paths) for name in _COMPANION_TOOLS}
 
     current_resolved: Path | None = None
-    if paths.engine_current_link.exists():
-        current_resolved = paths.engine_current_link.resolve()
+    try:
+        if paths.engine_current_link.exists():
+            current_resolved = paths.engine_current_link.resolve()
+    except OSError:
+        current_resolved = None
 
     engine_root: Path | None = None
     reims_under_current = False
     if reims_ctl is None:
         engine_root = current_resolved
     else:
-        reims_resolved = reims_ctl.resolve()
+        try:
+            reims_resolved = reims_ctl.resolve()
+        except OSError:
+            reims_resolved = reims_ctl
         if current_resolved is not None and reims_resolved.is_relative_to(current_resolved):
             engine_root = current_resolved
             reims_under_current = True
@@ -1154,30 +1349,56 @@ def get_engine_status(paths: SimboxPaths) -> EngineStatus:
                 engine_root = candidate_root
 
     manifest_path, manifest = _load_manifest(engine_root)
-    if (
-        not manifest
-        and reims_ctl is not None
-        and not reims_under_current
-        and _source_manifest_path(paths).is_file()
-    ):
-        manifest_path, manifest = _load_manifest_file(_source_manifest_path(paths))
-        if engine_root is None and paths.engine_source_dir.is_dir():
-            engine_root = paths.engine_source_dir
+    if not manifest and reims_ctl is not None and not reims_under_current:
+        src_manifest_path, src_manifest = _load_manifest_file(_source_manifest_path(paths))
+        if src_manifest_path is not None:
+            manifest_path, manifest = src_manifest_path, src_manifest
+            try:
+                if engine_root is None and paths.engine_source_dir.is_dir():
+                    engine_root = paths.engine_source_dir
+            except OSError:
+                pass
 
     raw_tb = manifest.get("tcg_tb_size_mb")
     tcg_tb_size_mb = (
         raw_tb
-        if (isinstance(raw_tb, int) and not isinstance(raw_tb, bool) and raw_tb > 0)
+        if (
+            isinstance(raw_tb, int)
+            and not isinstance(raw_tb, bool)
+            and 0 < raw_tb <= _MAX_TCG_TB_SIZE_MB
+        )
         else None
     )
-    raw_native = manifest.get("native_cpu")
-    native_cpu = raw_native if isinstance(raw_native, bool) else None
     raw_qemu_march = manifest.get("qemu_native_march")
     qemu_native_march = raw_qemu_march if isinstance(raw_qemu_march, bool) else None
+    raw_rust_native = manifest.get("rust_native_cpu")
+    rust_native_cpu = raw_rust_native if isinstance(raw_rust_native, bool) else None
+    raw_native = manifest.get("native_cpu")
+    native_cpu = raw_native if isinstance(raw_native, bool) else None
+    if qemu_native_march is False or rust_native_cpu is False:
+        native_cpu = False
+    elif qemu_native_march is True and rust_native_cpu is True:
+        native_cpu = True
     raw_qom = manifest.get("qom_cast_debug_disabled")
     qom_cast_debug_disabled = raw_qom if isinstance(raw_qom, bool) else None
     raw_uring = manifest.get("io_uring_enabled")
     io_uring_enabled = raw_uring if isinstance(raw_uring, bool) else None
+    raw_uring_state = manifest.get("io_uring_state")
+    if io_uring_enabled is True:
+        io_uring_state: str | None = "enabled"
+    elif io_uring_enabled is False:
+        io_uring_state = "disabled"
+    elif (
+        "io_uring_enabled" in manifest
+        and raw_uring is None
+        and (
+            raw_uring_state == "auto"
+            or ("io_uring_state" not in manifest and qom_cast_debug_disabled is not None)
+        )
+    ):
+        io_uring_state = "auto"
+    else:
+        io_uring_state = None
 
     return EngineStatus(
         installed=reims_ctl is not None,
@@ -1195,8 +1416,10 @@ def get_engine_status(paths: SimboxPaths) -> EngineStatus:
         tcg_tb_size_mb=tcg_tb_size_mb,
         native_cpu=native_cpu,
         qemu_native_march=qemu_native_march,
+        rust_native_cpu=rust_native_cpu,
         qom_cast_debug_disabled=qom_cast_debug_disabled,
         io_uring_enabled=io_uring_enabled,
+        io_uring_state=io_uring_state,
     )
 
 
@@ -1732,6 +1955,11 @@ def install_engine_from_source(
     if not isinstance(native_cpu, bool):
         raise EngineInstallError(f"native_cpu must be a bool, got {native_cpu!r}")
     _ensure_free_disk_space(paths.home, MIN_INSTALL_FREE_BYTES)
+    if os.path.lexists(paths.engine_dir) and paths.engine_dir.is_symlink():
+        raise EngineInstallError(
+            f"Refusing symlinked engine directory: {paths.engine_dir}",
+            hint="Use a regular directory for SIMBOX_HOME/engine.",
+        )
     try:
         paths.ensure_dirs()
     except OSError as exc:
@@ -1753,22 +1981,24 @@ def install_engine_from_source(
             hint="Install bash and retry 'simbox engine install --from-source'.",
         )
 
-    src_dir = paths.engine_source_dir
-    if (src_dir / ".git").exists():
-        _run_checked(
-            [git_bin, "-C", str(src_dir), "fetch", "--depth", "1", "origin", "--", validated_ref]
-        )
-        _run_checked([git_bin, "-C", str(src_dir), "checkout", "--force", "FETCH_HEAD"])
-    else:
-        src_dir.parent.mkdir(parents=True, exist_ok=True)
-        if os.path.lexists(src_dir):
-            _remove_path_force(src_dir)
-        if _FULL_SHA_RE.match(validated_ref):
-            src_dir.mkdir(parents=True, exist_ok=True)
-            _run_checked([git_bin, "-C", str(src_dir), "init"])
-            _run_checked(
-                [git_bin, "-C", str(src_dir), "remote", "add", "origin", "--", REIMS_REPO_URL]
+    cleanup_warnings: list[str] = []
+    with _source_install_lock(paths):
+        src_dir = paths.engine_source_dir
+        if (
+            src_dir.parent != paths.engine_dir
+            and os.path.lexists(src_dir.parent)
+            and src_dir.parent.is_symlink()
+        ):
+            raise EngineInstallError(
+                f"Refusing symlinked source parent directory: {src_dir.parent}",
+                hint="Remove the symlinked directory under SIMBOX_HOME/engine and retry.",
             )
+        if os.path.lexists(src_dir) and src_dir.is_symlink():
+            raise EngineInstallError(
+                f"Refusing symlinked source checkout directory: {src_dir}",
+                hint="Remove the symlinked source checkout and retry.",
+            )
+        if (src_dir / ".git").exists():
             _run_checked(
                 [
                     git_bin,
@@ -1784,173 +2014,237 @@ def install_engine_from_source(
             )
             _run_checked([git_bin, "-C", str(src_dir), "checkout", "--force", "FETCH_HEAD"])
         else:
-            _run_checked(
-                [
-                    git_bin,
-                    "clone",
-                    "--depth",
-                    "1",
-                    "--branch",
-                    validated_ref,
-                    "--",
-                    REIMS_REPO_URL,
-                    str(src_dir),
-                ]
-            )
-
-    install_script = src_dir / "scripts" / "install-ctl.sh"
-    if (src_dir / "scripts").is_symlink():
-        raise EngineInstallError(
-            f"Refusing symlinked directory in source checkout: {src_dir / 'scripts'}",
-            hint="Verify no parent directories inside the source checkout are symlinks.",
-        )
-    if not os.path.lexists(install_script):
-        raise EngineInstallError(
-            f"Source installer script not found at {install_script}",
-            hint="Verify the selected git ref contains scripts/install-ctl.sh.",
-        )
-
-    effective_disable_spice = (
-        should_disable_spice_for_source_build() if disable_spice is None else disable_spice
-    )
-    want_disable_qom_cast_debug = optimize_tcg
-    want_io_uring = optimize_tcg and _pkg_config_exists("liburing")
-    host_ram_bytes = _detect_host_ram_bytes() if optimize_tcg else None
-    want_tcg_tb_2g = (
-        optimize_tcg and host_ram_bytes is not None and host_ram_bytes >= _MIN_TCG_TB_2G_RAM_BYTES
-    )
-
-    host_rs = src_dir / "crates" / "reims-ctl" / "src" / "host.rs"
-    original_script: str | None = None
-    script_mode: int | None = None
-    script_patched = False
-    original_host_rs: str | None = None
-    host_rs_mode: int | None = None
-    host_rs_patched = False
-    applied_tcg_tb_size_mb: int | None = None
-    qom_cast_debug_disabled = False
-    io_uring_enabled = False
-    qemu_native_march = False
-
-    env = dict(os.environ)
-    env["REIMS_INSTALL_SKIP_HOST_CHECKS"] = "1"
-    if native_cpu:
-        if "CARGO_ENCODED_RUSTFLAGS" in env:
-            env["CARGO_ENCODED_RUSTFLAGS"] = _append_native_encoded_rustflags(
-                env["CARGO_ENCODED_RUSTFLAGS"]
-            )
-        else:
-            env["RUSTFLAGS"] = _append_native_rustflags(env.get("RUSTFLAGS"))
-
-    try:
-        original_script, script_mode = _read_repo_source_text(install_script, src_dir)
-
-        working_script = original_script
-        if effective_disable_spice:
-            working_script, _ = _patch_install_ctl_disable_spice(working_script)
-
-        if want_disable_qom_cast_debug or want_io_uring or native_cpu:
-            working_script, _ = _patch_install_ctl_perf_flags(
-                working_script,
-                disable_qom_cast_debug=want_disable_qom_cast_debug,
-                enable_io_uring=want_io_uring,
-                native_march=native_cpu,
-            )
-
-        if working_script != original_script:
-            script_patched = True
-            try:
-                atomic_write_text(install_script, working_script, mode=script_mode)
-            except OSError as exc:
-                raise EngineInstallError(
-                    f"Failed to patch {install_script}: {exc}",
-                    hint="Check write permissions on the cloned reims-vgpu source directory.",
-                ) from exc
-
-        final_match = _LINUX_X64_CASE_RE.search(working_script)
-        if final_match is not None:
-            final_tokens = _tokenize_configure_block(final_match.group(2))
-            qom_cast_debug_disabled = "--disable-qom-cast-debug" in final_tokens
-            io_uring_enabled = "--enable-linux-io-uring" in final_tokens
-            qemu_native_march = _configure_has_march(final_tokens, native_only=True)
-        elif native_cpu:
-            logger.warning(
-                "Could not locate Linux/x86_64 QEMU_CONFIGURE=(...) block in %s; "
-                "QEMU will be built without -march=native",
-                install_script,
-            )
-
-        if want_tcg_tb_2g:
-            for parent_dir in (
-                src_dir / "crates",
-                src_dir / "crates" / "reims-ctl",
-                src_dir / "crates" / "reims-ctl" / "src",
-            ):
-                if parent_dir.is_symlink():
-                    raise EngineInstallError(
-                        f"Refusing symlinked directory in source checkout: {parent_dir}",
-                        hint=(
-                            "Verify no parent directories inside the source checkout are symlinks."
-                        ),
-                    )
-            if os.path.lexists(host_rs):
-                original_host_rs, host_rs_mode = _read_repo_source_text(host_rs, src_dir)
-                patched_host_rs, host_changed = _patch_reims_ctl_tcg_tb_size(
-                    original_host_rs,
-                    tb_size_mb=_DEFAULT_TCG_TB_SIZE_MB,
+            src_dir.parent.mkdir(parents=True, exist_ok=True)
+            if os.path.lexists(src_dir):
+                _remove_path_force(src_dir)
+            if _FULL_SHA_RE.match(validated_ref):
+                src_dir.mkdir(parents=True, exist_ok=True)
+                _run_checked([git_bin, "-C", str(src_dir), "init"])
+                _run_checked(
+                    [git_bin, "-C", str(src_dir), "remote", "add", "origin", "--", REIMS_REPO_URL]
                 )
-                if host_changed:
-                    host_rs_patched = True
-                    try:
-                        atomic_write_text(host_rs, patched_host_rs, mode=host_rs_mode)
-                    except OSError as exc:
-                        raise EngineInstallError(
-                            f"Failed to patch {host_rs} for TCG TB cache size: {exc}",
-                            hint="Check permissions on the cloned reims-vgpu source directory.",
-                        ) from exc
-                    applied_tcg_tb_size_mb = _DEFAULT_TCG_TB_SIZE_MB
-                elif (
-                    f'(Profile::VmappleArm64, "tcg") => '
-                    f'"tcg,thread=multi,tb-size={_DEFAULT_TCG_TB_SIZE_MB}",'
-                ) in original_host_rs:
-                    applied_tcg_tb_size_mb = _DEFAULT_TCG_TB_SIZE_MB
+                _run_checked(
+                    [
+                        git_bin,
+                        "-C",
+                        str(src_dir),
+                        "fetch",
+                        "--depth",
+                        "1",
+                        "origin",
+                        "--",
+                        validated_ref,
+                    ]
+                )
+                _run_checked([git_bin, "-C", str(src_dir), "checkout", "--force", "FETCH_HEAD"])
+            else:
+                _run_checked(
+                    [
+                        git_bin,
+                        "clone",
+                        "--depth",
+                        "1",
+                        "--branch",
+                        validated_ref,
+                        "--",
+                        REIMS_REPO_URL,
+                        str(src_dir),
+                    ]
+                )
 
-        _run_checked(
-            [bash_bin, str(install_script), "--yes"],
-            cwd=src_dir,
-            env=env,
-            timeout=1800.0,
+        install_script = src_dir / "scripts" / "install-ctl.sh"
+        if (src_dir / "scripts").is_symlink():
+            raise EngineInstallError(
+                f"Refusing symlinked directory in source checkout: {src_dir / 'scripts'}",
+                hint="Verify no parent directories inside the source checkout are symlinks.",
+            )
+        if not os.path.lexists(install_script):
+            raise EngineInstallError(
+                f"Source installer script not found at {install_script}",
+                hint="Verify the selected git ref contains scripts/install-ctl.sh.",
+            )
+
+        effective_disable_spice = (
+            should_disable_spice_for_source_build() if disable_spice is None else disable_spice
         )
-    finally:
-        if script_patched and original_script is not None:
-            try:
-                atomic_write_text(install_script, original_script, mode=script_mode)
-            except OSError as exc:
-                logger.warning("Failed to restore original %s after build: %s", install_script, exc)
-        if host_rs_patched and original_host_rs is not None:
-            try:
-                atomic_write_text(host_rs, original_host_rs, mode=host_rs_mode)
-            except OSError as exc:
-                logger.warning("Failed to restore original %s after build: %s", host_rs, exc)
+        want_disable_qom_cast_debug = optimize_tcg
+        want_io_uring = optimize_tcg and _pkg_config_exists("liburing")
+        host_ram_bytes = _detect_host_ram_bytes() if optimize_tcg else None
+        want_tcg_tb_2g = (
+            optimize_tcg
+            and host_ram_bytes is not None
+            and host_ram_bytes >= _MIN_TCG_TB_2G_RAM_BYTES
+        )
 
-    # Remove stale prebuilt symlink so find_reims_ctl() resolves the freshly built source binary.
-    if os.path.lexists(paths.engine_current_link):
-        _remove_path_force(paths.engine_current_link)
+        host_rs = src_dir / "crates" / "reims-ctl" / "src" / "host.rs"
+        original_script: str | None = None
+        script_mode: int | None = None
+        script_patched = False
+        original_host_rs: str | None = None
+        host_rs_mode: int | None = None
+        host_rs_patched = False
+        applied_tcg_tb_size_mb: int | None = None
+        qom_cast_debug_disabled: bool | None = None
+        io_uring_enabled: bool | None = None
+        io_uring_state: str | None = None
+        qemu_native_march = False
 
-    atomic_write_json(
-        _source_manifest_path(paths),
-        {
-            "source": "source",
-            "tag": validated_ref,
-            "version": None,
-            "spice_disabled": effective_disable_spice,
-            "tcg_tb_size_mb": applied_tcg_tb_size_mb,
-            "native_cpu": native_cpu and qemu_native_march,
-            "qemu_native_march": qemu_native_march,
-            "rust_native_cpu": native_cpu,
-            "qom_cast_debug_disabled": qom_cast_debug_disabled,
-            "io_uring_enabled": io_uring_enabled,
-            "installed_at": datetime.now(UTC).isoformat(),
-        },
-    )
-    return get_engine_status(paths)
+        env = dict(os.environ)
+        env["REIMS_INSTALL_SKIP_HOST_CHECKS"] = "1"
+        if native_cpu:
+            if "CARGO_ENCODED_RUSTFLAGS" in env:
+                env["CARGO_ENCODED_RUSTFLAGS"] = _append_native_encoded_rustflags(
+                    env["CARGO_ENCODED_RUSTFLAGS"]
+                )
+            else:
+                env["RUSTFLAGS"] = _append_native_rustflags(env.get("RUSTFLAGS"))
+        rust_native_cpu = _rust_env_targets_native_cpu(env)
+
+        try:
+            original_script, script_mode = _read_repo_source_text(install_script, src_dir)
+
+            working_script = original_script
+            if effective_disable_spice:
+                working_script, _ = _patch_install_ctl_disable_spice(working_script)
+
+            if want_disable_qom_cast_debug or want_io_uring or native_cpu:
+                working_script, _ = _patch_install_ctl_perf_flags(
+                    working_script,
+                    disable_qom_cast_debug=want_disable_qom_cast_debug,
+                    enable_io_uring=want_io_uring,
+                    native_march=native_cpu,
+                )
+
+            if working_script != original_script:
+                script_patched = True
+                try:
+                    atomic_write_text(install_script, working_script, mode=script_mode)
+                except OSError as exc:
+                    raise EngineInstallError(
+                        f"Failed to patch {install_script}: {exc}",
+                        hint="Check write permissions on the cloned reims-vgpu source directory.",
+                    ) from exc
+
+            final_match = _LINUX_X64_CASE_RE.search(working_script)
+            if final_match is not None:
+                final_tokens = _tokenize_configure_block(final_match.group(2))
+                qom_cast_debug_disabled = (
+                    _configure_tri_state_flag(
+                        final_tokens,
+                        "--disable-qom-cast-debug",
+                        "--enable-qom-cast-debug",
+                    )
+                    is True
+                )
+                io_uring_enabled = _configure_tri_state_flag(
+                    final_tokens,
+                    "--enable-linux-io-uring",
+                    "--disable-linux-io-uring",
+                )
+                io_uring_state = (
+                    "enabled"
+                    if io_uring_enabled is True
+                    else ("disabled" if io_uring_enabled is False else "auto")
+                )
+                qemu_native_march = _configure_has_march(final_tokens, native_only=True)
+            elif native_cpu:
+                logger.warning(
+                    "Could not locate Linux/x86_64 QEMU_CONFIGURE=(...) block in %s; "
+                    "QEMU will be built without -march=native",
+                    install_script,
+                )
+
+            if want_tcg_tb_2g:
+                for parent_dir in (
+                    src_dir / "crates",
+                    src_dir / "crates" / "reims-ctl",
+                    src_dir / "crates" / "reims-ctl" / "src",
+                ):
+                    if parent_dir.is_symlink():
+                        raise EngineInstallError(
+                            f"Refusing symlinked directory in source checkout: {parent_dir}",
+                            hint=(
+                                "Verify no parent directories inside the source checkout are "
+                                "symlinks."
+                            ),
+                        )
+                if os.path.lexists(host_rs):
+                    original_host_rs, host_rs_mode = _read_repo_source_text(host_rs, src_dir)
+                    patched_host_rs, host_changed = _patch_reims_ctl_tcg_tb_size(
+                        original_host_rs,
+                        tb_size_mb=_DEFAULT_TCG_TB_SIZE_MB,
+                    )
+                    if host_changed:
+                        host_rs_patched = True
+                        try:
+                            atomic_write_text(host_rs, patched_host_rs, mode=host_rs_mode)
+                        except OSError as exc:
+                            raise EngineInstallError(
+                                f"Failed to patch {host_rs} for TCG TB cache size: {exc}",
+                                hint="Check permissions on the cloned reims-vgpu source directory.",
+                            ) from exc
+                        applied_tcg_tb_size_mb = _DEFAULT_TCG_TB_SIZE_MB
+                    elif (
+                        f'(Profile::VmappleArm64, "tcg") => '
+                        f'"tcg,thread=multi,tb-size={_DEFAULT_TCG_TB_SIZE_MB}",'
+                    ) in original_host_rs:
+                        applied_tcg_tb_size_mb = _DEFAULT_TCG_TB_SIZE_MB
+
+            _run_checked(
+                [bash_bin, str(install_script), "--yes"],
+                cwd=src_dir,
+                env=env,
+                timeout=1800.0,
+            )
+        finally:
+            if script_patched and original_script is not None:
+                try:
+                    atomic_write_text(install_script, original_script, mode=script_mode)
+                except OSError as exc:
+                    rel_script = install_script.relative_to(src_dir).as_posix()
+                    warn_msg = (
+                        f"Failed to restore original {install_script} after build ({exc}); "
+                        f"recover with: git -C {shlex.quote(str(src_dir))} "
+                        f"checkout -- {shlex.quote(rel_script)}"
+                    )
+                    logger.warning("%s", warn_msg)
+                    cleanup_warnings.append(warn_msg)
+            if host_rs_patched and original_host_rs is not None:
+                try:
+                    atomic_write_text(host_rs, original_host_rs, mode=host_rs_mode)
+                except OSError as exc:
+                    rel_host_rs = host_rs.relative_to(src_dir).as_posix()
+                    warn_msg = (
+                        f"Failed to restore original {host_rs} after build ({exc}); "
+                        f"recover with: git -C {shlex.quote(str(src_dir))} "
+                        f"checkout -- {shlex.quote(rel_host_rs)}"
+                    )
+                    logger.warning("%s", warn_msg)
+                    cleanup_warnings.append(warn_msg)
+
+        # Remove stale prebuilt symlink so find_reims_ctl() resolves the freshly built binary.
+        if os.path.lexists(paths.engine_current_link):
+            _remove_path_force(paths.engine_current_link)
+
+        atomic_write_json(
+            _source_manifest_path(paths),
+            {
+                "source": "source",
+                "tag": validated_ref,
+                "version": None,
+                "spice_disabled": effective_disable_spice,
+                "tcg_tb_size_mb": applied_tcg_tb_size_mb,
+                "native_cpu": qemu_native_march and rust_native_cpu,
+                "qemu_native_march": qemu_native_march,
+                "rust_native_cpu": rust_native_cpu,
+                "qom_cast_debug_disabled": qom_cast_debug_disabled,
+                "io_uring_enabled": io_uring_enabled,
+                "io_uring_state": io_uring_state,
+                "installed_at": datetime.now(UTC).isoformat(),
+            },
+        )
+        status = get_engine_status(paths)
+
+    if cleanup_warnings:
+        status = replace(status, warnings=tuple(cleanup_warnings))
+    return status

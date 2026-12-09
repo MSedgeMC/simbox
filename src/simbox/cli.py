@@ -128,17 +128,46 @@ def _format_engine_status(status: EngineStatus) -> str:
         rows.append(("Installed At", status.installed_at))
     if status.tcg_tb_size_mb is not None:
         rows.append(("TCG TB Cache", f"{status.tcg_tb_size_mb} MiB"))
-    if status.native_cpu is not None:
+    if status.qemu_native_march is not None or status.rust_native_cpu is not None:
+        if status.qemu_native_march is True and status.rust_native_cpu is True:
+            native_str = "yes"
+        elif status.qemu_native_march is False and status.rust_native_cpu is False:
+            native_str = "no"
+        else:
+            qemu_label = (
+                "native"
+                if status.qemu_native_march is True
+                else ("non-native" if status.qemu_native_march is False else "unknown")
+            )
+            rust_label = (
+                "native"
+                if status.rust_native_cpu is True
+                else ("non-native" if status.rust_native_cpu is False else "unknown")
+            )
+            prefix = (
+                "partial"
+                if (status.qemu_native_march is True or status.rust_native_cpu is True)
+                else "no"
+            )
+            native_str = f"{prefix} (QEMU: {qemu_label}, Rust: {rust_label})"
+        rows.append(("Native CPU", native_str))
+    elif status.native_cpu is not None:
         rows.append(("Native CPU", "yes" if status.native_cpu else "no"))
     if status.qom_cast_debug_disabled is not None:
         rows.append(("QOM Cast Debug", "disabled" if status.qom_cast_debug_disabled else "enabled"))
     if status.io_uring_enabled is not None:
         rows.append(("Linux io_uring", "enabled" if status.io_uring_enabled else "disabled"))
+    elif status.io_uring_state == "auto":
+        rows.append(("Linux io_uring", "auto"))
 
     width = max(len(label) for label, _ in rows) + 1
     lines = [f"reims-vgpu engine: {state}"]
     for label, value in rows:
         lines.append(f"  {f'{label}:':<{width}} {value}")
+    if status.warnings:
+        lines.append("  Warnings:")
+        for warning in status.warnings:
+            lines.append(f"    - {warning}")
     return "\n".join(lines)
 
 
@@ -345,7 +374,7 @@ def _format_optimize_report(report: OptimizeReport) -> str:
     }
     for step in report.steps:
         badge = badges.get(step.status, f"[{step.status.upper()}]")
-        lines.append(f"  {badge} {step.name:<18} {step.detail}")
+        lines.append(f"  {badge} {step.name:<22} {step.detail}")
     if report.notes:
         lines.append("  Notes:")
         for note in report.notes:

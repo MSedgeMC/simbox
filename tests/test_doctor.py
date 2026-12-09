@@ -766,7 +766,7 @@ class TestArm64TcgDoctorCheck:
         assert res_empty.severity is Severity.OK
         assert res_empty.summary == "No arm64 vmapple VMs configured"
 
-        # Healthy vmapple-arm64 VM + source-manifest tb-size=2048 -> OK mentioning tb-size=2048
+        # Stale source-manifest.json WITHOUT installed reims-ctl MUST NOT report tb-size=2048
         vm_dir = reims_data / "vms" / "macos27"
         vm_dir.mkdir(parents=True)
         (vm_dir / "vm.toml").write_text(
@@ -778,6 +778,17 @@ class TestArm64TcgDoctorCheck:
             json.dumps({"source": "source", "tcg_tb_size_mb": 2048}),
             encoding="utf-8",
         )
+        with patch("simbox.doctor.platform.machine", return_value="x86_64"):
+            res_uninstalled = _check_arm64_tcg(paths)
+        assert res_uninstalled.severity is Severity.OK
+        assert "tb-size=2048" not in res_uninstalled.summary
+
+        # Healthy vmapple-arm64 VM + installed source build reims-ctl + source-manifest tb-size=2048
+        cargo_bin = Path.home() / ".cargo" / "bin"
+        cargo_bin.mkdir(parents=True, exist_ok=True)
+        reims_ctl = cargo_bin / "reims-ctl"
+        reims_ctl.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        reims_ctl.chmod(0o755)
         with patch("simbox.doctor.platform.machine", return_value="x86_64"):
             res_ok = _check_arm64_tcg(paths)
         assert res_ok.severity is Severity.OK
@@ -820,11 +831,41 @@ class TestArm64TcgDoctorCheck:
         assert "fast27 (8 vCPUs)" in res_both.summary
         assert "simbox vm optimize fast27 --cpus 4" in res_both.fix_hint
 
-        # 3. On native aarch64 host, returns OK
+        # 3. On native aarch64 host, network.enabled=false STILL warns (PCI 00:05.0 -> 00:04.0),
+        #    while cpus = 8 does NOT warn.
+        with patch("simbox.doctor.platform.machine", return_value="aarch64"):
+            res_native_warn = _check_arm64_tcg(paths)
+        assert res_native_warn.severity is Severity.WARN
+        assert "offline27" in res_native_warn.summary
+        assert "network.enabled=false" in res_native_warn.summary
+        assert "00:05.0" in res_native_warn.detail
+        assert "fast27" not in res_native_warn.summary
+        assert "8 vCPUs" not in res_native_warn.summary
+
+        # 4. Once network.enabled = true on all VMs, native aarch64 host returns OK even with cpus=8
+        #    AND suppresses tb-size= even when a real installed source build + source-manifest.json
+        #    advertising tcg_tb_size_mb=2048 exist on disk.
+        import json
+
+        paths.engine_dir.mkdir(parents=True, exist_ok=True)
+        (paths.engine_dir / "source-manifest.json").write_text(
+            json.dumps({"source": "source", "tcg_tb_size_mb": 2048}),
+            encoding="utf-8",
+        )
+        cargo_bin = Path.home() / ".cargo" / "bin"
+        cargo_bin.mkdir(parents=True, exist_ok=True)
+        reims_ctl = cargo_bin / "reims-ctl"
+        reims_ctl.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        reims_ctl.chmod(0o755)
+        (vm_net / "vm.toml").write_text(
+            'name = "offline27"\nprofile = "vmapple-arm64"\ncpus = 4\n[network]\nenabled = true\n',
+            encoding="utf-8",
+        )
         with patch("simbox.doctor.platform.machine", return_value="aarch64"):
             res_native = _check_arm64_tcg(paths)
         assert res_native.severity is Severity.OK
         assert "native host" in res_native.summary
+        assert "tb-size=" not in res_native.summary
 
     def test_run_doctor_includes_arm64_tcg_as_non_blocking_check(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -964,10 +1005,145 @@ class TestArm64TcgDoctorCheck:
             json.dumps({"source": "source", "tcg_tb_size_mb": 2048}),
             encoding="utf-8",
         )
+        cargo_bin = Path.home() / ".cargo" / "bin"
+        cargo_bin.mkdir(parents=True, exist_ok=True)
+        cargo_ctl = cargo_bin / "reims-ctl"
+        cargo_ctl.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        cargo_ctl.chmod(0o755)
+
         rel_dir = paths.engine_releases_dir / "1.0.0"
-        rel_dir.mkdir(parents=True, exist_ok=True)
+        (rel_dir / "bin").mkdir(parents=True, exist_ok=True)
+        prebuilt_ctl = rel_dir / "bin" / "reims-ctl"
+        prebuilt_ctl.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        prebuilt_ctl.chmod(0o755)
+        (rel_dir / "engine-manifest.json").write_text(
+            json.dumps({"source": "prebuilt", "version": "1.0.0"}),
+            encoding="utf-8",
+        )
         os.symlink(Path("releases") / "1.0.0", paths.engine_current_link)
         with patch("simbox.doctor.platform.machine", return_value="x86_64"):
             res_prebuilt = _check_arm64_tcg(paths)
         assert res_prebuilt.severity is Severity.OK
         assert "tb-size=2048" not in res_prebuilt.summary
+
+    def test_doctor_handles_huge_int_and_symlink_manifest_and_calls_get_engine_status_once(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from simbox.doctor import _check_arm64_tcg
+        from simbox.engine import get_engine_status as real_get_engine_status
+
+        paths = SimboxPaths(home=tmp_path / "simbox_huge")
+        reims_data = tmp_path / "reims_huge"
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(reims_data))
+
+        vm_dir = reims_data / "vms" / "macos27"
+        vm_dir.mkdir(parents=True)
+        (vm_dir / "vm.toml").write_text(
+            'name = "macos27"\nprofile = "vmapple-arm64"\ncpus = 4\n[network]\nenabled = true\n',
+            encoding="utf-8",
+        )
+        cargo_bin = Path.home() / ".cargo" / "bin"
+        cargo_bin.mkdir(parents=True, exist_ok=True)
+        reims_ctl = cargo_bin / "reims-ctl"
+        reims_ctl.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        reims_ctl.chmod(0o755)
+
+        paths.engine_dir.mkdir(parents=True, exist_ok=True)
+        manifest_path = paths.engine_dir / "source-manifest.json"
+
+        # 1. 5000-digit int in source-manifest.json does not crash _check_arm64_tcg or run_doctor
+        manifest_path.write_text(
+            '{"source": "source", "tcg_tb_size_mb": ' + ("9" * 5000) + "}",
+            encoding="utf-8",
+        )
+        with patch("simbox.doctor.platform.machine", return_value="x86_64"):
+            res_huge = _check_arm64_tcg(paths)
+        assert res_huge.severity is Severity.OK
+        assert "tb-size=" not in res_huge.summary
+
+        # 2. Symlinked source-manifest.json is safely ignored
+        outside_manifest = tmp_path / "outside-manifest.json"
+        outside_manifest.write_text(
+            '{"source": "source", "tcg_tb_size_mb": 2048}', encoding="utf-8"
+        )
+        manifest_path.unlink()
+        manifest_path.symlink_to(outside_manifest)
+        with patch("simbox.doctor.platform.machine", return_value="x86_64"):
+            res_sym = _check_arm64_tcg(paths)
+        assert res_sym.severity is Severity.OK
+        assert "tb-size=" not in res_sym.summary
+        manifest_path.unlink()
+
+        # 3. run_doctor computes get_engine_status ONCE and shares it across engine/arm64 checks
+        manifest_path.write_text('{"source": "source", "tcg_tb_size_mb": 2048}', encoding="utf-8")
+        fake_kvm = tmp_path / "dev_kvm"
+        fake_udmabuf = tmp_path / "dev_udmabuf"
+        fake_meminfo = tmp_path / "proc_meminfo"
+        fake_mounts = tmp_path / "proc_mounts"
+        fake_kvm.write_text("", encoding="utf-8")
+        fake_udmabuf.write_text("", encoding="utf-8")
+        fake_meminfo.write_text(
+            "MemTotal:       16777216 kB\nSwapTotal:       8388608 kB\n", encoding="utf-8"
+        )
+        fake_mounts.write_text("/dev/root / ext4 rw 0 0\n", encoding="utf-8")
+        monkeypatch.setattr("simbox.doctor._DEV_KVM", fake_kvm)
+        monkeypatch.setattr("simbox.doctor._DEV_UDMABUF", fake_udmabuf)
+        monkeypatch.setattr("simbox.doctor._PROC_MEMINFO", fake_meminfo)
+        monkeypatch.setattr("simbox.doctor._PROC_MOUNTS", fake_mounts)
+        disk_ok = type("Usage", (), {"total": 500 * 1024**3, "used": 0, "free": 250 * 1024**3})()
+
+        with (
+            patch("simbox.doctor.platform.release", return_value="7.2.15-4-omarchy"),
+            patch("simbox.doctor.platform.machine", return_value="x86_64"),
+            patch("simbox.doctor.os.cpu_count", return_value=8),
+            patch("simbox.doctor.shutil.disk_usage", return_value=disk_ok),
+            patch(
+                "simbox.doctor._check_vulkan",
+                return_value=(
+                    CheckResult(name="vulkan", severity=Severity.OK, summary="mocked vulkan ok"),
+                    ({"id": "GPU0", "device_name": "Mock GPU"},),
+                ),
+            ),
+            patch(
+                "simbox.doctor._check_host_libs",
+                return_value=CheckResult(
+                    name="shared_libs", severity=Severity.OK, summary="mocked libs ok"
+                ),
+            ),
+            patch("simbox.doctor.get_engine_status", wraps=real_get_engine_status) as spy_status,
+        ):
+            report = run_doctor(paths)
+
+        spy_status.assert_called_once_with(paths)
+        arm64_check = next(c for c in report.checks if c.name == "arm64_tcg")
+        assert arm64_check.severity is Severity.OK
+        assert "tb-size=2048" in arm64_check.summary
+
+        # 4. run_doctor still succeeds if get_engine_status raises OSError or ValueError
+        for exc in (OSError("I/O error"), ValueError("bad manifest")):
+            with (
+                patch("simbox.doctor.platform.release", return_value="7.2.15-4-omarchy"),
+                patch("simbox.doctor.platform.machine", return_value="x86_64"),
+                patch("simbox.doctor.os.cpu_count", return_value=8),
+                patch("simbox.doctor.shutil.disk_usage", return_value=disk_ok),
+                patch(
+                    "simbox.doctor._check_vulkan",
+                    return_value=(
+                        CheckResult(
+                            name="vulkan", severity=Severity.OK, summary="mocked vulkan ok"
+                        ),
+                        ({"id": "GPU0", "device_name": "Mock GPU"},),
+                    ),
+                ),
+                patch(
+                    "simbox.doctor._check_host_libs",
+                    return_value=CheckResult(
+                        name="shared_libs", severity=Severity.OK, summary="mocked libs ok"
+                    ),
+                ),
+                patch("simbox.doctor.get_engine_status", side_effect=exc),
+            ):
+                rep_err = run_doctor(paths)
+            arm64_err = next(c for c in rep_err.checks if c.name == "arm64_tcg")
+            assert arm64_err.severity is Severity.OK
+            assert "tb-size=" not in arm64_err.summary
