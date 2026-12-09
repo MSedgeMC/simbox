@@ -13,10 +13,12 @@ def _isolate_host_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iter
     fake_home = tmp_path / "_isolated_home"
     fake_xdg_data = tmp_path / "_isolated_xdg_data"
     fake_xdg_config = tmp_path / "_isolated_xdg_config"
+    fake_xdg_cache = tmp_path / "_isolated_xdg_cache"
     fake_opt = tmp_path / "_isolated_opt_reims"
     fake_home.mkdir(parents=True, exist_ok=True)
     fake_xdg_data.mkdir(parents=True, exist_ok=True)
     fake_xdg_config.mkdir(parents=True, exist_ok=True)
+    fake_xdg_cache.mkdir(parents=True, exist_ok=True)
 
     # Use a short /tmp root for XDG_RUNTIME_DIR and TMPDIR so Unix sockets (QMP & SSH ControlPath)
     # stay strictly under 100 bytes without ever touching real host mux sockets.
@@ -30,12 +32,15 @@ def _isolate_host_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iter
         monkeypatch.setenv("HOME", str(fake_home))
         monkeypatch.setenv("XDG_DATA_HOME", str(fake_xdg_data))
         monkeypatch.setenv("XDG_CONFIG_HOME", str(fake_xdg_config))
+        monkeypatch.setenv("XDG_CACHE_HOME", str(fake_xdg_cache))
         monkeypatch.setenv("XDG_RUNTIME_DIR", str(fake_xdg_runtime))
         monkeypatch.setenv("TMPDIR", str(fake_tmpdir))
         monkeypatch.setattr(tempfile, "tempdir", str(fake_tmpdir))
         monkeypatch.delenv("SIMBOX_HOME", raising=False)
         monkeypatch.delenv("REIMS_CTL_DATA_DIR", raising=False)
         monkeypatch.delenv("REIMS_CTL_CONFIG_DIR", raising=False)
+        monkeypatch.delenv("PKG_CONFIG_PATH", raising=False)
+        monkeypatch.delenv("PKG_CONFIG_LIBDIR", raising=False)
         monkeypatch.delenv("RUSTFLAGS", raising=False)
         monkeypatch.delenv("CARGO_ENCODED_RUSTFLAGS", raising=False)
         monkeypatch.delenv("CARGO_INSTALL_ROOT", raising=False)

@@ -2163,3 +2163,78 @@ class TestWave3Arm64Optimize:
         assert "ancestor escaping VM directory" in swapsym_steps["btrfs_aux_compression"].detail
         assert swapsym_steps["vm_settings"].status == "applied"
         assert "cpus=4" in swapsym_steps["vm_settings"].detail
+
+    def test_vmapple_symlinked_aux_on_btrfs_reports_pending_trimmed_hint_without_tuning_symlink(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path / "simbox_r6")
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(tmp_path / "reims_r6"))
+        mgr = VmManager(paths)
+        vm_dir = mgr.vm_dir("symauxbtrfs")
+        vm_dir.mkdir(parents=True)
+
+        disk = vm_dir / "disk.img"
+        real_aux = vm_dir / "real_aux.img"
+        aux_link = vm_dir / "aux.img"
+        disk.write_bytes(b"disk")
+        real_aux.write_bytes(b"real-aux")
+        aux_link.symlink_to(real_aux)
+        # aux.img.trimmed intentionally absent (pre-first-boot)
+        (vm_dir / "vm.toml").write_text(
+            'name = "symauxbtrfs"\nprofile = "vmapple-arm64"\ncpus = 4\nmemory_mib = 8192\n'
+            'disk = "disk.img"\n'
+            f'[logs]\nlevel = "{OPTIMAL_REIMS_VGPU_LOG_LEVEL}"\n'
+            "[extra_env]\n"
+            f'MESA_SHADER_CACHE_MAX_SIZE = "{RECOMMENDED_MESA_SHADER_CACHE_MAX_SIZE}"\n'
+            '[vmapple]\naux = "aux.img"\n',
+            encoding="utf-8",
+        )
+
+        btrfs_mounts = tmp_path / "mounts_r6_btrfs"
+        btrfs_mounts.write_text(
+            f"/dev/nvme0n1p2 {_mount_escape(tmp_path)} btrfs rw 0 0\n",
+            encoding="utf-8",
+        )
+        tuned: list[Path] = []
+        with (
+            patch("simbox.optimize.platform.machine", return_value="x86_64"),
+            patch("simbox.optimize.detect_btrfs_nocomp", return_value=True),
+            patch(
+                "simbox.optimize.set_btrfs_compression_none",
+                side_effect=lambda p: tuned.append(p) or True,
+            ),
+        ):
+            rep_btrfs = optimize_vm(
+                mgr, "symauxbtrfs", mounts_path=btrfs_mounts, proc_root=tmp_path / "p"
+            )
+
+        assert rep_btrfs.ok is True
+        # Symlinked aux.img (and real_aux.img) MUST NOT be tuned through the symlink
+        assert tuned == []
+        step_map = {s.name: s for s in rep_btrfs.steps}
+        assert "btrfs_aux_compression" in step_map
+        assert step_map["btrfs_aux_compression"].status == "skipped"
+        assert (
+            "aux.img.trimmed not yet created; rerun after first start"
+            in step_map["btrfs_aux_compression"].detail
+        )
+        assert any(
+            "aux.img.trimmed does not exist yet" in note
+            and "simbox vm optimize symauxbtrfs" in note
+            and "after first start" in note
+            for note in rep_btrfs.notes
+        )
+
+        # On ext4 (non-btrfs), symlinked aux.img with absent aux.img.trimmed emits no btrfs hint
+        ext4_mounts = tmp_path / "mounts_r6_ext4"
+        ext4_mounts.write_text(
+            f"/dev/nvme0n1p2 {_mount_escape(tmp_path)} ext4 rw 0 0\n",
+            encoding="utf-8",
+        )
+        with patch("simbox.optimize.platform.machine", return_value="x86_64"):
+            rep_ext4 = optimize_vm(
+                mgr, "symauxbtrfs", mounts_path=ext4_mounts, proc_root=tmp_path / "p"
+            )
+        assert rep_ext4.ok is True
+        assert all(s.name != "btrfs_aux_compression" for s in rep_ext4.steps)
+        assert not any("aux.img.trimmed" in note for note in rep_ext4.notes)

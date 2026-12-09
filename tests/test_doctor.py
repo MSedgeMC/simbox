@@ -1784,8 +1784,11 @@ class TestArm64TcgDoctorCheck:
             reims_data_dir()
         with patch("simbox.doctor.platform.machine", return_value="x86_64"):
             res_no_cwd = _check_arm64_tcg(paths)
-        assert res_no_cwd.severity is Severity.OK
-        assert "No arm64 vmapple VMs configured" in res_no_cwd.summary
+        assert res_no_cwd.severity is Severity.WARN
+        assert "REIMS_CTL_CONFIG_DIR" in res_no_cwd.summary
+        assert "REIMS_CTL_DATA_DIR" in res_no_cwd.summary
+        for forbidden_vm in ("cwd-trap-vm", "cwd-data-vm", "xdg-default-vm", "xdg-data-vm"):
+            assert forbidden_vm not in res_no_cwd.summary
 
     def test_wave3_round4_extra_c1_unicode_escapes_home_failure_and_hint_dedup(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1879,9 +1882,10 @@ class TestArm64TcgDoctorCheck:
         import shlex
 
         expected_mixed_hints = [
-            f"{shlex.quote(str(ctl_bin))} set broken-ok --network true",
+            f"{shlex.quote(str(ctl_bin))} set broken-ok --network true "
+            "(or set [network] enabled = true in vm.toml)",
             "Set [network] enabled = true in the VM's vm.toml",
-            "simbox vm optimize broken-ok --cpus 4",
+            "simbox vm optimize broken-ok --cpus 4 (or set cpus = 4 in vm.toml)",
             "Set cpus = 4 in the VM's vm.toml",
         ]
         assert res_mixed.fix_hint == "; ".join(expected_mixed_hints)
@@ -1926,8 +1930,12 @@ class TestArm64TcgDoctorCheck:
             assert _collect_reims_vm_dirs() == []
             res_no_home = _check_arm64_tcg(paths)
             res_storage_no_home = _check_vm_storage()
-        assert res_no_home.severity is Severity.OK
-        assert res_storage_no_home.severity is Severity.OK
+        assert res_no_home.severity is Severity.WARN
+        assert "REIMS_CTL_CONFIG_DIR" in res_no_home.summary
+        assert "REIMS_CTL_DATA_DIR" in res_no_home.summary
+        assert res_storage_no_home.severity is Severity.WARN
+        assert "REIMS_CTL_CONFIG_DIR" in res_storage_no_home.summary
+        assert "REIMS_CTL_DATA_DIR" in res_storage_no_home.summary
 
     def test_wave3_round5_recursion_storage_reg_name_missing_cpus_invalid_net_and_runtime_error(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1984,8 +1992,9 @@ class TestArm64TcgDoctorCheck:
         assert res_arm_rec.severity is Severity.OK
         assert "1 arm64 vmapple VM(s) healthy" in res_arm_rec.summary
 
-        # optimize.py parity for RecursionError (single-bracket deep dotted header enters tomllib)
-        assert _classify_toml_table_header("[" + "a." * 2000 + "b]") == (False, False)
+        # optimize.py parity for RecursionError (mock tomllib.loads for Python 3.12 compatibility)
+        with patch("tomllib.loads", side_effect=RecursionError):
+            assert _classify_toml_table_header("[" + "a." * 2000 + "b]") == (False, False)
         with pytest.raises(VmError, match="Failed to read or parse"):
             update_vm_toml_cpu_flags(broken_nested_vm, ["+fsrm"])
 
@@ -2132,3 +2141,166 @@ class TestArm64TcgDoctorCheck:
         arm_chk = next(c for c in report_rt.checks if c.name == "arm64_tcg")
         assert arm_chk.severity is Severity.WARN
         assert "reims-ctl set" not in arm_chk.fix_hint
+
+    def test_wave3_round6_discovery_errors_and_ssh_port_manual_fallback(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import shlex
+
+        from simbox.doctor import (
+            _check_arm64_tcg,
+            _check_vm_storage,
+            _collect_reims_vm_dirs,
+        )
+
+        paths = SimboxPaths(home=tmp_path / "simbox_r6")
+        valid_cfg = tmp_path / "reims_r6_cfg"
+        valid_data = tmp_path / "reims_r6_data"
+        valid_cfg.mkdir(parents=True)
+        valid_data.mkdir(parents=True)
+        mounts = tmp_path / "mounts_r6"
+        mounts.write_text(
+            f"/dev/nvme0n1p2 {_mount_escape(tmp_path)} btrfs rw 0 0\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr("simbox.doctor._PROC_MOUNTS", mounts)
+
+        # 1. Valid empty config/data dirs cleanly return Severity.OK (no VMs configured).
+        monkeypatch.setenv("REIMS_CTL_CONFIG_DIR", str(valid_cfg))
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(valid_data))
+        with patch("simbox.doctor.platform.machine", return_value="x86_64"):
+            res_empty_arm = _check_arm64_tcg(paths)
+            res_empty_storage = _check_vm_storage()
+        assert res_empty_arm.severity is Severity.OK
+        assert res_empty_arm.summary == "No arm64 vmapple VMs configured"
+        assert res_empty_storage.severity is Severity.OK
+        assert res_empty_storage.summary == "No reims-ctl VM disks found yet"
+
+        # 2. Both overrides invalid -> Severity.WARN naming BOTH env vars (never OK).
+        monkeypatch.setenv("REIMS_CTL_CONFIG_DIR", "~simbox_nonexistent_r6_cfg/cfg")
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", "~simbox_nonexistent_r6_data/data")
+        disc_errs: list[str] = []
+        assert _collect_reims_vm_dirs(errors=disc_errs) == []
+        assert any("REIMS_CTL_CONFIG_DIR" in e for e in disc_errs)
+        assert any("REIMS_CTL_DATA_DIR" in e for e in disc_errs)
+        with patch("simbox.doctor.platform.machine", return_value="x86_64"):
+            res_both_arm = _check_arm64_tcg(paths)
+            res_both_storage = _check_vm_storage()
+        assert res_both_arm.severity is Severity.WARN
+        assert "REIMS_CTL_CONFIG_DIR" in res_both_arm.summary
+        assert "REIMS_CTL_DATA_DIR" in res_both_arm.summary
+        assert "No arm64 vmapple VMs configured" not in res_both_arm.summary
+        assert res_both_storage.severity is Severity.WARN
+        assert "REIMS_CTL_CONFIG_DIR" in res_both_storage.summary
+        assert "REIMS_CTL_DATA_DIR" in res_both_storage.summary
+
+        # 3. Single invalid override alongside an empty valid dir -> Severity.WARN naming only it.
+        monkeypatch.setenv("REIMS_CTL_CONFIG_DIR", "~simbox_nonexistent_r6_cfg/cfg")
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(valid_data))
+        with patch("simbox.doctor.platform.machine", return_value="x86_64"):
+            res_one_arm = _check_arm64_tcg(paths)
+            res_one_storage = _check_vm_storage()
+        assert res_one_arm.severity is Severity.WARN
+        assert "REIMS_CTL_CONFIG_DIR" in res_one_arm.summary
+        assert "REIMS_CTL_DATA_DIR" not in res_one_arm.summary
+        assert res_one_storage.severity is Severity.WARN
+        assert "REIMS_CTL_CONFIG_DIR" in res_one_storage.summary
+        assert "REIMS_CTL_DATA_DIR" not in res_one_storage.summary
+
+        # 4. Single invalid override alongside a healthy discovered VM -> Severity.WARN noting
+        #    incomplete inventory (never silently OK).
+        healthy_vm = valid_data / "vms" / "healthy27"
+        healthy_vm.mkdir(parents=True)
+        (healthy_vm / "disk.img").write_bytes(b"raw")
+        (healthy_vm / "vm.toml").write_text(
+            'name = "healthy27"\nprofile = "vmapple-arm64"\ncpus = 4\n'
+            'disk = "disk.img"\n[network]\nenabled = true\nssh_port = 2222\n',
+            encoding="utf-8",
+        )
+        with (
+            patch("simbox.doctor.platform.machine", return_value="x86_64"),
+            patch("simbox.doctor.detect_btrfs_nocomp", return_value=True),
+        ):
+            res_partial_arm = _check_arm64_tcg(paths)
+            res_partial_storage = _check_vm_storage()
+        assert res_partial_arm.severity is Severity.WARN
+        assert "REIMS_CTL_CONFIG_DIR" in res_partial_arm.detail
+        assert "REIMS_CTL_CONFIG_DIR" in res_partial_arm.fix_hint
+        assert res_partial_storage.severity is Severity.WARN
+        assert "REIMS_CTL_CONFIG_DIR" in res_partial_storage.detail
+        assert "REIMS_CTL_CONFIG_DIR" in res_partial_storage.fix_hint
+
+        # 5. Finding 2: Invalid network.ssh_port suppresses `reims-ctl set` and
+        #    `simbox vm optimize`, warns about malformed network.ssh_port, and valid vm.toml
+        #    emits targeted commands WITH manual fallback guidance.
+        monkeypatch.setenv("REIMS_CTL_CONFIG_DIR", str(valid_cfg))
+        fake_home = tmp_path / "home_r6"
+        monkeypatch.setenv("HOME", str(fake_home))
+        ctl_bin = fake_home / ".cargo" / "bin" / "reims-ctl"
+        ctl_bin.parent.mkdir(parents=True, exist_ok=True)
+        ctl_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        ctl_bin.chmod(0o755)
+        expected_ctl = shlex.quote(str(ctl_bin))
+
+        (valid_cfg / "vms.toml").write_text(
+            f'[[vm]]\nname = "reg-r6"\ndir = {_toml_str(healthy_vm)}\n',
+            encoding="utf-8",
+        )
+
+        # cpus=4, network.enabled=false, network.ssh_port=70000 (plus other invalid u16 values)
+        for bad_port in ("70000", "-1", '"2222"', "true"):
+            (healthy_vm / "vm.toml").write_text(
+                'name = "healthy27"\nprofile = "vmapple-arm64"\ncpus = 4\n'
+                f"[network]\nenabled = false\nssh_port = {bad_port}\n",
+                encoding="utf-8",
+            )
+            with patch("simbox.doctor.platform.machine", return_value="x86_64"):
+                res_bad_port = _check_arm64_tcg(paths)
+            assert res_bad_port.severity is Severity.WARN
+            assert "malformed network.ssh_port setting on healthy27" in res_bad_port.summary
+            assert f"{expected_ctl} set" not in res_bad_port.fix_hint
+            assert "network.ssh_port" in res_bad_port.fix_hint
+            assert "vm.toml" in res_bad_port.fix_hint
+
+        # cpus=8 + invalid network.ssh_port also suppresses `simbox vm optimize`
+        (healthy_vm / "vm.toml").write_text(
+            'name = "healthy27"\nprofile = "vmapple-arm64"\ncpus = 8\n'
+            "[network]\nenabled = true\nssh_port = 70000\n",
+            encoding="utf-8",
+        )
+        with patch("simbox.doctor.platform.machine", return_value="x86_64"):
+            res_bad_port_cpus = _check_arm64_tcg(paths)
+        assert res_bad_port_cpus.severity is Severity.WARN
+        assert "malformed network.ssh_port setting on healthy27" in res_bad_port_cpus.summary
+        assert "simbox vm optimize" not in res_bad_port_cpus.fix_hint
+        assert "Set cpus = 4 in the VM's vm.toml" in res_bad_port_cpus.fix_hint
+        assert "network.ssh_port" in res_bad_port_cpus.fix_hint
+
+        # Valid boundary ssh_port values (0, 2222, 65535) with cpus=4, network.enabled=true are OK
+        for valid_port in (0, 2222, 65535):
+            (healthy_vm / "vm.toml").write_text(
+                'name = "healthy27"\nprofile = "vmapple-arm64"\ncpus = 4\n'
+                f"[network]\nenabled = true\nssh_port = {valid_port}\n",
+                encoding="utf-8",
+            )
+            with patch("simbox.doctor.platform.machine", return_value="x86_64"):
+                res_ok_port = _check_arm64_tcg(paths)
+            assert res_ok_port.severity is Severity.OK
+
+        # Valid vm.toml with cpus=8 and network.enabled=false emits targeted CLI commands PLUS
+        # inline manual vm.toml fallback guidance.
+        (healthy_vm / "vm.toml").write_text(
+            'name = "healthy27"\nprofile = "vmapple-arm64"\ncpus = 8\n'
+            "[network]\nenabled = false\nssh_port = 2222\n",
+            encoding="utf-8",
+        )
+        with patch("simbox.doctor.platform.machine", return_value="x86_64"):
+            res_valid_fallback = _check_arm64_tcg(paths)
+        assert res_valid_fallback.severity is Severity.WARN
+        assert (
+            f"{expected_ctl} set reg-r6 --network true (or set [network] enabled = true in vm.toml)"
+        ) in res_valid_fallback.fix_hint
+        assert (
+            "simbox vm optimize reg-r6 --cpus 4 (or set cpus = 4 in vm.toml)"
+            in res_valid_fallback.fix_hint
+        )

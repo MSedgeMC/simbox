@@ -9,6 +9,7 @@ import stat
 import subprocess
 import tarfile
 import urllib.request
+from collections.abc import Mapping
 from pathlib import Path
 from unittest.mock import patch
 
@@ -4921,3 +4922,250 @@ esac
             st_rt = get_engine_status(paths_rt)
         assert st_rt.installed is True
         assert st_rt.reims_ctl == ctl_rt
+
+    def test_wave3_round6_escaped_separator_cache_lock_and_pkg_config_normalization(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import fcntl
+        import shutil as _shutil
+
+        from simbox.engine import (
+            _SHARED_SOURCE_INSTALL_LOCK_NAME,
+            _append_configure_flags,
+            _ends_with_unescaped_separator,
+            _normalize_pkg_config_env,
+            _resolve_source_installed_qemu_cache_root,
+            _tokenize_configure_block,
+        )
+
+        # 1. Finding 3: Escaped trailing space/tab in QEMU_CONFIGURE=(...) MUST get a real
+        #    separator before appended flags, while even-backslash trailing space keeps one space.
+        assert _ends_with_unescaped_separator("(--with-pkgversion=custom\\ ") is False
+        assert _ends_with_unescaped_separator("(--with-pkgversion=custom\\\\ ") is True
+        assert _ends_with_unescaped_separator("(--with-pkgversion=custom\\\\\\ ") is False
+        assert _ends_with_unescaped_separator("(--with-pkgversion=custom\\\t") is False
+        assert _ends_with_unescaped_separator("(--with-pkgversion=custom\\\n") is False
+        assert _ends_with_unescaped_separator("(--with-pkgversion=custom\\\\\n") is True
+
+        single_escaped = _append_configure_flags(
+            "(--with-pkgversion=custom\\ )",
+            ["--disable-qom-cast-debug"],
+        )
+        assert single_escaped == "(--with-pkgversion=custom\\  --disable-qom-cast-debug)"
+        assert _tokenize_configure_block(single_escaped) == [
+            "--with-pkgversion=custom ",
+            "--disable-qom-cast-debug",
+        ]
+
+        multi_escaped = _append_configure_flags(
+            "(\n  --enable-kvm\n  --with-pkgversion=custom\\ )",
+            ["--disable-qom-cast-debug"],
+        )
+        assert multi_escaped == (
+            "(\n  --enable-kvm\n  --with-pkgversion=custom\\  --disable-qom-cast-debug)"
+        )
+        assert _tokenize_configure_block(multi_escaped) == [
+            "--enable-kvm",
+            "--with-pkgversion=custom ",
+            "--disable-qom-cast-debug",
+        ]
+
+        even_bs = _append_configure_flags(
+            "(--with-pkgversion=custom\\\\ )",
+            ["--disable-qom-cast-debug"],
+        )
+        assert even_bs == "(--with-pkgversion=custom\\\\ --disable-qom-cast-debug)"
+        assert _tokenize_configure_block(even_bs) == [
+            "--with-pkgversion=custom\\",
+            "--disable-qom-cast-debug",
+        ]
+
+        # Real bash tokenization parity check for escaped space, multiline, and even backslashes
+        bash_bin = _shutil.which("bash")
+        if bash_bin is not None:
+            for block, expected in (
+                (single_escaped, ["--with-pkgversion=custom ", "--disable-qom-cast-debug"]),
+                (
+                    multi_escaped,
+                    ["--enable-kvm", "--with-pkgversion=custom ", "--disable-qom-cast-debug"],
+                ),
+                (even_bs, ["--with-pkgversion=custom\\", "--disable-qom-cast-debug"]),
+            ):
+                proc = subprocess.run(
+                    [
+                        bash_bin,
+                        "-c",
+                        f'QEMU_CONFIGURE={block}; printf "%s\\0" "${{QEMU_CONFIGURE[@]}}"',
+                    ],
+                    capture_output=True,
+                    check=True,
+                )
+                bash_tokens = proc.stdout.decode("utf-8").split("\x00")[:-1]
+                assert bash_tokens == expected
+
+        # 2. Finding 4: Upstream QEMU cache root ($XDG_CACHE_HOME/reims-ctl or
+        #    $HOME/.cache/reims-ctl) is locked across install_engine_from_source.
+        src_dummy = tmp_path / "dummy_src"
+        custom_xdg_cache = tmp_path / "custom_xdg_cache"
+        custom_home_cache = tmp_path / "custom_home_cache"
+        assert (
+            _resolve_source_installed_qemu_cache_root(
+                {"XDG_CACHE_HOME": str(custom_xdg_cache), "HOME": str(custom_home_cache)},
+                src_dummy,
+            )
+            == custom_xdg_cache / "reims-ctl"
+        )
+        # Relative XDG_CACHE_HOME falls back to $HOME/.cache/reims-ctl (matching install-ctl.sh)
+        assert (
+            _resolve_source_installed_qemu_cache_root(
+                {"XDG_CACHE_HOME": "relative/cache", "HOME": str(custom_home_cache)},
+                src_dummy,
+            )
+            == custom_home_cache / ".cache" / "reims-ctl"
+        )
+        assert (
+            _resolve_source_installed_qemu_cache_root({"HOME": "rel_home"}, src_dummy)
+            == src_dummy.absolute() / "rel_home" / ".cache" / "reims-ctl"
+        )
+
+        # Contending on XDG_CACHE_HOME/reims-ctl/.simbox-source-install.lock blocks concurrent build
+        paths_cache = SimboxPaths(home=tmp_path / "simbox_cache_lock")
+        paths_cache.ensure_dirs()
+        xdg_cache_root = custom_xdg_cache / "reims-ctl"
+        xdg_cache_root.mkdir(parents=True)
+        cache_lock_file = xdg_cache_root / _SHARED_SOURCE_INSTALL_LOCK_NAME
+        cache_lock_file.touch()
+        monkeypatch.setenv("XDG_CACHE_HOME", str(custom_xdg_cache))
+        monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg_data_cache_test"))
+        monkeypatch.setenv("CARGO_INSTALL_ROOT", str(tmp_path / "cargo_cache_test"))
+        with cache_lock_file.open("r+b") as held_cache_fh:
+            fcntl.flock(held_cache_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                with (
+                    patch("simbox.engine._ensure_free_disk_space"),
+                    patch(
+                        "simbox.engine.shutil.which",
+                        side_effect=lambda name: (
+                            f"/usr/bin/{name}" if name in ("git", "bash") else None
+                        ),
+                    ),
+                    pytest.raises(
+                        EngineInstallError, match="Another engine source install is already"
+                    ),
+                ):
+                    install_engine_from_source(paths_cache, ref="master", optimize_tcg=False)
+            finally:
+                fcntl.flock(held_cache_fh.fileno(), fcntl.LOCK_UN)
+
+        # Fallback $HOME/.cache/reims-ctl/.simbox-source-install.lock when XDG_CACHE_HOME unset
+        monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+        monkeypatch.setenv("HOME", str(custom_home_cache))
+        home_cache_root = custom_home_cache / ".cache" / "reims-ctl"
+        home_cache_root.mkdir(parents=True)
+        home_cache_lock_file = home_cache_root / _SHARED_SOURCE_INSTALL_LOCK_NAME
+        home_cache_lock_file.touch()
+        with home_cache_lock_file.open("r+b") as held_home_cache_fh:
+            fcntl.flock(held_home_cache_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                with (
+                    patch("simbox.engine._ensure_free_disk_space"),
+                    patch(
+                        "simbox.engine.shutil.which",
+                        side_effect=lambda name: (
+                            f"/usr/bin/{name}" if name in ("git", "bash") else None
+                        ),
+                    ),
+                    pytest.raises(
+                        EngineInstallError, match="Another engine source install is already"
+                    ),
+                ):
+                    install_engine_from_source(paths_cache, ref="master", optimize_tcg=False)
+            finally:
+                fcntl.flock(held_home_cache_fh.fileno(), fcntl.LOCK_UN)
+
+        # 3. Finding 5: Relative PKG_CONFIG_PATH and PKG_CONFIG_LIBDIR entries are normalized to
+        #    absolute paths once and shared identically by _pkg_config_exists and install-ctl.sh.
+        work_base = tmp_path / "pkg_work"
+        work_base.mkdir()
+        raw_env = {
+            "PKG_CONFIG_PATH": os.pathsep.join(["", "rel/pc", "/abs/pc", ""]),
+            "PKG_CONFIG_LIBDIR": os.pathsep.join(["lib/pkgconfig", "/usr/lib/pkgconfig"]),
+        }
+        _normalize_pkg_config_env(raw_env, base_dir=work_base)
+        assert raw_env["PKG_CONFIG_PATH"] == os.pathsep.join(
+            ["", str(work_base.absolute() / "rel/pc"), "/abs/pc", ""]
+        )
+        assert raw_env["PKG_CONFIG_LIBDIR"] == os.pathsep.join(
+            [str(work_base.absolute() / "lib/pkgconfig"), "/usr/lib/pkgconfig"]
+        )
+
+        # End-to-end check inside install_engine_from_source with relative PKG_CONFIG_PATH
+        paths_pc = SimboxPaths(home=tmp_path / "simbox_pkg_norm")
+        (paths_pc.engine_source_dir / ".git").mkdir(parents=True)
+        pc_script = paths_pc.engine_source_dir / "scripts" / "install-ctl.sh"
+        pc_script.parent.mkdir(parents=True)
+        pc_script.write_text(
+            '#!/bin/bash\ncase "$OS/$ARCH" in\n'
+            "  Linux/x86_64)\n"
+            "    QEMU_CONFIGURE=(--enable-kvm --enable-gnutls)\n"
+            "    ;;\n"
+            "esac\n",
+            encoding="utf-8",
+        )
+        monkeypatch.chdir(work_base)
+        monkeypatch.setenv("PKG_CONFIG_PATH", os.pathsep.join(["custom/pc", "/already/abs"]))
+        monkeypatch.setenv("PKG_CONFIG_LIBDIR", "custom/libdir")
+        monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg_cache_pc"))
+        monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg_data_pc"))
+        monkeypatch.setenv("CARGO_INSTALL_ROOT", str(tmp_path / "cargo_pc"))
+
+        seen_probe_envs: list[dict[str, str]] = []
+        seen_script_envs: list[dict[str, str]] = []
+
+        def spy_pkg_config(
+            pkg: str,
+            *,
+            min_version: str | None = None,
+            env: Mapping[str, str] | None = None,
+        ) -> bool:
+            assert env is not None
+            seen_probe_envs.append(dict(env))
+            return True
+
+        def spy_run_checked(
+            cmd: list[str],
+            *,
+            cwd: Path | None = None,
+            env: dict[str, str] | None = None,
+            timeout: float = 300.0,
+        ) -> subprocess.CompletedProcess[str]:
+            if cmd[0].endswith("bash"):
+                assert env is not None
+                seen_script_envs.append(dict(env))
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        with (
+            patch("simbox.engine.platform.system", return_value="Linux"),
+            patch("simbox.engine.platform.machine", return_value="x86_64"),
+            patch("simbox.engine._ensure_free_disk_space"),
+            patch(
+                "simbox.engine.shutil.which",
+                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
+            ),
+            patch("simbox.engine._pkg_config_exists", side_effect=spy_pkg_config),
+            patch("simbox.engine._run_checked", side_effect=spy_run_checked),
+        ):
+            install_engine_from_source(
+                paths_pc, ref="master", disable_spice=False, optimize_tcg=True
+            )
+
+        expected_pc_path = os.pathsep.join(
+            [str(work_base.absolute() / "custom/pc"), "/already/abs"]
+        )
+        expected_pc_libdir = str(work_base.absolute() / "custom/libdir")
+        assert len(seen_probe_envs) == 1
+        assert len(seen_script_envs) == 1
+        assert seen_probe_envs[0]["PKG_CONFIG_PATH"] == expected_pc_path
+        assert seen_script_envs[0]["PKG_CONFIG_PATH"] == expected_pc_path
+        assert seen_probe_envs[0]["PKG_CONFIG_LIBDIR"] == expected_pc_libdir
+        assert seen_script_envs[0]["PKG_CONFIG_LIBDIR"] == expected_pc_libdir

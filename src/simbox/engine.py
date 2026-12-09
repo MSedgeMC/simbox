@@ -826,6 +826,23 @@ def should_disable_spice_for_source_build() -> bool:
     return detect_spice_openssl_mismatch(f"{proc.stdout}\n{proc.stderr}")
 
 
+def _trailing_backslash_count(text: str) -> int:
+    """Count consecutive trailing backslashes at the end of ``text``."""
+    count = 0
+    idx = len(text) - 1
+    while idx >= 0 and text[idx] == "\\":
+        count += 1
+        idx -= 1
+    return count
+
+
+def _ends_with_unescaped_separator(text: str) -> bool:
+    """Return True if ``text`` ends with an unescaped bash separator."""
+    if not text or text[-1] not in _BASH_UNQUOTED_SEPARATORS:
+        return False
+    return (_trailing_backslash_count(text[:-1]) % 2) == 0
+
+
 def _append_configure_flags(configure_block: str, flags: Sequence[str]) -> str:
     """Append flags inside a bash `(...)` configure array while preserving formatting."""
     if not flags:
@@ -841,10 +858,15 @@ def _append_configure_flags(configure_block: str, flags: Sequence[str]) -> str:
                     flag_indent = line[: len(line) - len(stripped)]
                     break
             injected = "".join(f"{flag_indent}{flag}\n" for flag in flags)
-            return f"{before_last_nl}\n{injected}{closing_indent})"
-        sep = "" if inner[-1] in _BASH_UNQUOTED_SEPARATORS else " "
+            continuation_break = (
+                "\n"
+                if not flag_indent and (_trailing_backslash_count(before_last_nl) % 2) == 1
+                else ""
+            )
+            return f"{before_last_nl}\n{continuation_break}{injected}{closing_indent})"
+        sep = "" if _ends_with_unescaped_separator(inner) else " "
         return f"{inner}{sep}{' '.join(flags)})"
-    sep = "" if inner.endswith("(") or inner[-1] in _BASH_UNQUOTED_SEPARATORS else " "
+    sep = "" if inner.endswith("(") or _ends_with_unescaped_separator(inner) else " "
     return f"{inner}{sep}{' '.join(flags)})"
 
 
@@ -997,7 +1019,41 @@ def _detect_host_ram_bytes() -> int | None:
     return None
 
 
-def _pkg_config_exists(pkg: str, *, min_version: str | None = None) -> bool:
+def _normalize_pkg_config_env(
+    env: dict[str, str],
+    *,
+    base_dir: Path | None = None,
+) -> None:
+    """Absolutize non-empty relative path entries in PKG_CONFIG_PATH and PKG_CONFIG_LIBDIR."""
+    anchor: Path | None = None
+    for var_name in ("PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR"):
+        raw = env.get(var_name)
+        if not raw:
+            continue
+        parts = raw.split(os.pathsep)
+        changed = False
+        normalized: list[str] = []
+        for entry in parts:
+            if not entry or os.path.isabs(entry):
+                normalized.append(entry)
+                continue
+            if anchor is None:
+                try:
+                    anchor = (base_dir if base_dir is not None else Path.cwd()).absolute()
+                except OSError:
+                    return
+            normalized.append(str(anchor / entry))
+            changed = True
+        if changed:
+            env[var_name] = os.pathsep.join(normalized)
+
+
+def _pkg_config_exists(
+    pkg: str,
+    *,
+    min_version: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> bool:
     """Return True if `pkg-config` confirms ``pkg`` (optionally >= ``min_version``) exists."""
     if not isinstance(pkg, str) or not _PKG_CONFIG_NAME_RE.match(pkg):
         return False
@@ -1010,12 +1066,14 @@ def _pkg_config_exists(pkg: str, *, min_version: str | None = None) -> bool:
     pkg_config = shutil.which("pkg-config")
     if pkg_config is None:
         return False
+    probe_env = dict(os.environ if env is None else env)
+    probe_env["LC_ALL"] = "C"
     try:
         proc = subprocess.run(
             [pkg_config, probe_flag, "--", pkg],
             capture_output=True,
             text=True,
-            env={**os.environ, "LC_ALL": "C"},
+            env=probe_env,
             timeout=10,
             check=False,
         )
@@ -1677,6 +1735,32 @@ def _resolve_source_installed_qemu_data_root(
     if xdg_base is None:
         return None
     return xdg_base / "reims-ctl"
+
+
+def _resolve_source_installed_qemu_cache_root(
+    env: Mapping[str, str],
+    src_dir: Path | None = None,
+) -> Path | None:
+    """Return the reims-ctl cache root that scripts/install-ctl.sh builds QEMU inside."""
+    env_xdg_cache = env.get("XDG_CACHE_HOME", "")
+    if env_xdg_cache.startswith("/"):
+        return Path(env_xdg_cache) / "reims-ctl"
+
+    env_home = env.get("HOME")
+    home_path: Path | None
+    if env_home:
+        home_path = Path(env_home)
+        if src_dir is not None and not home_path.is_absolute():
+            home_path = src_dir.absolute() / home_path
+    else:
+        try:
+            home_path = Path.home()
+        except (RuntimeError, OSError):
+            home_path = None
+
+    if home_path is None:
+        return None
+    return home_path / ".cache" / "reims-ctl"
 
 
 def _resolve_source_installed_qemu_binary(
@@ -2487,6 +2571,7 @@ def install_engine_from_source(
     src_dir = paths.engine_source_dir
     _check_source_dir_symlinks(paths, src_dir)
     env = dict(os.environ)
+    _normalize_pkg_config_env(env)
     env["REIMS_INSTALL_SKIP_HOST_CHECKS"] = "1"
     resolved_cargo_root = _resolve_cargo_install_root(env, src_dir)
     if not env.get("CARGO_INSTALL_ROOT") and resolved_cargo_root is not None:
@@ -2501,9 +2586,10 @@ def install_engine_from_source(
     rust_native_cpu = _rust_env_targets_native_cpu(env)
 
     qemu_data_root = _resolve_source_installed_qemu_data_root(env, src_dir)
+    qemu_cache_root = _resolve_source_installed_qemu_cache_root(env, src_dir)
     shared_lock_dirs: list[Path] = []
     src_has_git = (src_dir / ".git").exists()
-    for dest_root in (resolved_cargo_root, qemu_data_root):
+    for dest_root in (resolved_cargo_root, qemu_data_root, qemu_cache_root):
         if dest_root is None:
             continue
         inside_uncloned_src = not src_has_git and _is_path_within(dest_root, src_dir)
@@ -2585,7 +2671,7 @@ def install_engine_from_source(
         want_io_uring = (
             optimize_tcg
             and platform.system() == "Linux"
-            and _pkg_config_exists("liburing", min_version=_MIN_LIBURING_VERSION)
+            and _pkg_config_exists("liburing", min_version=_MIN_LIBURING_VERSION, env=env)
         )
         host_ram_bytes = _detect_host_ram_bytes() if optimize_tcg else None
         want_tcg_tb_2g = (
