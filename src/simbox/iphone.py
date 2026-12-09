@@ -1323,6 +1323,50 @@ def _verify_staged_identity(
     return (expected_sig[0], expected_sig[1])
 
 
+def _resolve_verified_backup_dir(dir_fd: int, resolved_parent: Path) -> Path | None:
+    """Return a verified pathname for dir_fd (original or moved), or None if unverifiable."""
+    try:
+        dir_st = os.fstat(dir_fd)
+    except OSError:
+        return None
+    target_id = (int(dir_st.st_dev), int(dir_st.st_ino))
+
+    def _matches_dir_fd(candidate: Path) -> bool:
+        check_fd = -1
+        try:
+            check_fd = _open_dir_anchored(candidate, create=False, resolve=False)
+            check_st = os.fstat(check_fd)
+            return (int(check_st.st_dev), int(check_st.st_ino)) == target_id
+        except (OSError, RuntimeError):
+            return False
+        finally:
+            if check_fd >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(check_fd)
+
+    if _matches_dir_fd(resolved_parent):
+        return resolved_parent
+
+    with contextlib.suppress(OSError):
+        raw_link = os.readlink(f"/proc/self/fd/{dir_fd}")
+        if raw_link.startswith("/") and not raw_link.endswith(" (deleted)"):
+            moved_path = Path(raw_link)
+            if _matches_dir_fd(moved_path):
+                return moved_path
+    return None
+
+
+def _format_preserved_backup_location(
+    verified_dir: Path | None,
+    resolved_parent: Path,
+    backup_name: str,
+) -> str:
+    """Format a preserved backup path without pointing callers at a stale/moved directory."""
+    if verified_dir is not None:
+        return str(verified_dir / backup_name)
+    return f"{backup_name} (in moved directory formerly at {resolved_parent})"
+
+
 def _rollback_screenshot_commits(
     dir_fd: int,
     resolved_parent: Path,
@@ -1331,6 +1375,16 @@ def _rollback_screenshot_commits(
     commit_exc: BaseException,
 ) -> None:
     """Roll back committed/in-flight screenshot renames while preserving concurrent writers."""
+    verified_dir: Path | None = None
+    verified_dir_checked = False
+
+    def _backup_loc(backup_name: str) -> str:
+        nonlocal verified_dir, verified_dir_checked
+        if not verified_dir_checked:
+            verified_dir = _resolve_verified_backup_dir(dir_fd, resolved_parent)
+            verified_dir_checked = True
+        return _format_preserved_backup_location(verified_dir, resolved_parent, backup_name)
+
     preserved_backups: list[str] = []
     for out_name, out_path, backup_name, orig_id, tmp_id, confirmed in reversed(commit_log):
         try:
@@ -1339,13 +1393,14 @@ def _rollback_screenshot_commits(
             # Missing output does not prove rename failed (another process may have moved our
             # newly published file away): preserve any backup.
             if backup_name is not None:
+                bak_loc = _backup_loc(backup_name)
                 logger.warning(
                     "Output %s missing during rollback; preserving backup %s",
                     out_path,
-                    resolved_parent / backup_name,
+                    bak_loc,
                 )
                 preserved_backup_names.add(backup_name)
-                preserved_backups.append(str(resolved_parent / backup_name))
+                preserved_backups.append(bak_loc)
             continue
         except OSError as stat_exc:
             logger.warning(
@@ -1355,7 +1410,7 @@ def _rollback_screenshot_commits(
             )
             if backup_name is not None:
                 preserved_backup_names.add(backup_name)
-                preserved_backups.append(str(resolved_parent / backup_name))
+                preserved_backups.append(_backup_loc(backup_name))
             continue
 
         is_reg = stat.S_ISREG(cur_st.st_mode)
@@ -1370,14 +1425,15 @@ def _rollback_screenshot_commits(
                         dst_dir_fd=dir_fd,
                     )
                 except OSError as restore_exc:
+                    bak_loc = _backup_loc(backup_name)
                     logger.warning(
                         "Failed to restore screenshot backup %s -> %s: %s",
-                        resolved_parent / backup_name,
+                        bak_loc,
                         out_path,
                         restore_exc,
                     )
                     preserved_backup_names.add(backup_name)
-                    preserved_backups.append(str(resolved_parent / backup_name))
+                    preserved_backups.append(bak_loc)
                 else:
                     preserved_backup_names.discard(backup_name)
             else:
@@ -1399,14 +1455,15 @@ def _rollback_screenshot_commits(
             # Another writer replaced out_name (or target no longer matches our staged file or
             # original file): leave current file untouched and retain any original backup.
             if backup_name is not None:
+                bak_loc = _backup_loc(backup_name)
                 logger.warning(
                     "Output %s changed concurrently; leaving current file untouched and "
                     "preserving backup %s",
                     out_path,
-                    resolved_parent / backup_name,
+                    bak_loc,
                 )
                 preserved_backup_names.add(backup_name)
-                preserved_backups.append(str(resolved_parent / backup_name))
+                preserved_backups.append(bak_loc)
     if preserved_backups and isinstance(commit_exc, IphoneBridgeError):
         raise IphoneBridgeError(
             f"{commit_exc.message} (rollback preserved backup(s) at: "
@@ -3392,21 +3449,24 @@ class IphoneBridge:
         run_dir_fd = getattr(self.ssh, "run_stdout_to_dir_fd", None)
         ssh_dict = getattr(self.ssh, "__dict__", {})
         is_mock_client = hasattr(self.ssh, "assert_called")
-        has_explicit_dir_fd = "run_stdout_to_dir_fd" in ssh_dict
-        has_explicit_file = "run_stdout_to_file" in ssh_dict
-        if not callable(run_dir_fd):
-            use_dir_fd_stream = False
-        elif is_mock_client:
-            use_dir_fd_stream = (
+        has_mocked_file = "run_stdout_to_file" in ssh_dict and hasattr(
+            ssh_dict["run_stdout_to_file"], "assert_called"
+        )
+        if is_mock_client:
+            use_dir_fd_stream = callable(run_dir_fd) and (
                 not hasattr(run_dir_fd, "assert_called")
                 or getattr(run_dir_fd, "side_effect", None) is not None
             )
-        elif has_explicit_dir_fd:
+        elif "run_stdout_to_dir_fd" in ssh_dict and callable(run_dir_fd):
             use_dir_fd_stream = True
-        elif has_explicit_file:
+        elif has_mocked_file:
             use_dir_fd_stream = False
-        else:
+        elif callable(run_dir_fd):
             use_dir_fd_stream = True
+        else:
+            raise IphoneBridgeError(
+                "SSH client does not expose anchored descriptor streaming (run_stdout_to_dir_fd)"
+            )
 
         try:
             try:

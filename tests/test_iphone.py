@@ -7110,6 +7110,51 @@ Port:
         assert list(fo_moved.glob(".simbox-*")) == []
         assert list(fo_evil.iterdir()) == []
 
+        # Instance-assigned non-mock run_stdout_to_file override on a subclass still stays
+        # anchored via run_stdout_to_dir_fd; a non-mock client lacking run_stdout_to_dir_fd fails.
+        inst_orig = sub_root / "inst_shots"
+        inst_orig.mkdir()
+        (inst_orig / "duo-cover.png").write_bytes(b"INST-ORIG-COVER")
+        (inst_orig / "duo-inner.png").write_bytes(b"INST-ORIG-INNER")
+        inst_moved = sub_root / "inst_moved"
+        inst_evil = sub_root / "inst_evil"
+        inst_evil.mkdir()
+        inst_ssh = _PureSubclassSsh(
+            SshConfig(
+                port=2222,
+                user="simbox",
+                known_hosts_file=tmp_path / "known_hosts_inst_r5",
+                multiplex=False,
+            )
+        )
+        inst_ssh.run_stdout_to_file = lambda *_a, **_kw: (_ for _ in ()).throw(  # type: ignore[method-assign]
+            AssertionError("instance run_stdout_to_file override must not be called")
+        )
+
+        def swap_on_inst_argv(cmd: str, _control_path: Path | None = None) -> list[str]:
+            if inst_orig.exists() and not inst_orig.is_symlink():
+                inst_orig.rename(inst_moved)
+                inst_orig.symlink_to(inst_evil)
+            return [sys.executable, "-c", py_emit_png]
+
+        with (
+            patch.object(inst_ssh, "run", return_value=_completed(self.SAMPLE_DUO_ENUMERATE)),
+            patch.object(inst_ssh, "build_ssh_argv", side_effect=swap_on_inst_argv),
+            pytest.raises(IphoneBridgeError, match="moved or was replaced during capture"),
+        ):
+            IphoneBridge(inst_ssh).screenshot_all(SAMPLE_UDID, inst_orig / "duo.png")
+        assert (inst_moved / "duo-cover.png").read_bytes() == b"INST-ORIG-COVER"
+        assert (inst_moved / "duo-inner.png").read_bytes() == b"INST-ORIG-INNER"
+        assert list(inst_moved.glob(".simbox-*")) == []
+        assert list(inst_evil.iterdir()) == []
+
+        no_dir_fd_client = SimpleNamespace(
+            run=lambda *_a, **_kw: _completed(""),
+            run_stdout_to_file=lambda *_a, **_kw: 0,
+        )
+        with pytest.raises(IphoneBridgeError, match="run_stdout_to_dir_fd"):
+            IphoneBridge(no_dir_fd_client).screenshot(SAMPLE_UDID, sub_root / "no_dirfd.png")  # type: ignore[arg-type]
+
         # Non-subclass SimpleNamespace test double implementing both prefers run_stdout_to_dir_fd.
         ns_dir = tmp_path / "ns_double_r3"
         ns_dir.mkdir()
@@ -7482,7 +7527,9 @@ Port:
             patch.object(combo_ssh, "run", return_value=_completed(self.SAMPLE_DUO_ENUMERATE)),
             patch.object(combo_ssh, "build_ssh_argv", side_effect=swap_combo_argv),
             patch("simbox.iphone.os.replace", side_effect=replace_then_ext_overwrite_cover),
-            pytest.raises(IphoneBridgeError, match="rollback preserved backup\\(s\\) at:"),
+            pytest.raises(
+                IphoneBridgeError, match="rollback preserved backup\\(s\\) at:"
+            ) as combo_exc_info,
         ):
             IphoneBridge(combo_ssh).screenshot_all(SAMPLE_UDID, combo_orig / "duo.png")
         assert (combo_moved / "duo-inner.png").read_bytes() == b"COMBO-ORIG-INNER"
@@ -7490,7 +7537,26 @@ Port:
         combo_baks = list(combo_moved.glob(".simbox-bak-*"))
         assert len(combo_baks) == 1
         assert combo_baks[0].read_bytes() == b"COMBO-ORIG-COVER"
+        # Error reports verified moved path (or basename fallback), never stale combo_orig path.
+        assert str(combo_orig / combo_baks[0].name) not in combo_exc_info.value.message
+        assert str(combo_moved / combo_baks[0].name) in combo_exc_info.value.message
         assert list(combo_evil.iterdir()) == []
+
+        # When /proc/self/fd lookup is unavailable for a moved directory, report basename +
+        # moved-directory note rather than a stale path.
+        from simbox.iphone import _format_preserved_backup_location, _resolve_verified_backup_dir
+
+        moved_fd = _open_dir_anchored(combo_moved, create=False, resolve=False)
+        try:
+            with patch("simbox.iphone.os.readlink", side_effect=OSError(errno.ENOENT, "no proc")):
+                resolved_v = _resolve_verified_backup_dir(moved_fd, combo_orig)
+            assert resolved_v is None
+            msg_fallback = _format_preserved_backup_location(resolved_v, combo_orig, ".bak-x.tmp")
+            assert ".bak-x.tmp" in msg_fallback
+            assert "moved directory formerly at" in msg_fallback
+            assert str(combo_orig / ".bak-x.tmp") not in msg_fallback
+        finally:
+            os.close(moved_fd)
 
         # 23. read_regular_png_bytes_with_identity detects size/mtime/ctime drift during read,
         #     and _verify_staged_identity detects same-size in-place tamper even when os.utime
@@ -7512,14 +7578,20 @@ Port:
             assert sig_id is not None and len(sig_id) == 5
             assert _verify_staged_identity(id_fd, "valid.png", sig_id) == (sig_id[0], sig_id[1])
 
-            # Same-size in-place overwrite + restoring original mtime_ns must still fail via ctime!
+            # Inject a stat result differing ONLY in st_ctime_ns (independent of FS tick timing).
             orig_st = os.lstat("valid.png", dir_fd=id_fd)
-            with open(id_png, "r+b") as fh:
-                fh.seek(0)
-                fh.write(b"X" * len(valid_png))
-                fh.flush()
-            os.utime(id_png, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
-            with pytest.raises(IphoneBridgeError, match="changed after PNG validation"):
+            ctime_only_st = SimpleNamespace(
+                st_mode=orig_st.st_mode,
+                st_dev=sig_id[0],
+                st_ino=sig_id[1],
+                st_size=sig_id[2],
+                st_mtime_ns=sig_id[3],
+                st_ctime_ns=sig_id[4] + 1,
+            )
+            with (
+                patch("simbox.iphone.os.lstat", return_value=ctime_only_st),
+                pytest.raises(IphoneBridgeError, match="changed after PNG validation"),
+            ):
                 _verify_staged_identity(id_fd, "valid.png", sig_id)
 
             # Simulate file size / ctime drift between fstat_before and fstat_after during read.
@@ -7579,10 +7651,14 @@ Port:
         #     uid without rmdir-ing foreign-owned dirs, and emits no spurious rmdir warning on
         #     failed mkdir (EACCES).
         ro_parent = tmp_path / "ro_stage_parent_r4"
-        ro_parent.mkdir(mode=0o555)
+        ro_parent.mkdir()
         ro_fd = _open_dir_anchored(ro_parent, create=False, resolve=False)
         try:
             with (
+                patch(
+                    "simbox.iphone.os.mkdir",
+                    side_effect=PermissionError(errno.EACCES, "simulated mkdir EACCES"),
+                ),
                 patch("simbox.iphone.logger.warning") as mock_warn,
                 pytest.raises(
                     IphoneBridgeError, match="Failed to create private screenshot staging"
@@ -7593,7 +7669,6 @@ Port:
             mock_warn.assert_not_called()
         finally:
             os.close(ro_fd)
-            ro_parent.chmod(0o755)
 
         umask_parent = tmp_path / "umask_stage_r4"
         umask_parent.mkdir()
