@@ -5867,12 +5867,15 @@ fn vmapple(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
         assert res_uring.virtio_io_uring_patched is True
         assert res_uring.vmapple_iothread_patched is True
         assert res_uring.legacy_hda_gated is True
-        assert '&format!("{disk},discard=unmap,aio=io_uring"),' in res_uring.patched_text
+        assert "simbox_io_uring_usable" in res_uring.patched_text
+        assert "libc::SYS_io_uring_setup" in res_uring.patched_text
+        assert "REIMS_DISABLE_IO_URING" in res_uring.patched_text
+        assert '&format!("{disk},discard=unmap{aio_opt}"),' in res_uring.patched_text
         assert '"virtio-blk-pci,drive=disk,iothread=io0,num-queues=4,addr=0x6",' in (
             res_uring.patched_text
         )
         assert (
-            '&format!("file={disk},if=none,id=root,format={format},aio=io_uring,discard=unmap"),'
+            '"file={disk},if=none,id=root,format={format}{vmapple_aio_opt},discard=unmap"'
             in res_uring.patched_text
         )
         assert '"vmapple-virtio-blk-pci,variant=root,drive=root,iothread=io0",' in (

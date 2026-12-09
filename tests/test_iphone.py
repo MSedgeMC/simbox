@@ -5978,7 +5978,9 @@ Connected Ports:
         assert len(shot_calls) == 2
         assert "--display=" not in shot_calls[0]
         assert "--display=1 " in shot_calls[1]
-        assert ssh.run_stdout_to_file.call_args.kwargs["timeout"] == 25.0
+        assert ssh.run_stdout_to_file.call_args.kwargs["timeout"] == 35.0
+        assert "bash -c " in shot_calls[0]
+        assert "simbox: guest command timed out" in shot_calls[0]
 
         # Explicit display does NOT fallback on error.
         ssh.reset_mock(side_effect=True)
@@ -6398,6 +6400,7 @@ Connected Ports:
             assert proc_sig.stdin is not None
             proc_sig.stdin.write(script_text)
             proc_sig.stdin.close()
+            proc_sig.stdin = None
             deadline_ready = time.monotonic() + 10.0
             while not ready_file.exists() and time.monotonic() < deadline_ready:
                 assert proc_sig.poll() is None, "debloat script exited before simctl ready"
@@ -6502,3 +6505,66 @@ Port:
             bridge.screenshot("booted", bad_user_path)
         with pytest.raises(IphoneBridgeError, match="Failed to resolve screenshot output"):
             bridge.screenshot_all("booted", bad_user_path)
+
+        # 4. screenshot_all rejects a symlink at the supplied base path without redirecting
+        #    derived files into the symlink target's directory.
+        archive_dir = tmp_path / "archive_r1"
+        archive_dir.mkdir()
+        archive_target = archive_dir / "old.png"
+        archive_target.write_bytes(b"ARCHIVE")
+        shots_dir = tmp_path / "shots_r1"
+        shots_dir.mkdir()
+        base_link = shots_dir / "duo.png"
+        base_link.symlink_to(archive_target)
+        with pytest.raises(IphoneBridgeError, match="Refusing symlinked screenshot output path"):
+            bridge.screenshot_all("booted", base_link)
+        assert not (archive_dir / "old-cover.png").exists()
+        assert not (archive_dir / "old-inner.png").exists()
+
+        # 5. screenshot_all rolls back already-replaced destinations when the 2nd os.replace fails
+        #    (restoring prior cover file AND unlinking a newly created cover file).
+        rb_dir = tmp_path / "rollback_r1"
+        rb_dir.mkdir()
+        valid_png = _minimal_valid_png()
+        prior_cover = rb_dir / "duo-cover.png"
+        prior_cover.write_bytes(b"PRIOR-COVER-DATA")
+        prior_inner = rb_dir / "duo-inner.png"
+        prior_inner.write_bytes(b"PRIOR-INNER-DATA")
+
+        ssh_rb = MagicMock(spec=GuestSshClient)
+        ssh_rb.run.return_value = _completed(self.SAMPLE_DUO_ENUMERATE)
+
+        def fake_stream_rb(cmd: str, dest: Path, *, max_bytes: int, timeout: float) -> int:
+            dest.write_bytes(valid_png)
+            return len(valid_png)
+
+        ssh_rb.run_stdout_to_file.side_effect = fake_stream_rb
+        bridge_rb = IphoneBridge(ssh_rb)
+
+        real_replace = os.replace
+
+        def fail_on_inner_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+            if Path(dst) == prior_inner and Path(src).name.startswith(".simbox-shot-"):
+                raise OSError("simulated EISDIR on second replace")
+            real_replace(src, dst)
+
+        with (
+            patch("simbox.iphone.os.replace", side_effect=fail_on_inner_replace),
+            pytest.raises(IphoneBridgeError, match="Failed to save screenshot to"),
+        ):
+            bridge_rb.screenshot_all(SAMPLE_UDID, rb_dir / "duo.png")
+        assert prior_cover.read_bytes() == b"PRIOR-COVER-DATA"
+        assert prior_inner.read_bytes() == b"PRIOR-INNER-DATA"
+        assert list(rb_dir.glob(".simbox-*")) == []
+
+        # When neither destination existed beforehand, 2nd replace failure unlinks the 1st file.
+        prior_cover.unlink()
+        prior_inner.unlink()
+        with (
+            patch("simbox.iphone.os.replace", side_effect=fail_on_inner_replace),
+            pytest.raises(IphoneBridgeError, match="Failed to save screenshot to"),
+        ):
+            bridge_rb.screenshot_all(SAMPLE_UDID, rb_dir / "duo.png")
+        assert not prior_cover.exists()
+        assert not prior_inner.exists()
+        assert list(rb_dir.glob(".simbox-*")) == []

@@ -2834,10 +2834,13 @@ class IphoneBridge:
         display_flag = (
             f"--display={shlex.quote(resolved_display)} " if resolved_display is not None else ""
         )
-        cmd = (
-            f"trap 'rm -f -- {q_tmp}' EXIT; "
-            "trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; "
+        inner_capture = (
             f"xcrun simctl io {q_udid} screenshot {display_flag}{q_tmp} >&2 && cat -- {q_tmp}"
+        )
+        cmd = (
+            f"trap {shlex.quote(f'rm -f -- {q_tmp}')} EXIT; "
+            "trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; "
+            f"{_wrap_guest_timeout(inner_capture, timeout)}"
         )
 
         try:
@@ -2846,7 +2849,7 @@ class IphoneBridge:
                     cmd,
                     local_tmp,
                     max_bytes=MAX_PNG_FILE_BYTES,
-                    timeout=timeout,
+                    timeout=timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
                 )
             except SshError:
                 try:
@@ -2965,17 +2968,38 @@ class IphoneBridge:
         *,
         timeout: float = 60.0,
     ) -> list[tuple[SimulatorDisplay, Path]]:
-        """Capture every Integrated display atomically to `<stem>-<role_or_id><suffix>`."""
+        """Capture every Integrated display to `<stem>-<role_or_id><suffix>` with rollback.
+
+        All displays are captured and RFC 2083 PNG-validated into sibling staging files before
+        any destination is modified. Prior destination files are preserved in sibling backups
+        during commit and restored (while newly created files are unlinked) if any later
+        replacement fails; concurrent readers inspecting the directory mid-commit may briefly
+        observe intermediate files.
+        """
         clean_timeout = _validate_timeout_float(timeout, "timeout")
         raw_out = _validate_local_path_raw(
             local_out_path, "screenshot output path", err_cls=IphoneBridgeError
         )
         try:
-            base_dest = raw_out.expanduser().resolve()
+            expanded_out = raw_out.expanduser()
         except (OSError, RuntimeError) as exc:
             raise IphoneBridgeError(
                 f"Failed to resolve screenshot output path {raw_out}: {exc}"
             ) from exc
+        if os.path.islink(expanded_out):
+            raise IphoneBridgeError(f"Refusing symlinked screenshot output path: {expanded_out}")
+        raw_name = expanded_out.name
+        if not raw_name or raw_name in {".", ".."} or "/" in raw_name or "\\" in raw_name:
+            raise IphoneBridgeError(f"Invalid screenshot output filename: {raw_name!r}")
+        try:
+            resolved_parent = expanded_out.parent.resolve()
+        except (OSError, RuntimeError) as exc:
+            raise IphoneBridgeError(
+                f"Failed to resolve screenshot output path {raw_out}: {exc}"
+            ) from exc
+        base_dest = resolved_parent / raw_name
+        if os.path.islink(base_dest):
+            raise IphoneBridgeError(f"Refusing symlinked screenshot output path: {base_dest}")
         if base_dest.exists() and base_dest.is_dir():
             raise IphoneBridgeError(
                 f"Screenshot output path must be a file path, not a directory: {base_dest}"
@@ -3055,14 +3079,68 @@ class IphoneBridge:
                     )
 
             captured: list[tuple[SimulatorDisplay, Path]] = []
-            for disp, tmp_path, out_path in staged:
-                try:
-                    os.replace(tmp_path, out_path)
-                except OSError as exc:
+            committed: list[tuple[Path, Path | None]] = []
+            backups_to_delete: list[Path] = []
+            try:
+                for disp, tmp_path, out_path in staged:
+                    backup_path: Path | None = None
+                    try:
+                        if os.path.islink(out_path):
+                            raise OSError(f"Refusing to overwrite symlink: {out_path}")
+                        if out_path.is_dir():
+                            raise OSError(f"Target is a directory: {out_path}")
+                        if os.path.lexists(out_path):
+                            candidate_bak = (
+                                base_dest.parent
+                                / f".simbox-bak-{os.getpid()}-{secrets.token_hex(6)}.tmp"
+                            )
+                            os.replace(out_path, candidate_bak)
+                            backup_path = candidate_bak
+                            committed.append((out_path, backup_path))
+                            backups_to_delete.append(backup_path)
+                        os.replace(tmp_path, out_path)
+                        if backup_path is None:
+                            committed.append((out_path, None))
+                    except OSError as exc:
+                        raise IphoneBridgeError(
+                            f"Failed to save screenshot to {out_path}: {exc}"
+                        ) from exc
+                    captured.append((disp, out_path))
+            except BaseException as commit_exc:
+                preserved_backups: list[str] = []
+                for out_path, backup_path in reversed(committed):
+                    if backup_path is not None:
+                        try:
+                            os.replace(backup_path, out_path)
+                        except OSError as restore_exc:
+                            logger.warning(
+                                "Failed to restore screenshot backup %s -> %s: %s",
+                                backup_path,
+                                out_path,
+                                restore_exc,
+                            )
+                            preserved_backups.append(str(backup_path))
+                    else:
+                        try:
+                            out_path.unlink(missing_ok=True)
+                        except OSError as unlink_exc:
+                            logger.warning(
+                                "Failed to roll back newly created screenshot %s: %s",
+                                out_path,
+                                unlink_exc,
+                            )
+                if preserved_backups and isinstance(commit_exc, IphoneBridgeError):
                     raise IphoneBridgeError(
-                        f"Failed to save screenshot to {out_path}: {exc}"
-                    ) from exc
-                captured.append((disp, out_path))
+                        f"{commit_exc.message} (rollback preserved backup(s) at: "
+                        f"{', '.join(preserved_backups)})"
+                    ) from commit_exc
+                raise
+
+            for backup_path in backups_to_delete:
+                try:
+                    backup_path.unlink(missing_ok=True)
+                except OSError as exc:
+                    logger.warning("Failed to remove screenshot backup %s: %s", backup_path, exc)
             return captured
         finally:
             for _disp, tmp_path, _out_path in staged:

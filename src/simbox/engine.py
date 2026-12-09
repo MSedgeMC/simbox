@@ -141,14 +141,54 @@ _QEMU_RS_VIRTIO_BLOCK = (
     "        ]),"
 )
 _QEMU_RS_VIRTIO_PATCHED_URING = (
-    "        DiskController::Virtio => push(&[\n"
-    '            "-object",\n'
-    '            "iothread,id=io0",\n'
-    '            "-drive",\n'
-    '            &format!("{disk},discard=unmap,aio=io_uring"),\n'
-    '            "-device",\n'
-    '            "virtio-blk-pci,drive=disk,iothread=io0,num-queues=4,addr=0x6",\n'
-    "        ]),"
+    "        DiskController::Virtio => {\n"
+    '            #[cfg(target_os = "linux")]\n'
+    "            fn simbox_io_uring_usable(\n"
+    "                extra_env: &std::collections::BTreeMap<String, String>,\n"
+    "            ) -> bool {\n"
+    "                let disabled = extra_env\n"
+    '                    .get("REIMS_DISABLE_IO_URING")\n'
+    "                    .map(String::as_str)\n"
+    "                    .map_or_else(\n"
+    '                        || std::env::var("REIMS_DISABLE_IO_URING").as_deref() == Ok("1"),\n'
+    '                        |v| v == "1",\n'
+    "                    );\n"
+    "                if disabled {\n"
+    "                    return false;\n"
+    "                }\n"
+    "                let mut params = [0u64; 15];\n"
+    "                let fd = unsafe {\n"
+    "                    libc::syscall(\n"
+    "                        libc::SYS_io_uring_setup,\n"
+    "                        1u32 as libc::c_uint,\n"
+    "                        params.as_mut_ptr().cast::<libc::c_void>(),\n"
+    "                    )\n"
+    "                };\n"
+    "                if fd >= 0 {\n"
+    "                    unsafe { libc::close(fd as libc::c_int) };\n"
+    "                    true\n"
+    "                } else {\n"
+    "                    false\n"
+    "                }\n"
+    "            }\n"
+    '            #[cfg(not(target_os = "linux"))]\n'
+    "            fn simbox_io_uring_usable(\n"
+    "                _extra_env: &std::collections::BTreeMap<String, String>,\n"
+    "            ) -> bool {\n"
+    "                false\n"
+    "            }\n"
+    "            let use_uring =\n"
+    "                ctx.host.os == Os::Linux && simbox_io_uring_usable(&c.extra_env);\n"
+    '            let aio_opt = if use_uring { ",aio=io_uring" } else { "" };\n'
+    "            push(&[\n"
+    '                "-object",\n'
+    '                "iothread,id=io0",\n'
+    '                "-drive",\n'
+    '                &format!("{disk},discard=unmap{aio_opt}"),\n'
+    '                "-device",\n'
+    '                "virtio-blk-pci,drive=disk,iothread=io0,num-queues=4,addr=0x6",\n'
+    "            ]);\n"
+    "        }"
 )
 _QEMU_RS_VIRTIO_PATCHED_NO_URING = (
     "        DiskController::Virtio => push(&[\n"
@@ -177,6 +217,48 @@ _QEMU_RS_VMAPPLE_BLOCK = (
     "    ]);"
 )
 _QEMU_RS_VMAPPLE_PATCHED_URING = (
+    "    let vmapple_aio_opt = {\n"
+    '        #[cfg(target_os = "linux")]\n'
+    "        fn simbox_io_uring_usable(\n"
+    "            extra_env: &std::collections::BTreeMap<String, String>,\n"
+    "        ) -> bool {\n"
+    "            let disabled = extra_env\n"
+    '                .get("REIMS_DISABLE_IO_URING")\n'
+    "                .map(String::as_str)\n"
+    "                .map_or_else(\n"
+    '                    || std::env::var("REIMS_DISABLE_IO_URING").as_deref() == Ok("1"),\n'
+    '                    |v| v == "1",\n'
+    "                );\n"
+    "            if disabled {\n"
+    "                return false;\n"
+    "            }\n"
+    "            let mut params = [0u64; 15];\n"
+    "            let fd = unsafe {\n"
+    "                libc::syscall(\n"
+    "                    libc::SYS_io_uring_setup,\n"
+    "                    1u32 as libc::c_uint,\n"
+    "                    params.as_mut_ptr().cast::<libc::c_void>(),\n"
+    "                )\n"
+    "            };\n"
+    "            if fd >= 0 {\n"
+    "                unsafe { libc::close(fd as libc::c_int) };\n"
+    "                true\n"
+    "            } else {\n"
+    "                false\n"
+    "            }\n"
+    "        }\n"
+    '        #[cfg(not(target_os = "linux"))]\n'
+    "        fn simbox_io_uring_usable(\n"
+    "            _extra_env: &std::collections::BTreeMap<String, String>,\n"
+    "        ) -> bool {\n"
+    "            false\n"
+    "        }\n"
+    "        if ctx.host.os == Os::Linux && simbox_io_uring_usable(&c.extra_env) {\n"
+    '            ",aio=io_uring"\n'
+    "        } else {\n"
+    '            ""\n'
+    "        }\n"
+    "    };\n"
     "    push(&[\n"
     '        "-object",\n'
     '        "iothread,id=io0",\n'
@@ -187,7 +269,9 @@ _QEMU_RS_VMAPPLE_PATCHED_URING = (
     '        "-drive",\n'
     '        &format!("file={aux},if=none,id=aux,format=raw"),\n'
     '        "-drive",\n'
-    '        &format!("file={disk},if=none,id=root,format={format},aio=io_uring,discard=unmap"),\n'
+    "        &format!(\n"
+    '            "file={disk},if=none,id=root,format={format}{vmapple_aio_opt},discard=unmap"\n'
+    "        ),\n"
     '        "-device",\n'
     '        "vmapple-virtio-blk-pci,variant=aux,drive=aux",\n'
     '        "-device",\n'
