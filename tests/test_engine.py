@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import http.client
 import io
@@ -12,7 +13,7 @@ import subprocess
 import tarfile
 import tempfile
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from unittest.mock import patch
 
@@ -5226,8 +5227,6 @@ esac
     def test_wave3_round7_pkg_config_override_and_no_optimize_tcg_scoping(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        import shlex
-
         from simbox.engine import _normalize_pkg_config_env
 
         # Use a space-free temp dir for positive executable wrapper cases so tests stay
@@ -5307,9 +5306,10 @@ esac
                 encoding="utf-8",
             )
             fallback_wrapper.chmod(0o755)
-            env_empty = {"PKG_CONFIG": ""}
-            _normalize_pkg_config_env(env_empty, base_dir=work_base)
-            assert env_empty["PKG_CONFIG"] == ""
+            env_empty_missing = {"PKG_CONFIG": "", "PATH": ""}
+            with patch("simbox.engine.shutil.which", side_effect=_REAL_SHUTIL_WHICH):
+                _normalize_pkg_config_env(env_empty_missing, base_dir=work_base)
+            assert env_empty_missing["PKG_CONFIG"] == ""
 
             looked_up_fallback: list[str] = []
 
@@ -5317,13 +5317,16 @@ esac
                 looked_up_fallback.append(name)
                 return str(fallback_wrapper) if name == "pkg-config" else None
 
+            env_empty_resolved = {"PKG_CONFIG": "", "PATH": str(tools_dir.absolute())}
             with patch("simbox.engine.shutil.which", side_effect=fake_which_fallback):
+                _normalize_pkg_config_env(env_empty_resolved, base_dir=work_base)
+                assert env_empty_resolved["PKG_CONFIG"] == str(fallback_wrapper)
                 assert _pkg_config_exists("liburing", min_version="0.3", env={}) is True
                 assert (
                     _pkg_config_exists("liburing", min_version="0.3", env={"PKG_CONFIG": ""})
                     is True
                 )
-            assert looked_up_fallback == ["pkg-config", "pkg-config"]
+            assert looked_up_fallback == ["pkg-config", "pkg-config", "pkg-config"]
             assert fallback_log.read_text(encoding="utf-8").splitlines() == [
                 "--atleast-version=0.3 -- liburing",
                 "--atleast-version=0.3 -- liburing",
@@ -5647,14 +5650,19 @@ esac
                 assert seen_script_envs[0]["PKG_CONFIG_LIBDIR"] == "custom/libdir"
             monkeypatch.chdir(tmp_path)
 
-    def test_wave3_round8_pkg_config_path_edge_cases(self, tmp_path: Path) -> None:
+    def test_wave3_round8_pkg_config_path_edge_cases(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         from simbox.engine import (
+            _SHARED_SOURCE_INSTALL_LOCK_NAME,
             _normalize_pkg_config_env,
             _pkg_config_exists,
             _resolve_effective_pkg_config,
         )
 
-        with tempfile.TemporaryDirectory(prefix="simbox_pkg_edge_") as raw_edge_dir:
+        # Use an explicit space-free temp root so positive pkg-config lookup tests stay
+        # deterministic even when caller TMPDIR or pytest --basetemp contains whitespace.
+        with tempfile.TemporaryDirectory(prefix="simbox_pkg_edge_", dir="/tmp") as raw_edge_dir:
             edge_base = Path(raw_edge_dir)
             shadow_dir = edge_base / "shadow_bin"
             real_dir = edge_base / "real_bin"
@@ -5716,7 +5724,15 @@ esac
                 )
             assert seen_defpaths == [os.defpath]
             assert resolved_def == str(real_exec.absolute())
-            assert should_export_def is False
+            assert should_export_def is True
+
+            # 3b. Unset PKG_CONFIG with all-absolute PATH still exports the probed absolute
+            #     pkg-config into env["PKG_CONFIG"] so upstream install-ctl.sh prepending
+            #     Cargo's bin directory cannot shadow it during QEMU configure.
+            env_abs_path = {"PATH": str(real_dir.absolute())}
+            with patch("simbox.engine.shutil.which", side_effect=_REAL_SHUTIL_WHICH):
+                _normalize_pkg_config_env(env_abs_path, base_dir=edge_base)
+            assert env_abs_path["PKG_CONFIG"] == str(real_exec.absolute())
 
             # 4. Path.cwd() raising OSError fails closed cleanly without mutating env.
             def fail_cwd() -> Path:
@@ -5725,7 +5741,7 @@ esac
             for raw_env in (
                 {"PKG_CONFIG": "./real_bin/pkg-config"},
                 {"PATH": "real_bin"},
-                {"PKG_CONFIG_PATH": "rel/pc", "PKG_CONFIG_LIBDIR": "rel/lib"},
+                {"PATH": "", "PKG_CONFIG_PATH": "rel/pc", "PKG_CONFIG_LIBDIR": "rel/lib"},
             ):
                 env_copy = dict(raw_env)
                 with (
@@ -5733,6 +5749,68 @@ esac
                     patch("simbox.engine.shutil.which", side_effect=_REAL_SHUTIL_WHICH),
                 ):
                     _normalize_pkg_config_env(env_copy)
-                    if "PKG_CONFIG" in raw_env or "PATH" in raw_env:
-                        assert _resolve_effective_pkg_config(env_copy) == (None, False)
+                    assert _resolve_effective_pkg_config(env_copy) == (None, False)
                 assert env_copy == raw_env
+
+        # 5. Shared absolute CARGO_TARGET_DIR is included in source-install locks so concurrent
+        #    installs with separate Simbox/XDG/Cargo roots cannot clobber dist-vulkan mid-link.
+        paths_target = SimboxPaths(home=tmp_path / "simbox_target_lock")
+        (paths_target.engine_source_dir / ".git").mkdir(parents=True)
+        shared_target_dir = tmp_path / "shared_cargo_target"
+        shared_target_dir.mkdir()
+        monkeypatch.setenv("CARGO_TARGET_DIR", str(shared_target_dir))
+        lock_file = shared_target_dir / _SHARED_SOURCE_INSTALL_LOCK_NAME
+        fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with (
+                patch("simbox.engine._ensure_free_disk_space"),
+                patch("simbox.engine._run_checked"),
+                patch("simbox.engine.shutil.which", side_effect=lambda name: f"/usr/bin/{name}"),
+                pytest.raises(EngineInstallError, match="already in progress"),
+            ):
+                install_engine_from_source(paths_target, optimize_tcg=False)
+        finally:
+            os.close(fd)
+
+        # In-source-tree CARGO_TARGET_DIR on an uncloned checkout is exempted so cloning
+        # can still replace an empty/non-git src_dir without deleting an active lock dir,
+        # whereas a relative out-of-tree CARGO_TARGET_DIR IS locked without creating src_dir.
+        paths_uncloned = SimboxPaths(home=tmp_path / "simbox_uncloned_target")
+        uncloned_in_src_target = paths_uncloned.engine_source_dir / "target"
+        monkeypatch.setenv("CARGO_TARGET_DIR", str(uncloned_in_src_target))
+        seen_lock_dirs: list[Path] = []
+
+        @contextlib.contextmanager
+        def spy_locks(_paths: SimboxPaths, lock_dirs: Sequence[Path] = ()) -> Iterator[None]:
+            seen_lock_dirs.extend(lock_dirs)
+            raise EngineInstallError("stop-after-lock-check")
+            yield  # pragma: no cover
+
+        with (
+            patch("simbox.engine._ensure_free_disk_space"),
+            patch("simbox.engine._run_checked"),
+            patch("simbox.engine.shutil.which", side_effect=lambda name: f"/usr/bin/{name}"),
+            patch("simbox.engine._source_install_locks", side_effect=spy_locks),
+            pytest.raises(EngineInstallError, match="stop-after-lock-check"),
+        ):
+            install_engine_from_source(paths_uncloned, optimize_tcg=False)
+        assert uncloned_in_src_target not in seen_lock_dirs
+
+        seen_lock_dirs.clear()
+        monkeypatch.setenv("CARGO_TARGET_DIR", "../shared_cargo_target_rel")
+        expected_rel_target = (
+            paths_uncloned.engine_source_dir.absolute() / "../shared_cargo_target_rel"
+        )
+        with (
+            patch("simbox.engine._ensure_free_disk_space"),
+            patch("simbox.engine._run_checked"),
+            patch("simbox.engine.shutil.which", side_effect=lambda name: f"/usr/bin/{name}"),
+            patch("simbox.engine._source_install_locks", side_effect=spy_locks),
+            pytest.raises(EngineInstallError, match="stop-after-lock-check"),
+        ):
+            install_engine_from_source(paths_uncloned, optimize_tcg=False)
+        assert expected_rel_target in seen_lock_dirs
+        assert not paths_uncloned.engine_source_dir.exists()

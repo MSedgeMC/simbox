@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import tomllib
 from pathlib import Path
 from unittest.mock import patch
 
@@ -1979,7 +1980,15 @@ class TestArm64TcgDoctorCheck:
             encoding="utf-8",
         )
 
-        collected = _collect_reims_vm_dirs()
+        real_tomllib_loads = tomllib.loads
+
+        def _loads_with_targeted_recursion(text: str, *args: object, **kwargs: object) -> object:
+            if text == deeply_nested_toml:
+                raise RecursionError("simulated nested TOML recursion limit")
+            return real_tomllib_loads(text, *args, **kwargs)  # type: ignore[arg-type]
+
+        with patch("simbox.doctor.tomllib.loads", side_effect=_loads_with_targeted_recursion):
+            collected = _collect_reims_vm_dirs()
         collected_dirs = [p for p, _ in collected]
         assert healthy_sibling.resolve() in collected_dirs
 
@@ -1988,7 +1997,10 @@ class TestArm64TcgDoctorCheck:
             f"/dev/nvme0n1p2 {_mount_escape(tmp_path)} btrfs rw 0 0\n", encoding="utf-8"
         )
         monkeypatch.setattr("simbox.doctor._PROC_MOUNTS", mounts)
-        with patch("simbox.doctor.detect_btrfs_nocomp", return_value=True):
+        with (
+            patch("simbox.doctor.tomllib.loads", side_effect=_loads_with_targeted_recursion),
+            patch("simbox.doctor.detect_btrfs_nocomp", return_value=True),
+        ):
             res_storage_rec = _check_vm_storage()
         assert res_storage_rec.severity is Severity.WARN
         assert (
@@ -1997,7 +2009,10 @@ class TestArm64TcgDoctorCheck:
         )
         assert "vms.toml" in res_storage_rec.detail
 
-        with patch("simbox.doctor.platform.machine", return_value="x86_64"):
+        with (
+            patch("simbox.doctor.tomllib.loads", side_effect=_loads_with_targeted_recursion),
+            patch("simbox.doctor.platform.machine", return_value="x86_64"),
+        ):
             res_arm_rec = _check_arm64_tcg(paths)
         assert res_arm_rec.severity is Severity.WARN
         assert (
@@ -2008,9 +2023,14 @@ class TestArm64TcgDoctorCheck:
 
         # Removing the unreadable/deeply-nested vms.toml while keeping broken_nested_vm/vm.toml
         # MUST still report WARN (incomplete discovery) for the unreadable sibling vm.toml while
-        # continuing to inspect and report the healthy sibling.
+        # continuing to inspect and report the healthy sibling. Raise RecursionError explicitly
+        # for the failing sibling so all assertions stay independent of sys.getrecursionlimit().
         (reims_cfg / "vms.toml").unlink()
-        with patch("simbox.doctor.detect_btrfs_nocomp", return_value=True):
+
+        with (
+            patch("simbox.doctor.tomllib.loads", side_effect=_loads_with_targeted_recursion),
+            patch("simbox.doctor.detect_btrfs_nocomp", return_value=True),
+        ):
             res_storage_rec_partial = _check_vm_storage()
         assert res_storage_rec_partial.severity is Severity.WARN
         assert (
@@ -2020,7 +2040,10 @@ class TestArm64TcgDoctorCheck:
         assert "nested_broken" in res_storage_rec_partial.detail
         assert "vm.toml" in res_storage_rec_partial.detail
 
-        with patch("simbox.doctor.platform.machine", return_value="x86_64"):
+        with (
+            patch("simbox.doctor.tomllib.loads", side_effect=_loads_with_targeted_recursion),
+            patch("simbox.doctor.platform.machine", return_value="x86_64"),
+        ):
             res_arm_rec_partial = _check_arm64_tcg(paths)
         assert res_arm_rec_partial.severity is Severity.WARN
         assert (
@@ -2033,7 +2056,10 @@ class TestArm64TcgDoctorCheck:
         # optimize.py parity for RecursionError (mock tomllib.loads for Python 3.12 compatibility)
         with patch("tomllib.loads", side_effect=RecursionError):
             assert _classify_toml_table_header("[" + "a." * 2000 + "b]") == (False, False)
-        with pytest.raises(VmError, match="Failed to read or parse"):
+        with (
+            patch("tomllib.loads", side_effect=_loads_with_targeted_recursion),
+            pytest.raises(VmError, match="Failed to read or parse"),
+        ):
             update_vm_toml_cpu_flags(broken_nested_vm, ["+fsrm"])
 
         # 2. Finding 2: _check_vm_storage uses vm.toml display name in summary/detail,
@@ -2589,9 +2615,10 @@ class TestArm64TcgDoctorCheck:
         )
         disc_errs: list[str] = []
         assert _collect_reims_vm_dirs(errors=disc_errs) == []
-        assert len(disc_errs) == 1
-        assert "~simbox_nonexistent_r8_99999/vm" in disc_errs[0]
-        assert "\n" not in disc_errs[0]
+        assert len(disc_errs) == 2
+        assert any("missing or invalid name" in err for err in disc_errs)
+        assert any("~simbox_nonexistent_r8_99999/vm" in err for err in disc_errs)
+        assert all("\n" not in err for err in disc_errs)
 
         with patch("simbox.doctor.platform.machine", return_value="x86_64"):
             res_tilde_arm = _check_arm64_tcg(paths)
@@ -2855,3 +2882,97 @@ class TestArm64TcgDoctorCheck:
         assert res_ctrl_storage.severity is Severity.WARN
         assert "bad\\nname" in res_ctrl_storage.summary
         assert "entry #2" in res_ctrl_storage.summary
+
+        # 5. Missing/invalid registry name records a discovery error even when the VM's vm.toml
+        #    is healthy, and duplicate registry names suppress targeted repair commands in favor
+        #    of manual guidance while still inspecting every registered directory.
+        unnamed_healthy = tmp_path / "unnamed_healthy_vm"
+        unnamed_healthy.mkdir()
+        (unnamed_healthy / "disk.img").write_bytes(b"raw")
+        (unnamed_healthy / "vm.toml").write_text(
+            'name = "unnamed-vm"\nprofile = "vmapple-arm64"\ncpus = 4\n'
+            'disk = "disk.img"\n[network]\nenabled = true\n',
+            encoding="utf-8",
+        )
+        reg_file.write_text(
+            f"[[vm]]\ndir = {_toml_str(unnamed_healthy)}\n",
+            encoding="utf-8",
+        )
+        disc_errs.clear()
+        collected_unnamed = _collect_reims_vm_dirs(errors=disc_errs)
+        assert collected_unnamed == [(unnamed_healthy.resolve(), None)]
+        assert any("missing or invalid name" in err for err in disc_errs)
+        with patch("simbox.doctor.platform.machine", return_value="x86_64"):
+            res_unnamed_arm = _check_arm64_tcg(paths)
+        assert res_unnamed_arm.severity is Severity.WARN
+        assert "VM discovery was incomplete" in res_unnamed_arm.summary
+        assert "missing or invalid name" in res_unnamed_arm.detail
+
+        dup_first = tmp_path / "dup_first_vm"
+        dup_second = tmp_path / "dup_second_vm"
+        dup_first.mkdir()
+        dup_second.mkdir()
+        (dup_first / "disk.img").write_bytes(b"raw")
+        (dup_second / "disk.img").write_bytes(b"raw")
+        (dup_first / "vm.toml").write_text(
+            'name = "dup-healthy"\nprofile = "vmapple-arm64"\ncpus = 4\n'
+            'disk = "disk.img"\n[network]\nenabled = true\n',
+            encoding="utf-8",
+        )
+        (dup_second / "vm.toml").write_text(
+            'name = "dup-broken"\nprofile = "vmapple-arm64"\ncpus = 4\n'
+            'disk = "disk.img"\n[network]\nenabled = false\n',
+            encoding="utf-8",
+        )
+        dup_third = tmp_path / "dup_third_vm"
+        dup_third.mkdir()
+        (dup_third / "disk.img").write_bytes(b"raw")
+        (dup_third / "vm.toml").write_text(
+            'name = "dup-third"\nprofile = "vmapple-arm64"\ncpus = 4\n'
+            'disk = "disk.img"\n[network]\nenabled = true\n',
+            encoding="utf-8",
+        )
+        reg_file.write_text(
+            f'[[vm]]\nname = "macos27"\ndir = {_toml_str(dup_first)}\n'
+            f'[[vm]]\nname = "macos27"\ndir = {_toml_str(dup_second)}\n'
+            f'[[vm]]\nname = "macos27"\ndir = {_toml_str(dup_third)}\n',
+            encoding="utf-8",
+        )
+        disc_errs.clear()
+        collected_dups = _collect_reims_vm_dirs(errors=disc_errs)
+        assert collected_dups == [
+            (dup_first.resolve(), None),
+            (dup_second.resolve(), None),
+            (dup_third.resolve(), None),
+        ]
+        dup_name_errs = [
+            err for err in disc_errs if "duplicate VM name" in err and "macos27" in err
+        ]
+        assert len(dup_name_errs) == 1
+        fake_home_dup = tmp_path / "home_dup_r9"
+        monkeypatch.setenv("HOME", str(fake_home_dup))
+        ctl_bin_dup = fake_home_dup / ".cargo" / "bin" / "reims-ctl"
+        ctl_bin_dup.parent.mkdir(parents=True, exist_ok=True)
+        ctl_bin_dup.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        ctl_bin_dup.chmod(0o755)
+        with patch("simbox.doctor.platform.machine", return_value="x86_64"):
+            res_dup_arm = _check_arm64_tcg(paths)
+        assert res_dup_arm.severity is Severity.WARN
+        assert "dup-broken" in res_dup_arm.summary
+        assert "reims-ctl set macos27" not in res_dup_arm.fix_hint
+        assert "Set [network] enabled = true in the VM's vm.toml" in res_dup_arm.fix_hint
+
+        mounts = tmp_path / "mounts_dup_r9"
+        mounts.write_text(
+            f"/dev/nvme0n1p2 {_mount_escape(tmp_path)} btrfs rw 0 0\n", encoding="utf-8"
+        )
+        monkeypatch.setattr("simbox.doctor._PROC_MOUNTS", mounts)
+        with patch(
+            "simbox.doctor.detect_btrfs_nocomp",
+            side_effect=lambda p: p.parent == dup_first.resolve(),
+        ):
+            res_dup_storage = _check_vm_storage()
+        assert res_dup_storage.severity is Severity.WARN
+        assert "dup-broken" in res_dup_storage.summary
+        assert "simbox vm optimize macos27" not in res_dup_storage.fix_hint
+        assert "btrfs property set" in res_dup_storage.fix_hint

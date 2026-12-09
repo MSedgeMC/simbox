@@ -947,6 +947,22 @@ def _discovery_fix_hint(discovery_errors: list[str]) -> str:
     )
 
 
+def _valid_registry_name(raw_name: object) -> str | None:
+    if (
+        isinstance(raw_name, str)
+        and raw_name.strip()
+        and not any(
+            ord(ch) < 0x20
+            or ord(ch) == 0x7F
+            or 0x80 <= ord(ch) <= 0x9F
+            or ord(ch) in (0x2028, 0x2029)
+            for ch in raw_name
+        )
+    ):
+        return raw_name
+    return None
+
+
 def _collect_reims_vm_dirs(
     errors: list[str] | None = None,
     registered_labels: dict[Path, str] | None = None,
@@ -978,24 +994,37 @@ def _collect_reims_vm_dirs(
             reg_doc = tomllib.loads(reg_bytes.decode("utf-8"))
             raw_vms = reg_doc.get("vm", [])
             if isinstance(raw_vms, list):
+                seen_reg_names: set[str] = set()
+                duplicate_reg_names: set[str] = set()
+                for item in raw_vms:
+                    if not isinstance(item, dict):
+                        continue
+                    item_reg_name = _valid_registry_name(item.get("name"))
+                    if item_reg_name is not None:
+                        if item_reg_name in seen_reg_names:
+                            if item_reg_name not in duplicate_reg_names and errors is not None:
+                                errors.append(
+                                    f"reims-ctl registry entry '{item_reg_name}': duplicate VM name"
+                                )
+                            duplicate_reg_names.add(item_reg_name)
+                        else:
+                            seen_reg_names.add(item_reg_name)
+
                 for idx, item in enumerate(raw_vms):
                     if not isinstance(item, dict):
                         if errors is not None:
                             errors.append(f"reims-ctl registry entry #{idx + 1}: invalid VM table")
                         continue
                     raw_name = item.get("name")
-                    reg_name = (
-                        raw_name
-                        if isinstance(raw_name, str)
-                        and raw_name.strip()
-                        and not any(
-                            ord(ch) < 0x20
-                            or ord(ch) == 0x7F
-                            or 0x80 <= ord(ch) <= 0x9F
-                            or ord(ch) in (0x2028, 0x2029)
-                            for ch in raw_name
+                    reg_name = _valid_registry_name(raw_name)
+                    if reg_name is None and errors is not None:
+                        errors.append(
+                            f"reims-ctl registry entry #{idx + 1}: missing or invalid name"
                         )
-                        else None
+                    effective_reg_name = (
+                        None
+                        if reg_name is not None and reg_name in duplicate_reg_names
+                        else reg_name
                     )
                     entry_label = _safe_display_label(
                         raw_name if isinstance(raw_name, str) else "",
@@ -1027,7 +1056,7 @@ def _collect_reims_vm_dirs(
                                 f"({_escape_control_chars(raw_dir)}): {err_detail}"
                             )
                         continue
-                    candidates.append((expanded_dir, reg_name, entry_label))
+                    candidates.append((expanded_dir, effective_reg_name, entry_label))
             elif "vm" in reg_doc and errors is not None:
                 errors.append(
                     f"reims-ctl registry ({_escape_control_chars(str(registry_path))}): "

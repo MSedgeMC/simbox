@@ -1056,23 +1056,21 @@ def _which_in_path(cmd: str, path: str | None) -> str | None:
 def _normalize_search_path(
     raw_path: str,
     get_anchor: Callable[[], Path | None],
-) -> tuple[str | None, bool]:
+) -> str | None:
     """Absolutize relative (and empty/CWD) ``PATH`` entries against ``get_anchor``."""
     if not raw_path:
-        return "", False
+        return ""
     parts = raw_path.split(os.pathsep)
-    had_relative = False
     normalized: list[str] = []
     for entry in parts:
         if entry and os.path.isabs(entry):
             normalized.append(entry)
             continue
-        had_relative = True
         resolved_anchor = get_anchor()
         if resolved_anchor is None:
-            return None, True
+            return None
         normalized.append(str(resolved_anchor / entry) if entry else str(resolved_anchor))
-    return os.pathsep.join(normalized), had_relative
+    return os.pathsep.join(normalized)
 
 
 def _resolve_effective_pkg_config(
@@ -1116,18 +1114,15 @@ def _resolve_effective_pkg_config(
                 return None, False
             return candidate_str, True
         cmd = raw_pkg_config
-        explicit_bare = True
     else:
         cmd = "pkg-config"
-        explicit_bare = False
 
     if "PATH" in env:
-        search_path, had_relative_path = _normalize_search_path(env["PATH"], _get_anchor)
+        search_path = _normalize_search_path(env["PATH"], _get_anchor)
         if not search_path:
             return None, False
     else:
         search_path = os.defpath
-        had_relative_path = False
 
     resolved = _which_in_path(cmd, search_path)
     if not resolved:
@@ -1137,10 +1132,9 @@ def _resolve_effective_pkg_config(
         if resolved_anchor is None:
             return None, False
         resolved = str(resolved_anchor / resolved)
-        had_relative_path = True
     if _has_unsafe_pkg_config_chars(resolved):
         return None, False
-    return resolved, (explicit_bare or had_relative_path)
+    return resolved, True
 
 
 def _normalize_pkg_config_env(
@@ -1844,6 +1838,17 @@ def _resolve_source_installed_reims_ctl(env: Mapping[str, str], src_dir: Path) -
     if install_root is None:
         return None
     return install_root / "bin" / "reims-ctl"
+
+
+def _resolve_cargo_target_dir(env: Mapping[str, str], src_dir: Path) -> Path | None:
+    """Return an explicit ``CARGO_TARGET_DIR`` anchored to ``src_dir`` when relative."""
+    raw_target = env.get("CARGO_TARGET_DIR", "")
+    if not raw_target or "\x00" in raw_target:
+        return None
+    target_path = Path(raw_target)
+    if not target_path.is_absolute():
+        target_path = src_dir.absolute() / target_path
+    return target_path
 
 
 def _resolve_source_installed_qemu_data_root(
@@ -2737,9 +2742,10 @@ def install_engine_from_source(
 
     qemu_data_root = _resolve_source_installed_qemu_data_root(env, src_dir)
     qemu_cache_root = _resolve_source_installed_qemu_cache_root(env, src_dir)
+    cargo_target_root = _resolve_cargo_target_dir(env, src_dir)
     shared_lock_dirs: list[Path] = []
     src_has_git = (src_dir / ".git").exists()
-    for dest_root in (resolved_cargo_root, qemu_data_root, qemu_cache_root):
+    for dest_root in (resolved_cargo_root, qemu_data_root, qemu_cache_root, cargo_target_root):
         if dest_root is None:
             continue
         inside_uncloned_src = not src_has_git and _is_path_within(dest_root, src_dir)
