@@ -688,7 +688,7 @@ def _read_set_toml_min_kernels(
     raw_bytes = _read_bounded_regular_file(set_toml_path)
     try:
         parsed = tomllib.loads(raw_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError, RecursionError) as exc:
         raise DriverError(f"Failed to parse {set_toml_path}: {exc}") from exc
 
     if not isinstance(parsed, dict):

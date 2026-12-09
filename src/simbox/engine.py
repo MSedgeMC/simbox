@@ -119,6 +119,9 @@ _BINARY_HASH_CHUNK_SIZE = 64 * 1024  # 64 KiB
 _MAX_BINARY_HASH_BYTES = 512 * 1024 * 1024  # 512 MiB
 _MAX_TCG_TB_SIZE_MB = 1_048_576
 _PKG_CONFIG_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}\Z")
+_PKG_CONFIG_VERSION_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)*\Z")
+_MIN_LIBURING_VERSION = "0.3"
+_BASH_UNQUOTED_SEPARATORS: tuple[str, ...] = (" ", "\t", "\n")
 _MEMTOTAL_RE = re.compile(r"^MemTotal:\s+([0-9]+)\s*kB\s*$")
 _PROC_MEMINFO = Path("/proc/meminfo")
 _MAX_MEMINFO_BYTES = 256 * 1024
@@ -126,6 +129,7 @@ _MAX_MEMINFO_KB_DIGITS = 20
 _MIN_TCG_TB_2G_RAM_BYTES = 12 * 1024 * 1024 * 1024  # 12 GiB
 _DEFAULT_TCG_TB_SIZE_MB = 2048
 _SOURCE_INSTALL_LOCK_NAME = ".source-install.lock"
+_SHARED_SOURCE_INSTALL_LOCK_NAME = ".simbox-source-install.lock"
 _HOST_RS_VMAPPLE_TCG_LINE = '(Profile::VmappleArm64, "tcg") => "tcg,thread=multi",'
 _COMPANION_TOOLS: tuple[str, ...] = ("reims-vgpu-compile", "reims-restore", "reims-util")
 _BIN_COMPANION_TOOLS: tuple[str, ...] = ("reims-restore", "reims-util")
@@ -829,7 +833,7 @@ def _append_configure_flags(configure_block: str, flags: Sequence[str]) -> str:
     inner = configure_block[:-1]
     if "\n" in inner:
         before_last_nl, closing_indent = inner.rsplit("\n", 1)
-        if closing_indent.strip() == "":
+        if closing_indent.strip(" \t") == "":
             flag_indent = "      "
             for line in reversed(before_last_nl.splitlines()):
                 stripped = line.lstrip(" \t")
@@ -838,9 +842,9 @@ def _append_configure_flags(configure_block: str, flags: Sequence[str]) -> str:
                     break
             injected = "".join(f"{flag_indent}{flag}\n" for flag in flags)
             return f"{before_last_nl}\n{injected}{closing_indent})"
-        sep = "" if inner[-1].isspace() else " "
+        sep = "" if inner[-1] in _BASH_UNQUOTED_SEPARATORS else " "
         return f"{inner}{sep}{' '.join(flags)})"
-    sep = "" if inner.endswith("(") or inner[-1].isspace() else " "
+    sep = "" if inner.endswith("(") or inner[-1] in _BASH_UNQUOTED_SEPARATORS else " "
     return f"{inner}{sep}{' '.join(flags)})"
 
 
@@ -853,7 +857,7 @@ def _scan_configure_block_spans(configure_block: str) -> list[tuple[int, int, st
     end = len(configure_block) - 1
     while i < end:
         ch = configure_block[i]
-        if ch.isspace():
+        if ch in _BASH_UNQUOTED_SEPARATORS:
             i += 1
             continue
         if ch == "\\" and i + 1 < end and configure_block[i + 1] == "\n":
@@ -865,7 +869,7 @@ def _scan_configure_block_spans(configure_block: str) -> list[tuple[int, int, st
             continue
         start = i
         buf: list[str] = []
-        while i < end and not configure_block[i].isspace():
+        while i < end and configure_block[i] not in _BASH_UNQUOTED_SEPARATORS:
             cur = configure_block[i]
             if cur == "'":
                 i += 1
@@ -993,16 +997,22 @@ def _detect_host_ram_bytes() -> int | None:
     return None
 
 
-def _pkg_config_exists(pkg: str) -> bool:
-    """Return True if `pkg-config --exists -- <pkg>` succeeds on this host."""
+def _pkg_config_exists(pkg: str, *, min_version: str | None = None) -> bool:
+    """Return True if `pkg-config` confirms ``pkg`` (optionally >= ``min_version``) exists."""
     if not isinstance(pkg, str) or not _PKG_CONFIG_NAME_RE.match(pkg):
         return False
+    if min_version is not None:
+        if not isinstance(min_version, str) or not _PKG_CONFIG_VERSION_RE.match(min_version):
+            return False
+        probe_flag = f"--atleast-version={min_version}"
+    else:
+        probe_flag = "--exists"
     pkg_config = shutil.which("pkg-config")
     if pkg_config is None:
         return False
     try:
         proc = subprocess.run(
-            [pkg_config, "--exists", "--", pkg],
+            [pkg_config, probe_flag, "--", pkg],
             capture_output=True,
             text=True,
             env={**os.environ, "LC_ALL": "C"},
@@ -1279,70 +1289,96 @@ def _append_native_encoded_rustflags(existing: str) -> str:
 
 
 @contextlib.contextmanager
-def _source_install_lock(paths: SimboxPaths) -> Iterator[None]:
-    """Acquire an exclusive non-blocking lock serializing concurrent source installs."""
-    engine_dir = paths.engine_dir
-    lock_path = engine_dir / _SOURCE_INSTALL_LOCK_NAME
-    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+def _acquire_dir_lock(
+    lock_dir: Path,
+    lock_name: str,
+    *,
+    reject_dir_symlink: bool,
+    optional_dir: bool,
+) -> Iterator[None]:
+    """Acquire an exclusive non-blocking advisory lock file inside ``lock_dir``."""
+    lock_path = lock_dir / lock_name
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    if reject_dir_symlink:
+        dir_flags |= getattr(os, "O_NOFOLLOW", 0)
     lock_flags = (
         os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     )
     dir_fd = -1
     fd = -1
+    acquired = False
     try:
         try:
-            dir_fd = os.open(engine_dir, dir_flags)
+            dir_fd = os.open(lock_dir, dir_flags)
         except OSError as exc:
-            is_symlink = False
-            if exc.errno == errno.ENOTDIR:
-                with contextlib.suppress(OSError):
-                    is_symlink = engine_dir.is_symlink()
-            if exc.errno == errno.ELOOP or is_symlink:
+            if reject_dir_symlink:
+                is_symlink = False
+                if exc.errno == errno.ENOTDIR:
+                    with contextlib.suppress(OSError):
+                        is_symlink = lock_dir.is_symlink()
+                if exc.errno == errno.ELOOP or is_symlink:
+                    raise EngineInstallError(
+                        f"Refusing symlinked engine directory: {lock_dir}",
+                        hint="Use a regular directory for SIMBOX_HOME/engine.",
+                    ) from exc
+            if optional_dir:
+                logger.debug("Skipping optional source install lock for %s: %s", lock_dir, exc)
+            else:
                 raise EngineInstallError(
-                    f"Refusing symlinked engine directory: {engine_dir}",
-                    hint="Use a regular directory for SIMBOX_HOME/engine.",
+                    f"Failed to open engine directory {lock_dir} for lock: {exc}",
+                    hint="Verify permissions and ensure SIMBOX_HOME/engine is a regular directory.",
                 ) from exc
-            raise EngineInstallError(
-                f"Failed to open engine directory {engine_dir} for lock: {exc}",
-                hint="Verify permissions and ensure SIMBOX_HOME/engine is a regular directory.",
-            ) from exc
 
-        try:
-            fd = os.open(_SOURCE_INSTALL_LOCK_NAME, lock_flags, 0o600, dir_fd=dir_fd)
-        except OSError as exc:
-            raise EngineInstallError(
-                f"Failed to acquire engine source install lock {lock_path}: {exc}",
-                hint="Verify permissions and ensure the lock path is not a symlink.",
-            ) from exc
-        finally:
-            os.close(dir_fd)
-            dir_fd = -1
+        if dir_fd >= 0:
+            try:
+                fd = os.open(lock_name, lock_flags, 0o600, dir_fd=dir_fd)
+            except OSError as exc:
+                if optional_dir and exc.errno not in (errno.ELOOP, errno.EISDIR):
+                    logger.debug(
+                        "Skipping optional source install lock file %s: %s", lock_path, exc
+                    )
+                else:
+                    raise EngineInstallError(
+                        f"Failed to acquire engine source install lock {lock_path}: {exc}",
+                        hint=(
+                            "Verify permissions and ensure the lock path is not a symlink "
+                            "or directory."
+                        ),
+                    ) from exc
+            finally:
+                os.close(dir_fd)
+                dir_fd = -1
 
-        try:
-            st = os.fstat(fd)
-        except OSError as exc:
-            raise EngineInstallError(
-                f"Failed to acquire engine source install lock {lock_path}: {exc}",
-                hint="Verify permissions and ensure the lock path is not a symlink.",
-            ) from exc
-        if not stat.S_ISREG(st.st_mode):
-            raise EngineInstallError(
-                f"Refusing non-regular engine source install lock file: {lock_path}",
-                hint="Remove the unexpected non-regular lock file and retry.",
-            )
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            if isinstance(exc, BlockingIOError) or exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+        if fd >= 0:
+            try:
+                st = os.fstat(fd)
+            except OSError as exc:
                 raise EngineInstallError(
-                    f"Another engine source install is already in progress ({lock_path})",
-                    hint="Wait for the concurrent 'simbox engine install --from-source' to finish "
-                    "and retry.",
+                    f"Failed to acquire engine source install lock {lock_path}: {exc}",
+                    hint="Verify permissions and ensure the lock path is not a symlink.",
                 ) from exc
-            raise EngineInstallError(
-                f"Failed to acquire engine source install lock {lock_path}: {exc}",
-                hint="Verify filesystem lock support and permissions.",
-            ) from exc
+            if not stat.S_ISREG(st.st_mode):
+                raise EngineInstallError(
+                    f"Refusing non-regular engine source install lock file: {lock_path}",
+                    hint="Remove the unexpected non-regular lock file and retry.",
+                )
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                if isinstance(exc, BlockingIOError) or exc.errno in (
+                    errno.EAGAIN,
+                    errno.EWOULDBLOCK,
+                ):
+                    raise EngineInstallError(
+                        f"Another engine source install is already in progress ({lock_path})",
+                        hint="Wait for the concurrent 'simbox engine install --from-source' "
+                        "to finish and retry.",
+                    ) from exc
+                raise EngineInstallError(
+                    f"Failed to acquire engine source install lock {lock_path}: {exc}",
+                    hint="Verify filesystem lock support and permissions.",
+                ) from exc
+            acquired = True
     except BaseException:
         if dir_fd >= 0:
             with contextlib.suppress(OSError):
@@ -1355,10 +1391,73 @@ def _source_install_lock(paths: SimboxPaths) -> Iterator[None]:
     try:
         yield
     finally:
-        with contextlib.suppress(OSError):
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        with contextlib.suppress(OSError):
-            os.close(fd)
+        if acquired:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+@contextlib.contextmanager
+def _source_install_locks(
+    paths: SimboxPaths,
+    lock_dirs: Sequence[Path] = (),
+) -> Iterator[None]:
+    """Acquire exclusive non-blocking locks on engine_dir and shared output dirs in sorted order."""
+    engine_dir = paths.engine_dir
+    try:
+        engine_key = (
+            str(engine_dir.absolute()) if engine_dir.is_symlink() else str(engine_dir.resolve())
+        )
+    except (OSError, RuntimeError, ValueError):
+        engine_key = str(engine_dir.absolute())
+
+    targets_by_key: dict[tuple[str, str], tuple[Path, str, bool, bool]] = {
+        (engine_key, _SOURCE_INSTALL_LOCK_NAME): (
+            engine_dir,
+            _SOURCE_INSTALL_LOCK_NAME,
+            True,
+            False,
+        ),
+    }
+
+    for extra_dir in lock_dirs:
+        try:
+            lock_root = extra_dir.resolve(strict=False)
+            lock_root.mkdir(parents=True, exist_ok=True)
+            resolved_extra = lock_root.resolve()
+        except (OSError, RuntimeError, ValueError) as exc:
+            logger.debug("Skipping unavailable source install lock root %s: %s", extra_dir, exc)
+            continue
+        extra_key = (str(resolved_extra), _SHARED_SOURCE_INSTALL_LOCK_NAME)
+        if extra_key not in targets_by_key:
+            targets_by_key[extra_key] = (
+                resolved_extra,
+                _SHARED_SOURCE_INSTALL_LOCK_NAME,
+                False,
+                True,
+            )
+
+    ordered_targets = sorted(targets_by_key.items(), key=lambda item: item[0])
+    with contextlib.ExitStack() as stack:
+        for _, (target_dir, lock_name, reject_dir_symlink, optional_dir) in ordered_targets:
+            stack.enter_context(
+                _acquire_dir_lock(
+                    target_dir,
+                    lock_name,
+                    reject_dir_symlink=reject_dir_symlink,
+                    optional_dir=optional_dir,
+                )
+            )
+        yield
+
+
+@contextlib.contextmanager
+def _source_install_lock(paths: SimboxPaths) -> Iterator[None]:
+    """Acquire an exclusive non-blocking lock serializing concurrent source installs."""
+    with _source_install_locks(paths):
+        yield
 
 
 def _read_repo_source_text(
@@ -1549,21 +1648,11 @@ def _resolve_source_installed_reims_ctl(env: Mapping[str, str], src_dir: Path) -
     return install_root / "bin" / "reims-ctl"
 
 
-def _resolve_source_installed_qemu_binary(
-    arch: str,
+def _resolve_source_installed_qemu_data_root(
     env: Mapping[str, str],
     src_dir: Path | None = None,
 ) -> Path | None:
-    """Locate the QEMU binary installed by scripts/install-ctl.sh for ``arch``.
-
-    Mirrors upstream ``scripts/install-ctl.sh``, which installs QEMU strictly under
-    ``$XDG_DATA_HOME/reims-ctl/qemu/current/bin`` when ``XDG_DATA_HOME`` is an
-    absolute path (starting with ``/``), otherwise
-    ``$HOME/.local/share/reims-ctl/qemu/current/bin``. Intentionally ignores
-    ``REIMS_CTL_DATA_DIR`` because ``scripts/install-ctl.sh`` never writes there.
-    """
-    binary_name = f"qemu-system-{arch}"
-
+    """Return the reims-ctl data root that scripts/install-ctl.sh installs QEMU into."""
     env_home = env.get("HOME")
     home_path: Path | None
     if env_home:
@@ -1587,8 +1676,28 @@ def _resolve_source_installed_qemu_binary(
 
     if xdg_base is None:
         return None
+    return xdg_base / "reims-ctl"
 
-    candidate = xdg_base / "reims-ctl" / "qemu" / "current" / "bin" / binary_name
+
+def _resolve_source_installed_qemu_binary(
+    arch: str,
+    env: Mapping[str, str],
+    src_dir: Path | None = None,
+) -> Path | None:
+    """Locate the QEMU binary installed by scripts/install-ctl.sh for ``arch``.
+
+    Mirrors upstream ``scripts/install-ctl.sh``, which installs QEMU strictly under
+    ``$XDG_DATA_HOME/reims-ctl/qemu/current/bin`` when ``XDG_DATA_HOME`` is an
+    absolute path (starting with ``/``), otherwise
+    ``$HOME/.local/share/reims-ctl/qemu/current/bin``. Intentionally ignores
+    ``REIMS_CTL_DATA_DIR`` because ``scripts/install-ctl.sh`` never writes there.
+    """
+    binary_name = f"qemu-system-{arch}"
+    data_root = _resolve_source_installed_qemu_data_root(env, src_dir)
+    if data_root is None:
+        return None
+
+    candidate = data_root / "qemu" / "current" / "bin" / binary_name
     try:
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return candidate
@@ -1666,7 +1775,7 @@ def get_engine_status(paths: SimboxPaths) -> EngineStatus:
     try:
         if paths.engine_current_link.exists():
             current_resolved = paths.engine_current_link.resolve()
-    except OSError:
+    except (OSError, RuntimeError):
         current_resolved = None
 
     engine_root: Path | None = None
@@ -1676,7 +1785,7 @@ def get_engine_status(paths: SimboxPaths) -> EngineStatus:
     else:
         try:
             reims_resolved = reims_ctl.resolve()
-        except OSError:
+        except (OSError, RuntimeError):
             reims_resolved = reims_ctl
         if current_resolved is not None and reims_resolved.is_relative_to(current_resolved):
             engine_root = current_resolved
@@ -2292,6 +2401,43 @@ def _run_checked(
     return proc
 
 
+def _check_source_dir_symlinks(paths: SimboxPaths, src_dir: Path) -> None:
+    """Reject symlinked source parent or checkout directories before/after locking."""
+    if (
+        src_dir.parent != paths.engine_dir
+        and os.path.lexists(src_dir.parent)
+        and src_dir.parent.is_symlink()
+    ):
+        raise EngineInstallError(
+            f"Refusing symlinked source parent directory: {src_dir.parent}",
+            hint="Remove the symlinked directory under SIMBOX_HOME/engine and retry.",
+        )
+    if os.path.lexists(src_dir) and src_dir.is_symlink():
+        raise EngineInstallError(
+            f"Refusing symlinked source checkout directory: {src_dir}",
+            hint="Remove the symlinked source checkout and retry.",
+        )
+
+
+def _is_path_within(candidate: Path, root: Path) -> bool:
+    """Return True if candidate is at or beneath root by normalized or resolved path."""
+    try:
+        norm_candidate = Path(os.path.normpath(candidate.absolute()))
+        norm_root = Path(os.path.normpath(root.absolute()))
+        if norm_candidate.is_relative_to(norm_root):
+            return True
+    except (OSError, ValueError):
+        pass
+    try:
+        resolved_candidate = candidate.resolve(strict=False)
+        resolved_root = root.resolve(strict=False)
+        if resolved_candidate.is_relative_to(resolved_root):
+            return True
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return False
+
+
 def install_engine_from_source(
     paths: SimboxPaths,
     ref: str = "master",
@@ -2338,22 +2484,34 @@ def install_engine_from_source(
         )
 
     cleanup_warnings: list[str] = []
-    with _source_install_lock(paths):
-        src_dir = paths.engine_source_dir
-        if (
-            src_dir.parent != paths.engine_dir
-            and os.path.lexists(src_dir.parent)
-            and src_dir.parent.is_symlink()
-        ):
-            raise EngineInstallError(
-                f"Refusing symlinked source parent directory: {src_dir.parent}",
-                hint="Remove the symlinked directory under SIMBOX_HOME/engine and retry.",
+    src_dir = paths.engine_source_dir
+    _check_source_dir_symlinks(paths, src_dir)
+    env = dict(os.environ)
+    env["REIMS_INSTALL_SKIP_HOST_CHECKS"] = "1"
+    resolved_cargo_root = _resolve_cargo_install_root(env, src_dir)
+    if not env.get("CARGO_INSTALL_ROOT") and resolved_cargo_root is not None:
+        env["CARGO_INSTALL_ROOT"] = str(resolved_cargo_root)
+    if native_cpu:
+        if "CARGO_ENCODED_RUSTFLAGS" in env:
+            env["CARGO_ENCODED_RUSTFLAGS"] = _append_native_encoded_rustflags(
+                env["CARGO_ENCODED_RUSTFLAGS"]
             )
-        if os.path.lexists(src_dir) and src_dir.is_symlink():
-            raise EngineInstallError(
-                f"Refusing symlinked source checkout directory: {src_dir}",
-                hint="Remove the symlinked source checkout and retry.",
-            )
+        else:
+            env["RUSTFLAGS"] = _append_native_rustflags(env.get("RUSTFLAGS"))
+    rust_native_cpu = _rust_env_targets_native_cpu(env)
+
+    qemu_data_root = _resolve_source_installed_qemu_data_root(env, src_dir)
+    shared_lock_dirs: list[Path] = []
+    src_has_git = (src_dir / ".git").exists()
+    for dest_root in (resolved_cargo_root, qemu_data_root):
+        if dest_root is None:
+            continue
+        inside_uncloned_src = not src_has_git and _is_path_within(dest_root, src_dir)
+        if not inside_uncloned_src:
+            shared_lock_dirs.append(dest_root)
+
+    with _source_install_locks(paths, shared_lock_dirs):
+        _check_source_dir_symlinks(paths, src_dir)
         if (src_dir / ".git").exists():
             _run_checked(
                 [
@@ -2425,7 +2583,9 @@ def install_engine_from_source(
         )
         want_disable_qom_cast_debug = optimize_tcg
         want_io_uring = (
-            optimize_tcg and platform.system() == "Linux" and _pkg_config_exists("liburing")
+            optimize_tcg
+            and platform.system() == "Linux"
+            and _pkg_config_exists("liburing", min_version=_MIN_LIBURING_VERSION)
         )
         host_ram_bytes = _detect_host_ram_bytes() if optimize_tcg else None
         want_tcg_tb_2g = (
@@ -2447,21 +2607,6 @@ def install_engine_from_source(
         io_uring_state: str | None = None
         qemu_native_march: bool | None = None
         host_key = _detect_install_ctl_host_key()
-
-        env = dict(os.environ)
-        env["REIMS_INSTALL_SKIP_HOST_CHECKS"] = "1"
-        if not env.get("CARGO_INSTALL_ROOT"):
-            resolved_cargo_root = _resolve_cargo_install_root(env, src_dir)
-            if resolved_cargo_root is not None:
-                env["CARGO_INSTALL_ROOT"] = str(resolved_cargo_root)
-        if native_cpu:
-            if "CARGO_ENCODED_RUSTFLAGS" in env:
-                env["CARGO_ENCODED_RUSTFLAGS"] = _append_native_encoded_rustflags(
-                    env["CARGO_ENCODED_RUSTFLAGS"]
-                )
-            else:
-                env["RUSTFLAGS"] = _append_native_rustflags(env.get("RUSTFLAGS"))
-        rust_native_cpu = _rust_env_targets_native_cpu(env)
 
         try:
             original_script, script_mode = _read_repo_source_text(install_script, src_dir)

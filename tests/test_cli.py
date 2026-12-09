@@ -1363,3 +1363,32 @@ class TestWave3CliCommands:
             opt_out = capsys.readouterr().out
             assert "[FAIL] btrfs_aux_compression  Failed to set btrfs" in opt_out
             assert "[DONE] vm_settings            Applied cpus=4" in opt_out
+
+    def test_invalid_reims_data_dir_emits_structured_json_errors(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        simbox_home = tmp_path / "simbox_bad_reims_cli"
+        bin_dir = simbox_home / "engine" / "current" / "bin"
+        bin_dir.mkdir(parents=True)
+        reims_ctl = bin_dir / "reims-ctl"
+        reims_ctl.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        reims_ctl.chmod(0o755)
+        monkeypatch.setenv("SIMBOX_HOME", str(simbox_home))
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", "~simbox_nonexistent_user_999999/data")
+
+        rc_create = main(["vm", "create", "macos26", "--profile", "macos26-x64", "--json"])
+        assert rc_create == 1
+        create_payload = json.loads(capsys.readouterr().out)
+        assert create_payload["ok"] is False
+        assert create_payload["type"] == "VmError"
+        assert "REIMS_CTL_DATA_DIR" in create_payload["error"]
+
+        rc_jit = main(["vm", "jit-stats", "macos26", "--json"])
+        assert rc_jit == 1
+        jit_payload = json.loads(capsys.readouterr().out)
+        assert jit_payload["ok"] is False
+        assert jit_payload["type"] == "QmpError"
+        assert "REIMS_CTL_DATA_DIR" in jit_payload["error"]

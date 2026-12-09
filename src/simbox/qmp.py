@@ -273,19 +273,22 @@ def discover_qmp_socket(
     clean_name = _validate_vm_name_for_qmp(vm_name)
 
     if vm_dir is not None:
-        resolved_vm_dir = _validate_raw_path(vm_dir, "vm_dir").expanduser()
-    else:
-        data_override = (
-            _validate_raw_path(reims_data_dir, "reims_data_dir").expanduser()
-            if reims_data_dir is not None
-            else None
-        )
-        cfg_override = (
-            _validate_raw_path(reims_config_dir, "reims_config_dir").expanduser()
-            if reims_config_dir is not None
-            else None
-        )
         try:
+            resolved_vm_dir = _validate_raw_path(vm_dir, "vm_dir").expanduser()
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise QmpError(f"Failed to resolve VM directory for {clean_name!r}: {exc}") from exc
+    else:
+        try:
+            data_override = (
+                _validate_raw_path(reims_data_dir, "reims_data_dir").expanduser()
+                if reims_data_dir is not None
+                else None
+            )
+            cfg_override = (
+                _validate_raw_path(reims_config_dir, "reims_config_dir").expanduser()
+                if reims_config_dir is not None
+                else None
+            )
             resolved_vm_dir = lookup_reims_vm_dir(
                 clean_name,
                 config_dir=cfg_override,

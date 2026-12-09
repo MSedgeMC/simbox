@@ -35,19 +35,11 @@ def _safe_home() -> Path | None:
         return None
 
 
-def _safe_xdg_data_home() -> Path | None:
-    """Return xdg_data_home(), or None if neither XDG_DATA_HOME nor HOME can be resolved."""
-    try:
-        return xdg_data_home()
-    except (RuntimeError, OSError):
-        return None
-
-
 def _safe_reims_data_dir() -> Path | None:
-    """Return reims_data_dir(), or None if neither override nor HOME can be resolved."""
+    """Return reims_data_dir(), or None if override is invalid or HOME cannot be resolved."""
     try:
         return reims_data_dir()
-    except (RuntimeError, OSError):
+    except (ValueError, RuntimeError, OSError):
         return None
 
 
@@ -85,8 +77,9 @@ def reims_data_dir() -> Path:
     env_dir = os.environ.get(REIMS_CTL_DATA_DIR_ENV, "").strip()
     if env_dir:
         expanded = _safe_expanduser(env_dir)
-        if expanded is not None:
-            return expanded
+        if expanded is None:
+            raise ValueError(f"Invalid {REIMS_CTL_DATA_DIR_ENV} override: {env_dir!r}")
+        return expanded
     return xdg_data_home() / "reims-ctl"
 
 
@@ -95,8 +88,9 @@ def reims_config_dir() -> Path:
     env_dir = os.environ.get(REIMS_CTL_CONFIG_DIR_ENV, "").strip()
     if env_dir:
         expanded = _safe_expanduser(env_dir)
-        if expanded is not None:
-            return expanded
+        if expanded is None:
+            raise ValueError(f"Invalid {REIMS_CTL_CONFIG_DIR_ENV} override: {env_dir!r}")
+        return expanded
     return xdg_config_home() / "reims-ctl"
 
 
@@ -154,7 +148,7 @@ def is_generic_system_root(root: Path) -> bool:
     """Return True for shared system/toolchain prefixes (/, /usr, /usr/local, ~/.cargo)."""
     try:
         resolved = root.resolve()
-    except OSError:
+    except (OSError, RuntimeError):
         resolved = root
     generic_roots = {
         Path("/"),
@@ -166,7 +160,7 @@ def is_generic_system_root(root: Path) -> bool:
         cargo_root = home / ".cargo"
         try:
             generic_roots.add(cargo_root.resolve())
-        except OSError:
+        except (OSError, RuntimeError):
             generic_roots.add(cargo_root)
     return resolved in generic_roots
 
@@ -310,11 +304,6 @@ def find_qemu_binary(arch: str, paths: SimboxPaths | None = None) -> Path | None
     if reims_qemu_current is not None:
         _append_unique(candidates, reims_qemu_current / "bin" / binary_name)
         _append_unique(candidates, reims_qemu_current / binary_name)
-    xdg_data = _safe_xdg_data_home()
-    if xdg_data is not None:
-        xdg_qemu_current = xdg_data / "reims-ctl" / "qemu" / "current"
-        _append_unique(candidates, xdg_qemu_current / "bin" / binary_name)
-        _append_unique(candidates, xdg_qemu_current / binary_name)
 
     # 4. System /opt/reims-vgpu/qemu/bin
     _append_unique(candidates, _OPT_REIMS_DIR / "qemu" / "bin" / binary_name)

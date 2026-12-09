@@ -736,7 +736,7 @@ def _classify_toml_table_header(body: str) -> tuple[bool, bool]:
         return True, False
     try:
         parsed = tomllib.loads(f"{body}\n")
-    except (tomllib.TOMLDecodeError, ValueError):
+    except (tomllib.TOMLDecodeError, ValueError, RecursionError):
         return False, False
     if not isinstance(parsed, dict) or len(parsed) != 1:
         return False, False
@@ -756,7 +756,13 @@ def update_vm_toml_cpu_flags(
         raw_bytes, toml_mode = _read_bounded_regular_bytes_with_mode(toml_path, _MAX_TOML_BYTES)
         raw_text = raw_bytes.decode("utf-8")
         doc = tomllib.loads(raw_text)
-    except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError, ValueError) as exc:
+    except (
+        OSError,
+        tomllib.TOMLDecodeError,
+        UnicodeDecodeError,
+        ValueError,
+        RecursionError,
+    ) as exc:
         raise VmError(f"Failed to read or parse {toml_path}: {exc}") from exc
 
     if doc.get("profile") != "q35-x86_64":
@@ -859,7 +865,7 @@ def update_vm_toml_cpu_flags(
     new_text = "".join(new_lines)
     try:
         reparsed = tomllib.loads(new_text)
-    except (tomllib.TOMLDecodeError, ValueError) as exc:
+    except (tomllib.TOMLDecodeError, ValueError, RecursionError) as exc:
         raise VmError(f"Refusing to write invalid TOML to {toml_path}: {exc}") from exc
 
     reparsed_q35 = reparsed.get("q35")
@@ -1156,7 +1162,13 @@ def optimize_vm(
     try:
         raw_toml = _read_bounded_regular_bytes(toml_path, _MAX_TOML_BYTES).decode("utf-8")
         doc = tomllib.loads(raw_toml)
-    except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError, ValueError) as exc:
+    except (
+        OSError,
+        tomllib.TOMLDecodeError,
+        UnicodeDecodeError,
+        ValueError,
+        RecursionError,
+    ) as exc:
         raise VmError(f"Failed to read or parse {toml_path}: {exc}") from exc
 
     profile = str(doc.get("profile") or "unknown")

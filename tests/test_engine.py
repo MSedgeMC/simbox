@@ -2866,10 +2866,10 @@ esac
         # SIMBOX_HOME_2 sharing ~/.cargo/bin/reims-ctl and symlinked qemu/current/bin/qemu-*
         paths_1 = SimboxPaths(home=tmp_path / "simbox_home_1")
         paths_2 = SimboxPaths(home=tmp_path / "simbox_home_2")
-        reims_data = tmp_path / "reims_multi_home"
-        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(reims_data))
-        monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg_data_multi"))
-        vm_dir = reims_data / "vms" / "macos27"
+        xdg_multi = tmp_path / "xdg_data_multi"
+        monkeypatch.delenv("REIMS_CTL_DATA_DIR", raising=False)
+        monkeypatch.setenv("XDG_DATA_HOME", str(xdg_multi))
+        vm_dir = xdg_multi / "reims-ctl" / "vms" / "macos27"
         vm_dir.mkdir(parents=True)
         (vm_dir / "vm.toml").write_text(
             'name = "macos27"\nprofile = "vmapple-arm64"\ncpus = 4\n[network]\nenabled = true\n',
@@ -3776,7 +3776,8 @@ esac
             st_tilde = install_engine_from_source(
                 paths_tilde, ref="master", disable_spice=False, optimize_tcg=False
             )
-        assert st_tilde.qemu_aarch64 == xdg_qemu
+        # Invalid explicit REIMS_CTL_DATA_DIR must NOT silently fall back to XDG_DATA_HOME
+        assert st_tilde.qemu_aarch64 is None
 
         # 3. _patch_install_ctl_disable_spice edge cases:
         #    (a) (--enable-spice --disable-spice) already disables SPICE -> clean no-op!
@@ -4217,10 +4218,11 @@ esac
         monkeypatch.chdir(cwd_trap)
         monkeypatch.setenv("REIMS_CTL_DATA_DIR", "~simbox_nonexistent_user_999999/data")
         monkeypatch.setenv("XDG_DATA_HOME", str(new_xdg_data))
-        assert (
-            find_qemu_binary("aarch64", SimboxPaths(home=tmp_path / "simbox_tilde_cwd"))
-            == new_qemu_arm
-        )
+        with pytest.raises(ValueError, match="REIMS_CTL_DATA_DIR"):
+            from simbox.paths import reims_data_dir
+
+            reims_data_dir()
+        assert find_qemu_binary("aarch64", SimboxPaths(home=tmp_path / "simbox_tilde_cwd")) is None
 
     def test_wave3_round4_extra_configure_scanner_tb_gate_and_relative_cargo_root(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -4449,3 +4451,473 @@ esac
             resolved_home_root
             == rel_work / "simbox_rel" / "engine" / "src" / "reims-vgpu" / "home_rel" / ".cargo"
         )
+
+    def test_wave3_round5_bash_separators_shared_locks_liburing_version_and_reims_data_override(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import contextlib
+        import fcntl
+
+        from simbox.engine import (
+            _hash_regular_file_sha256,
+            _scan_configure_block_spans,
+            _source_install_locks,
+        )
+        from simbox.paths import find_qemu_binary, reims_data_dir
+
+        # 1. Finding 6: _scan_configure_block_spans splits ONLY on exact Bash unquoted separators
+        #    (" ", "\t", "\n"), NOT Unicode whitespace like U+00A0 (non-breaking space).
+        nbsp_arg = "--with-pkgversion=custom\u00a0--disable-spice"
+        nbsp_script = (
+            "#!/bin/bash\n"
+            'case "$OS/$ARCH" in\n'
+            "  Linux/x86_64)\n"
+            f"    QEMU_CONFIGURE=(--enable-spice {nbsp_arg})\n"
+            "    ;;\n"
+            "esac\n"
+        )
+        spans = _scan_configure_block_spans(f"(--enable-spice {nbsp_arg})")
+        assert spans is not None
+        assert [val for _, _, val in spans] == ["--enable-spice", nbsp_arg]
+
+        patched_nbsp, changed_nbsp = _patch_install_ctl_disable_spice(
+            nbsp_script, host_key="Linux/x86_64"
+        )
+        assert changed_nbsp is True
+        assert f"--disable-spice --enable-spice-protocol {nbsp_arg}" in patched_nbsp
+        assert _patch_install_ctl_disable_spice(patched_nbsp, host_key="Linux/x86_64") == (
+            patched_nbsp,
+            False,
+        )
+
+        # 2. Finding 7: _source_install_locks locks engine_dir + shared Cargo root + shared XDG
+        #    QEMU data root in deterministic sorted order and holds all locks across both
+        #    scripts/install-ctl.sh AND SHA-256 hashing + source-manifest.json publication.
+        lock_root = tmp_path / "shared_locks_r5"
+        dir_z = lock_root / "z_cargo"
+        dir_a = lock_root / "a_xdg" / "reims-ctl"
+        paths_m = SimboxPaths(home=lock_root / "m_simbox")
+        paths_m.ensure_dirs()
+
+        acquired_order: list[Path] = []
+        real_acquire = __import__("simbox.engine", fromlist=["_acquire_dir_lock"])._acquire_dir_lock
+
+        @contextlib.contextmanager
+        def spy_acquire(lock_dir: Path, lock_name: str, **kwargs: object):  # type: ignore[no-untyped-def]
+            acquired_order.append(lock_dir.resolve())
+            with real_acquire(lock_dir, lock_name, **kwargs):
+                yield
+
+        with (
+            patch("simbox.engine._acquire_dir_lock", side_effect=spy_acquire),
+            _source_install_locks(paths_m, [dir_z, dir_a, dir_z]),
+        ):
+            pass
+
+        expected_sorted = sorted([paths_m.engine_dir.resolve(), dir_a.resolve(), dir_z.resolve()])
+        assert acquired_order == expected_sorted
+
+        # End-to-end install_engine_from_source holds shared Cargo + XDG locks across build,
+        # hashing, and manifest write so another SIMBOX_HOME cannot race on shared outputs.
+        paths_a = SimboxPaths(home=tmp_path / "simbox_lock_a")
+        paths_b = SimboxPaths(home=tmp_path / "simbox_lock_b")
+        fake_home = tmp_path / "home_r5"
+        shared_cargo = fake_home / ".cargo"
+        shared_xdg = tmp_path / "shared_xdg_r5"
+        monkeypatch.setenv("HOME", str(fake_home))
+        monkeypatch.setenv("CARGO_INSTALL_ROOT", str(shared_cargo))
+        monkeypatch.setenv("XDG_DATA_HOME", str(shared_xdg))
+        monkeypatch.delenv("REIMS_CTL_DATA_DIR", raising=False)
+
+        simple_script = (
+            "#!/bin/bash\n"
+            'case "$OS/$ARCH" in\n'
+            "  Linux/x86_64)\n"
+            "    QEMU_CONFIGURE=(--enable-kvm --enable-gnutls)\n"
+            "    ;;\n"
+            "esac\n"
+        )
+        for p in (paths_a, paths_b):
+            (p.engine_source_dir / ".git").mkdir(parents=True, exist_ok=True)
+            s_file = p.engine_source_dir / "scripts" / "install-ctl.sh"
+            s_file.parent.mkdir(parents=True, exist_ok=True)
+            s_file.write_text(simple_script, encoding="utf-8")
+
+        def _is_locked(lock_file: Path) -> bool:
+            assert lock_file.is_file()
+            fd = os.open(lock_file, os.O_RDWR)
+            try:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return True
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                return False
+            finally:
+                os.close(fd)
+
+        cargo_lock = shared_cargo / ".simbox-source-install.lock"
+        xdg_lock = shared_xdg / "reims-ctl" / ".simbox-source-install.lock"
+        phase_lock_states: dict[str, tuple[bool, bool]] = {}
+
+        def _make_exec(path: Path, content: str = "#!/bin/sh\nexit 0\n") -> Path:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+            path.chmod(0o755)
+            return path
+
+        def fake_locked_build(
+            cmd: list[str],
+            *,
+            cwd: Path | None = None,
+            env: dict[str, str] | None = None,
+            timeout: float = 300.0,
+        ) -> subprocess.CompletedProcess[str]:
+            if cmd[0].endswith("bash"):
+                phase_lock_states["build"] = (_is_locked(cargo_lock), _is_locked(xdg_lock))
+                # Concurrent install under DIFFERENT SIMBOX_HOME must fail fast!
+                with pytest.raises(EngineInstallError, match="already in progress"):
+                    install_engine_from_source(paths_b, ref="master", optimize_tcg=False)
+                _make_exec(shared_cargo / "bin" / "reims-ctl")
+                _make_exec(
+                    shared_xdg / "reims-ctl" / "qemu" / "current" / "bin" / "qemu-system-aarch64"
+                )
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        def spy_hash(path: Path, max_bytes: int = 512 * 1024 * 1024) -> str | None:
+            phase_lock_states["hash"] = (_is_locked(cargo_lock), _is_locked(xdg_lock))
+            return _hash_regular_file_sha256(path, max_bytes=max_bytes)
+
+        real_atomic_write_json = __import__(
+            "simbox.engine", fromlist=["atomic_write_json"]
+        ).atomic_write_json
+
+        def spy_write_json(path: Path, payload: object, **kwargs: object) -> None:
+            phase_lock_states["manifest"] = (_is_locked(cargo_lock), _is_locked(xdg_lock))
+            real_atomic_write_json(path, payload, **kwargs)
+
+        with (
+            patch("simbox.engine.platform.system", return_value="Linux"),
+            patch("simbox.engine.platform.machine", return_value="x86_64"),
+            patch("simbox.engine._ensure_free_disk_space"),
+            patch(
+                "simbox.engine.shutil.which",
+                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
+            ),
+            patch("simbox.engine._pkg_config_exists", return_value=False),
+            patch("simbox.engine._run_checked", side_effect=fake_locked_build),
+            patch("simbox.engine._hash_regular_file_sha256", side_effect=spy_hash),
+            patch("simbox.engine.atomic_write_json", side_effect=spy_write_json),
+        ):
+            install_engine_from_source(paths_a, ref="master", optimize_tcg=False)
+
+        assert phase_lock_states["build"] == (True, True)
+        assert phase_lock_states["hash"] == (True, True)
+        assert phase_lock_states["manifest"] == (True, True)
+        assert _is_locked(cargo_lock) is False
+        assert _is_locked(xdg_lock) is False
+
+        # 3. Finding 8: liburing probe passes --atleast-version=0.3; failure (< 0.3) leaves
+        #    --enable-linux-io-uring omitted and records io_uring_state == "auto".
+        assert _pkg_config_exists("liburing", min_version="--version") is False
+        assert _pkg_config_exists("liburing", min_version="0.3;bad") is False
+
+        seen_pkg_cmds: list[list[str]] = []
+
+        def fake_pkg_old_liburing(
+            cmd: list[str], **kwargs: object
+        ) -> subprocess.CompletedProcess[str]:
+            seen_pkg_cmds.append(list(cmd))
+            # Simulate liburing 0.2 failing --atleast-version=0.3
+            return subprocess.CompletedProcess(args=cmd, returncode=1, stdout="", stderr="")
+
+        with (
+            patch(
+                "simbox.engine.shutil.which",
+                side_effect=lambda name: (
+                    f"/usr/bin/{name}" if name in ("git", "bash", "pkg-config") else None
+                ),
+            ),
+            patch("simbox.engine.subprocess.run", side_effect=fake_pkg_old_liburing),
+        ):
+            assert _pkg_config_exists("liburing", min_version="0.3") is False
+        assert seen_pkg_cmds == [["/usr/bin/pkg-config", "--atleast-version=0.3", "--", "liburing"]]
+
+        seen_pkg_cmds.clear()
+        patched_scripts_seen: list[str] = []
+        paths_uring = SimboxPaths(home=tmp_path / "simbox_uring_r5")
+        (paths_uring.engine_source_dir / ".git").mkdir(parents=True, exist_ok=True)
+        uring_script = paths_uring.engine_source_dir / "scripts" / "install-ctl.sh"
+        uring_script.parent.mkdir(parents=True, exist_ok=True)
+        uring_script.write_text(simple_script, encoding="utf-8")
+
+        def capture_uring_build(
+            cmd: list[str],
+            *,
+            cwd: Path | None = None,
+            env: dict[str, str] | None = None,
+            timeout: float = 300.0,
+        ) -> subprocess.CompletedProcess[str]:
+            if cmd[0].endswith("bash"):
+                patched_scripts_seen.append(uring_script.read_text(encoding="utf-8"))
+                _make_exec(shared_cargo / "bin" / "reims-ctl")
+                _make_exec(
+                    shared_xdg / "reims-ctl" / "qemu" / "current" / "bin" / "qemu-system-aarch64"
+                )
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        with (
+            patch("simbox.engine.platform.system", return_value="Linux"),
+            patch("simbox.engine.platform.machine", return_value="x86_64"),
+            patch("simbox.engine._ensure_free_disk_space"),
+            patch(
+                "simbox.engine.shutil.which",
+                side_effect=lambda name: (
+                    f"/usr/bin/{name}" if name in ("git", "bash", "pkg-config") else None
+                ),
+            ),
+            patch("simbox.engine.subprocess.run", side_effect=fake_pkg_old_liburing),
+            patch("simbox.engine._run_checked", side_effect=capture_uring_build),
+        ):
+            st_old_uring = install_engine_from_source(
+                paths_uring, ref="master", disable_spice=False, optimize_tcg=True
+            )
+        assert seen_pkg_cmds == [["/usr/bin/pkg-config", "--atleast-version=0.3", "--", "liburing"]]
+        assert "--enable-linux-io-uring" not in patched_scripts_seen[0]
+        assert "--disable-qom-cast-debug" in patched_scripts_seen[0]
+        assert st_old_uring.io_uring_enabled is None
+        assert st_old_uring.io_uring_state == "auto"
+
+        # 4. Finding 9 & Finding 10: explicit REIMS_CTL_DATA_DIR (empty or invalid) MUST NOT
+        #    fall back to XDG_DATA_HOME/reims-ctl/qemu/current/bin/qemu-system-aarch64.
+        empty_reims_data = tmp_path / "empty_reims_data_r5"
+        empty_reims_data.mkdir()
+        xdg_with_qemu = tmp_path / "xdg_with_qemu_r5"
+        xdg_qemu_bin = _make_exec(
+            xdg_with_qemu / "reims-ctl" / "qemu" / "current" / "bin" / "qemu-system-aarch64"
+        )
+        isolated_paths = SimboxPaths(home=tmp_path / "simbox_isolated_r5")
+        monkeypatch.setenv("XDG_DATA_HOME", str(xdg_with_qemu))
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(empty_reims_data))
+        monkeypatch.delenv("REIMS_CTL_QEMU", raising=False)
+        with patch("simbox.paths.shutil.which", return_value=None):
+            assert find_qemu_binary("aarch64", isolated_paths) is None
+
+            # Invalid explicit override raises from reims_data_dir() and still returns None
+            monkeypatch.setenv("REIMS_CTL_DATA_DIR", "~simbox_nonexistent_user_999999/data")
+            with pytest.raises(ValueError, match="REIMS_CTL_DATA_DIR"):
+                reims_data_dir()
+            assert find_qemu_binary("aarch64", isolated_paths) is None
+
+            # Unsetting REIMS_CTL_DATA_DIR allows XDG_DATA_HOME discovery again
+            monkeypatch.delenv("REIMS_CTL_DATA_DIR", raising=False)
+            assert find_qemu_binary("aarch64", isolated_paths) == xdg_qemu_bin
+
+    def test_wave3_round5_review_locking_symlinks_flags_and_runtime_error_parity(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import contextlib
+        import fcntl
+
+        from simbox.engine import (
+            _SHARED_SOURCE_INSTALL_LOCK_NAME,
+            _SOURCE_INSTALL_LOCK_NAME,
+            _append_configure_flags,
+            _source_install_locks,
+        )
+
+        # 1. Finding #3: CARGO_INSTALL_ROOT == engine_dir acquires BOTH locks in sorted order
+        paths_same = SimboxPaths(home=tmp_path / "simbox_same_lock")
+        paths_same.ensure_dirs()
+        acquired_order: list[tuple[Path, str]] = []
+        real_acquire = __import__("simbox.engine", fromlist=["_acquire_dir_lock"])._acquire_dir_lock
+
+        @contextlib.contextmanager
+        def spy_acquire(
+            lock_dir: Path,
+            lock_name: str,
+            *,
+            reject_dir_symlink: bool = False,
+            optional_dir: bool = False,
+        ):
+            acquired_order.append((lock_dir.resolve(), lock_name))
+            with real_acquire(
+                lock_dir,
+                lock_name,
+                reject_dir_symlink=reject_dir_symlink,
+                optional_dir=optional_dir,
+            ):
+                yield
+
+        with (
+            patch("simbox.engine._acquire_dir_lock", side_effect=spy_acquire),
+            _source_install_locks(paths_same, [paths_same.engine_dir]),
+        ):
+            pass
+
+        resolved_eng = paths_same.engine_dir.resolve()
+        assert acquired_order == [
+            (resolved_eng, _SHARED_SOURCE_INSTALL_LOCK_NAME),
+            (resolved_eng, _SOURCE_INSTALL_LOCK_NAME),
+        ]
+
+        # Contending on .simbox-source-install.lock when CARGO_INSTALL_ROOT == engine_dir blocks
+        shared_lock_file = paths_same.engine_dir / _SHARED_SOURCE_INSTALL_LOCK_NAME
+        shared_lock_file.touch()
+        monkeypatch.setenv("CARGO_INSTALL_ROOT", str(paths_same.engine_dir))
+        monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg_same_lock"))
+        with shared_lock_file.open("r+b") as held_fh:
+            fcntl.flock(held_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                with (
+                    patch("simbox.engine._ensure_free_disk_space"),
+                    patch(
+                        "simbox.engine.shutil.which",
+                        side_effect=lambda name: (
+                            f"/usr/bin/{name}" if name in ("git", "bash") else None
+                        ),
+                    ),
+                    pytest.raises(
+                        EngineInstallError, match="Another engine source install is already"
+                    ),
+                ):
+                    install_engine_from_source(paths_same, ref="master", optimize_tcg=False)
+            finally:
+                fcntl.flock(held_fh.fileno(), fcntl.LOCK_UN)
+
+        # 2. Finding #4a: CARGO_INSTALL_ROOT="../shared_cargo" on an uncloned checkout is NOT
+        #    misclassified as inside src_dir (it IS locked, and src_dir is NOT created by mkdir).
+        paths_rel = SimboxPaths(home=tmp_path / "simbox_rel_cargo")
+        paths_rel.ensure_dirs()
+        rel_shared_cargo = paths_rel.engine_dir / "src" / "shared_cargo"
+        rel_shared_cargo.mkdir(parents=True)
+        rel_lock_file = rel_shared_cargo / _SHARED_SOURCE_INSTALL_LOCK_NAME
+        rel_lock_file.touch()
+        monkeypatch.setenv("CARGO_INSTALL_ROOT", "../shared_cargo")
+        monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg_rel_cargo"))
+        with rel_lock_file.open("r+b") as held_rel_fh:
+            fcntl.flock(held_rel_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                with (
+                    patch("simbox.engine._ensure_free_disk_space"),
+                    patch(
+                        "simbox.engine.shutil.which",
+                        side_effect=lambda name: (
+                            f"/usr/bin/{name}" if name in ("git", "bash") else None
+                        ),
+                    ),
+                    pytest.raises(
+                        EngineInstallError, match="Another engine source install is already"
+                    ),
+                ):
+                    install_engine_from_source(paths_rel, ref="master", optimize_tcg=False)
+            finally:
+                fcntl.flock(held_rel_fh.fileno(), fcntl.LOCK_UN)
+        assert not paths_rel.engine_source_dir.exists()
+
+        # 3. Finding #4b: symlinked src_dir is rejected BEFORE any extra_dir.mkdir runs
+        paths_sym_src = SimboxPaths(home=tmp_path / "simbox_sym_src")
+        paths_sym_src.ensure_dirs()
+        outside_target = tmp_path / "outside_src_target"
+        outside_target.mkdir()
+        paths_sym_src.engine_source_dir.parent.mkdir(parents=True, exist_ok=True)
+        paths_sym_src.engine_source_dir.symlink_to(outside_target)
+        never_created_cargo = tmp_path / "never_created_cargo_dir"
+        never_created_xdg = tmp_path / "never_created_xdg_dir"
+        monkeypatch.setenv("CARGO_INSTALL_ROOT", str(never_created_cargo))
+        monkeypatch.setenv("XDG_DATA_HOME", str(never_created_xdg))
+        with (
+            patch("simbox.engine._ensure_free_disk_space"),
+            patch(
+                "simbox.engine.shutil.which",
+                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
+            ),
+            pytest.raises(EngineInstallError, match="Refusing symlinked source checkout directory"),
+        ):
+            install_engine_from_source(paths_sym_src, ref="master", optimize_tcg=False)
+        assert not never_created_cargo.exists()
+        assert not never_created_xdg.exists()
+
+        # 4. Finding #4c: symlinked paths.home with uncloned src_dir recognizes resolved real path
+        #    inside uncloned src_dir so no lockfile is held under src_dir before _remove_path_force
+        real_home = tmp_path / "real_simbox_home_r5"
+        real_home.mkdir()
+        link_home = tmp_path / "link_simbox_home_r5"
+        link_home.symlink_to(real_home)
+        paths_link = SimboxPaths(home=link_home)
+        paths_link.ensure_dirs()
+        real_uncloned_src = real_home / "engine" / "src" / "reims-vgpu"
+        real_uncloned_src.mkdir(parents=True)
+        (real_uncloned_src / "stale.txt").write_text("stale", encoding="utf-8")
+        inside_real_cargo = real_uncloned_src / "cargo_sub"
+        xdg_link_test = tmp_path / "xdg_link_test"
+        monkeypatch.setenv("CARGO_INSTALL_ROOT", str(inside_real_cargo))
+        monkeypatch.setenv("XDG_DATA_HOME", str(xdg_link_test))
+
+        seen_lock_dirs: list[Path] = []
+        real_locks = _source_install_locks
+
+        @contextlib.contextmanager
+        def spy_locks(p: SimboxPaths, lock_dirs: tuple[Path, ...] | list[Path] = ()):
+            seen_lock_dirs.extend(lock_dirs)
+            with real_locks(p, lock_dirs):
+                yield
+
+        def abort_on_clone(
+            cmd: list[str],
+            *,
+            cwd: Path | None = None,
+            env: dict[str, str] | None = None,
+            timeout: float = 300.0,
+        ) -> subprocess.CompletedProcess[str]:
+            raise EngineInstallError("stop-after-cleanup")
+
+        with (
+            patch("simbox.engine._source_install_locks", side_effect=spy_locks),
+            patch("simbox.engine._ensure_free_disk_space"),
+            patch(
+                "simbox.engine.shutil.which",
+                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
+            ),
+            patch("simbox.engine._run_checked", side_effect=abort_on_clone),
+            pytest.raises(EngineInstallError, match="stop-after-cleanup"),
+        ):
+            install_engine_from_source(paths_link, ref="master", optimize_tcg=False)
+
+        assert inside_real_cargo not in seen_lock_dirs
+        assert (xdg_link_test / "reims-ctl") in seen_lock_dirs
+
+        # 5. Finding #5: directory at optional .simbox-source-install.lock fails closed (EISDIR)
+        eisdir_shared = tmp_path / "eisdir_shared_root"
+        (eisdir_shared / _SHARED_SOURCE_INSTALL_LOCK_NAME).mkdir(parents=True)
+        paths_eisdir = SimboxPaths(home=tmp_path / "simbox_eisdir")
+        paths_eisdir.ensure_dirs()
+        with (
+            pytest.raises(EngineInstallError, match="Failed to acquire engine source install lock"),
+            _source_install_locks(paths_eisdir, [eisdir_shared]),
+        ):
+            pass
+
+        # 6. Finding #7: _append_configure_flags uses .strip(" \t") so \u00a0 and \r are not
+        #    mistaken for blank indentation on the closing line
+        assert (
+            _append_configure_flags("(\n  --enable-kvm\n\u00a0)", ["--disable-qom-cast-debug"])
+            == "(\n  --enable-kvm\n\u00a0 --disable-qom-cast-debug)"
+        )
+        assert (
+            _append_configure_flags("(\n  --enable-kvm\n\r)", ["--disable-qom-cast-debug"])
+            == "(\n  --enable-kvm\n\r --disable-qom-cast-debug)"
+        )
+
+        # 7. Finding #9: get_engine_status handles RuntimeError from Path.resolve() cleanly
+        paths_rt = SimboxPaths(home=tmp_path / "simbox_rt_status")
+        ctl_rt = _make_exec(paths_rt.engine_current_link / "bin" / "reims-ctl")
+        with (
+            patch("simbox.engine.find_reims_ctl", return_value=ctl_rt),
+            patch("simbox.engine.find_qemu_binary", return_value=None),
+            patch("simbox.engine.find_engine_tool", return_value=None),
+            patch.object(Path, "resolve", side_effect=RuntimeError("Symlink loop")),
+        ):
+            st_rt = get_engine_status(paths_rt)
+        assert st_rt.installed is True
+        assert st_rt.reims_ctl == ctl_rt

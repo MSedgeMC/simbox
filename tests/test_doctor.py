@@ -511,7 +511,10 @@ class TestHostPerformanceChecks:
         from simbox.doctor import _check_vm_storage
 
         reims_data = tmp_path / "reims"
+        reims_cfg = tmp_path / "reims_cfg"
+        reims_cfg.mkdir(parents=True)
         monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(reims_data))
+        monkeypatch.setenv("REIMS_CTL_CONFIG_DIR", str(reims_cfg))
         mounts = tmp_path / "mounts"
         mounts.write_text(f"/dev/root {_mount_escape(tmp_path)} btrfs rw 0 0\n", encoding="utf-8")
         monkeypatch.setattr("simbox.doctor._PROC_MOUNTS", mounts)
@@ -519,17 +522,29 @@ class TestHostPerformanceChecks:
         # No VMs yet -> OK
         assert _check_vm_storage().severity is Severity.OK
 
-        # Create VM disk on btrfs without compression=none -> WARN
+        # Create unregistered VM disk on btrfs without compression=none -> WARN with manual hint
         vm_dir = reims_data / "vms" / "macos26"
         vm_dir.mkdir(parents=True)
         (vm_dir / "vm.toml").write_text('name = "macos26"\ndisk = "disk.qcow2"\n', encoding="utf-8")
         (vm_dir / "disk.qcow2").write_bytes(b"qcow2")
 
         with patch("simbox.doctor.detect_btrfs_nocomp", return_value=False):
+            res_unreg = _check_vm_storage()
+        assert res_unreg.severity is Severity.WARN
+        assert "macos26" in res_unreg.summary
+        assert "btrfs property set" in res_unreg.fix_hint
+        assert "simbox vm optimize macos26" not in res_unreg.fix_hint
+
+        # Once registered in vms.toml with a valid CLI name -> targeted optimize hint
+        (reims_cfg / "vms.toml").write_text(
+            f'[[vm]]\nname = "macos26"\ndir = {_toml_str(vm_dir)}\n',
+            encoding="utf-8",
+        )
+        with patch("simbox.doctor.detect_btrfs_nocomp", return_value=False):
             res_warn = _check_vm_storage()
         assert res_warn.severity is Severity.WARN
         assert "macos26" in res_warn.summary
-        assert "simbox vm optimize macos26" in res_warn.fix_hint
+        assert res_warn.fix_hint == "simbox vm optimize macos26"
 
         with patch("simbox.doctor.detect_btrfs_nocomp", return_value=True):
             res_ok = _check_vm_storage()
@@ -607,7 +622,8 @@ class TestHostPerformanceChecks:
         assert res.severity is Severity.WARN
         assert len(probed) == 2  # custom_vm + deduplicated std_vm only (symlinks/escapes skipped)
         assert "bad;name" in res.summary
-        assert "simbox vm optimize 'bad;name'" in res.fix_hint
+        assert "bad;name" not in res.fix_hint
+        assert "btrfs property set" in res.fix_hint
 
     def test_doctor_handles_non_utf8_sysfs_mounts_meminfo_and_vm_toml(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1400,8 +1416,13 @@ class TestArm64TcgDoctorCheck:
         assert res_huge.severity is Severity.WARN
         assert "network.enabled=false" in res_huge.summary
         assert "different-name (out-of-range vCPU count)" in res_huge.summary
-        assert f"{expected_ctl} set vm-reg-name --network true" in res_huge.fix_hint
-        assert "simbox vm optimize vm-reg-name --cpus 4" in res_huge.fix_hint
+        assert f"{expected_ctl} set" not in res_huge.fix_hint
+        assert (
+            "Fix invalid/missing fields and set [network] enabled = true in the VM's vm.toml"
+            in res_huge.fix_hint
+        )
+        assert "simbox vm optimize" not in res_huge.fix_hint
+        assert "Set cpus = 4 in the VM's vm.toml" in res_huge.fix_hint
 
         # Also verify run_doctor() succeeds cleanly on the same oversized cpus + disabled network.
         fake_kvm = tmp_path / "dev_kvm_huge"
@@ -1446,17 +1467,36 @@ class TestArm64TcgDoctorCheck:
         assert "network.enabled=false" in arm_chk.summary
         assert "out-of-range vCPU count" in arm_chk.summary
 
-        # 3. Non-positive cpus (0) also emits out-of-range warning.
-        (vm_dir / "vm.toml").write_text(
-            'name = "different-name"\nprofile = "vmapple-arm64"\ncpus = 0\n'
-            "[network]\nenabled = true\n",
-            encoding="utf-8",
-        )
-        with patch("simbox.doctor.platform.machine", return_value="x86_64"):
-            res_zero = _check_arm64_tcg(paths)
-        assert res_zero.severity is Severity.WARN
-        assert "different-name (out-of-range vCPU count)" in res_zero.summary
-        assert "simbox vm optimize vm-reg-name --cpus 4" in res_zero.fix_hint
+        # 3. Non-positive cpus (0 and -1) emit out-of-range warning with manual vm.toml hint
+        #    (reims-ctl set cannot deserialize invalid cpus: u32).
+        for bad_cpus in (0, -1):
+            (vm_dir / "vm.toml").write_text(
+                f'name = "different-name"\nprofile = "vmapple-arm64"\ncpus = {bad_cpus}\n'
+                "[network]\nenabled = true\n",
+                encoding="utf-8",
+            )
+            with patch("simbox.doctor.platform.machine", return_value="x86_64"):
+                res_bad_cpus = _check_arm64_tcg(paths)
+            assert res_bad_cpus.severity is Severity.WARN
+            assert "different-name (out-of-range vCPU count)" in res_bad_cpus.summary
+            assert "simbox vm optimize" not in res_bad_cpus.fix_hint
+            assert "Set cpus = 4 in the VM's vm.toml" in res_bad_cpus.fix_hint
+
+        # 4. cpus = 8 with malformed network table or network.enabled suppresses
+        #    `simbox vm optimize` (reims-ctl set fails to deserialize malformed [network]).
+        for bad_net_toml in (
+            'name = "different-name"\nprofile = "vmapple-arm64"\ncpus = 8\nnetwork = "bad"\n',
+            'name = "different-name"\nprofile = "vmapple-arm64"\ncpus = 8\n'
+            '[network]\nenabled = "yes"\n',
+        ):
+            (vm_dir / "vm.toml").write_text(bad_net_toml, encoding="utf-8")
+            with patch("simbox.doctor.platform.machine", return_value="x86_64"):
+                res_bad_net = _check_arm64_tcg(paths)
+            assert res_bad_net.severity is Severity.WARN
+            assert "cpus > 4 on different-name (8 vCPUs)" in res_bad_net.summary
+            assert "simbox vm optimize" not in res_bad_net.fix_hint
+            assert "Set [network] enabled = true in the VM's vm.toml" in res_bad_net.fix_hint
+            assert "Set cpus = 4 in the VM's vm.toml" in res_bad_net.fix_hint
 
     def test_check_arm64_tcg_validates_optimize_hint_sanitizes_reg_name_and_catches_resolve_loop(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1626,9 +1666,21 @@ class TestArm64TcgDoctorCheck:
         assert res_badnet.severity is Severity.WARN
         assert "malformed [network] table" in res_badnet.summary
 
-        # Valid omitted defaults: no cpus, no [network]
+        # Missing cpus MUST warn (reims-ctl VmConfig requires cpus with no default)
         (ctrl_vm / "vm.toml").write_text(
-            'name = "defaults-ok"\nprofile = "vmapple-arm64"\n',
+            'name = "missing-cpus"\nprofile = "vmapple-arm64"\n',
+            encoding="utf-8",
+        )
+        with patch("simbox.doctor.platform.machine", return_value="x86_64"):
+            res_missing_cpus = _check_arm64_tcg(paths)
+        assert res_missing_cpus.severity is Severity.WARN
+        assert "missing cpus setting on missing-cpus" in res_missing_cpus.summary
+        assert "healthy" not in res_missing_cpus.summary
+        assert "Set cpus = 4 in the VM's vm.toml" in res_missing_cpus.fix_hint
+
+        # Valid explicit cpus with omitted [network] table defaults to enabled -> healthy OK
+        (ctrl_vm / "vm.toml").write_text(
+            'name = "defaults-ok"\nprofile = "vmapple-arm64"\ncpus = 4\n',
             encoding="utf-8",
         )
         with patch("simbox.doctor.platform.machine", return_value="x86_64"):
@@ -1684,7 +1736,7 @@ class TestArm64TcgDoctorCheck:
         assert "tb-size=2048" not in res_unverified_tb.summary
 
         # 4. Failed ~nonexistent_user expansion in REIMS_CTL_CONFIG_DIR / REIMS_CTL_DATA_DIR
-        #    MUST fall back to XDG default and NEVER resolve relative to CWD!
+        #    MUST raise ValueError and NEVER read either CWD-relative OR default XDG paths!
         cwd_trap = tmp_path / "cwd_trap"
         cwd_trap.mkdir()
         bogus_cfg = cwd_trap / "~simbox_nonexistent_user_999999" / "config"
@@ -1708,14 +1760,28 @@ class TestArm64TcgDoctorCheck:
         )
         clean_xdg_cfg = tmp_path / "clean_xdg_cfg"
         clean_xdg_data = tmp_path / "clean_xdg_data"
+        # Also populate default XDG registry/data to verify invalid explicit overrides do NOT
+        # silently substitute XDG defaults.
+        (clean_xdg_cfg / "reims-ctl").mkdir(parents=True)
+        (clean_xdg_cfg / "reims-ctl" / "vms.toml").write_text(
+            f'[[vm]]\nname = "xdg-default-vm"\ndir = {_toml_str(bogus_vm)}\n',
+            encoding="utf-8",
+        )
+        (clean_xdg_data / "reims-ctl" / "vms" / "xdg-data-vm").mkdir(parents=True)
+        (clean_xdg_data / "reims-ctl" / "vms" / "xdg-data-vm" / "vm.toml").write_text(
+            'name = "xdg-data-vm"\nprofile = "vmapple-arm64"\ncpus = 8\n',
+            encoding="utf-8",
+        )
         monkeypatch.chdir(cwd_trap)
         monkeypatch.setenv("XDG_CONFIG_HOME", str(clean_xdg_cfg))
         monkeypatch.setenv("XDG_DATA_HOME", str(clean_xdg_data))
         monkeypatch.setenv("REIMS_CTL_CONFIG_DIR", "~simbox_nonexistent_user_999999/config")
         monkeypatch.setenv("REIMS_CTL_DATA_DIR", "~simbox_nonexistent_user_999999/data")
 
-        assert reims_config_dir() == clean_xdg_cfg / "reims-ctl"
-        assert reims_data_dir() == clean_xdg_data / "reims-ctl"
+        with pytest.raises(ValueError, match="REIMS_CTL_CONFIG_DIR"):
+            reims_config_dir()
+        with pytest.raises(ValueError, match="REIMS_CTL_DATA_DIR"):
+            reims_data_dir()
         with patch("simbox.doctor.platform.machine", return_value="x86_64"):
             res_no_cwd = _check_arm64_tcg(paths)
         assert res_no_cwd.severity is Severity.OK
@@ -1812,12 +1878,15 @@ class TestArm64TcgDoctorCheck:
         assert "malformed network.enabled setting on broken-en" in res_mixed.summary
         import shlex
 
-        hints = [h.strip() for h in res_mixed.fix_hint.split(";")]
-        assert len(hints) == len(set(hints))
-        assert f"{shlex.quote(str(ctl_bin))} set broken-ok --network true" in res_mixed.fix_hint
-        assert "Set [network] enabled = true in the VM's vm.toml" in res_mixed.fix_hint
-        assert "simbox vm optimize broken-ok --cpus 4" in res_mixed.fix_hint
-        assert "Set cpus = 4 in the VM's vm.toml" in res_mixed.fix_hint
+        expected_mixed_hints = [
+            f"{shlex.quote(str(ctl_bin))} set broken-ok --network true",
+            "Set [network] enabled = true in the VM's vm.toml",
+            "simbox vm optimize broken-ok --cpus 4",
+            "Set cpus = 4 in the VM's vm.toml",
+        ]
+        assert res_mixed.fix_hint == "; ".join(expected_mixed_hints)
+        for expected_hint in expected_mixed_hints:
+            assert res_mixed.fix_hint.count(expected_hint) == 1
 
         # Unregistered broken VMs sharing generic hints deduplicate cleanly.
         (reims_cfg / "vms.toml").write_text("", encoding="utf-8")
@@ -1835,9 +1904,13 @@ class TestArm64TcgDoctorCheck:
         with patch("simbox.doctor.platform.machine", return_value="x86_64"):
             res_dedup = _check_arm64_tcg(paths)
         assert res_dedup.severity is Severity.WARN
-        dedup_hints = [h.strip() for h in res_dedup.fix_hint.split(";")]
-        assert dedup_hints.count("Set [network] enabled = true in the VM's vm.toml") == 1
-        assert dedup_hints.count("Set cpus = 4 in the VM's vm.toml") == 1
+        expected_dedup_hints = [
+            "Set [network] enabled = true in the VM's vm.toml",
+            "Set cpus = 4 in the VM's vm.toml",
+        ]
+        assert res_dedup.fix_hint == "; ".join(expected_dedup_hints)
+        for expected_hint in expected_dedup_hints:
+            assert res_dedup.fix_hint.count(expected_hint) == 1
 
         # 3. REIMS_CTL_CONFIG_DIR=~missing with unset XDG_CONFIG_HOME/XDG_DATA_HOME/HOME and
         #    Path.home() raising RuntimeError must NOT crash doctor.
@@ -1855,3 +1928,207 @@ class TestArm64TcgDoctorCheck:
             res_storage_no_home = _check_vm_storage()
         assert res_no_home.severity is Severity.OK
         assert res_storage_no_home.severity is Severity.OK
+
+    def test_wave3_round5_recursion_storage_reg_name_missing_cpus_invalid_net_and_runtime_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import shlex
+
+        from simbox.doctor import _check_arm64_tcg, _check_vm_storage, _collect_reims_vm_dirs
+        from simbox.errors import VmError
+        from simbox.optimize import _classify_toml_table_header, update_vm_toml_cpu_flags
+        from simbox.paths import is_generic_system_root
+
+        paths = SimboxPaths(home=tmp_path / "simbox_r5")
+        reims_data = tmp_path / "reims_r5_data"
+        reims_cfg = tmp_path / "reims_r5_cfg"
+        reims_cfg.mkdir(parents=True)
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(reims_data))
+        monkeypatch.setenv("REIMS_CTL_CONFIG_DIR", str(reims_cfg))
+
+        # 1. Finding 1: RecursionError from deeply nested TOML in vms.toml and vm.toml is caught;
+        #    healthy sibling VMs are still discovered and reported, and optimize.py handles it too.
+        deeply_nested_toml = "a = " + ("[" * 2000) + ("]" * 2000) + "\n"
+        (reims_cfg / "vms.toml").write_text(deeply_nested_toml, encoding="utf-8")
+
+        broken_nested_vm = reims_data / "vms" / "nested_broken"
+        broken_nested_vm.mkdir(parents=True)
+        (broken_nested_vm / "disk.img").write_bytes(b"raw")
+        (broken_nested_vm / "vm.toml").write_text(deeply_nested_toml, encoding="utf-8")
+
+        healthy_sibling = reims_data / "vms" / "healthy_sibling"
+        healthy_sibling.mkdir(parents=True)
+        (healthy_sibling / "disk.img").write_bytes(b"raw")
+        (healthy_sibling / "vm.toml").write_text(
+            'name = "healthy-sibling"\nprofile = "vmapple-arm64"\ncpus = 4\n'
+            'disk = "disk.img"\n[network]\nenabled = true\n',
+            encoding="utf-8",
+        )
+
+        collected = _collect_reims_vm_dirs()
+        collected_dirs = [p for p, _ in collected]
+        assert healthy_sibling.resolve() in collected_dirs
+
+        mounts = tmp_path / "mounts_r5"
+        mounts.write_text(
+            f"/dev/nvme0n1p2 {_mount_escape(tmp_path)} btrfs rw 0 0\n", encoding="utf-8"
+        )
+        monkeypatch.setattr("simbox.doctor._PROC_MOUNTS", mounts)
+        with patch("simbox.doctor.detect_btrfs_nocomp", return_value=True):
+            res_storage_rec = _check_vm_storage()
+        assert res_storage_rec.severity is Severity.OK
+        assert "All 1 btrfs VM disk(s) have compression=none" in res_storage_rec.summary
+
+        with patch("simbox.doctor.platform.machine", return_value="x86_64"):
+            res_arm_rec = _check_arm64_tcg(paths)
+        assert res_arm_rec.severity is Severity.OK
+        assert "1 arm64 vmapple VM(s) healthy" in res_arm_rec.summary
+
+        # optimize.py parity for RecursionError (single-bracket deep dotted header enters tomllib)
+        assert _classify_toml_table_header("[" + "a." * 2000 + "b]") == (False, False)
+        with pytest.raises(VmError, match="Failed to read or parse"):
+            update_vm_toml_cpu_flags(broken_nested_vm, ["+fsrm"])
+
+        # 2. Finding 2: _check_vm_storage uses vm.toml display name in summary/detail,
+        #    validated unchanged reg_name in `simbox vm optimize`, and manual guidance otherwise.
+        (broken_nested_vm / "vm.toml").unlink()
+        (healthy_sibling / "vm.toml").unlink()
+
+        alias_vm = tmp_path / "alias_vm_dir"
+        alias_vm.mkdir()
+        (alias_vm / "disk.img").write_bytes(b"raw")
+        (alias_vm / "vm.toml").write_text(
+            'name = "vm-b"\nprofile = "vmapple-arm64"\ncpus = 4\ndisk = "disk.img"\n',
+            encoding="utf-8",
+        )
+        (reims_cfg / "vms.toml").write_text(
+            f'[[vm]]\nname = "vm-a"\ndir = {_toml_str(alias_vm)}\n',
+            encoding="utf-8",
+        )
+        with patch("simbox.doctor.detect_btrfs_nocomp", return_value=False):
+            res_alias_opt = _check_vm_storage()
+        assert res_alias_opt.severity is Severity.WARN
+        assert "vm-b" in res_alias_opt.summary
+        assert res_alias_opt.fix_hint == "simbox vm optimize vm-a"
+        assert "vm-b" not in res_alias_opt.fix_hint
+
+        with patch("simbox.doctor.detect_btrfs_nocomp", return_value=None):
+            res_alias_unv = _check_vm_storage()
+        assert res_alias_unv.severity is Severity.WARN
+        assert "vm-b" in res_alias_unv.detail
+        assert res_alias_unv.fix_hint == "simbox vm optimize vm-a"
+        assert "vm-b" not in res_alias_unv.fix_hint
+
+        # Invalid/spaced/missing reg_name falls back to manual guidance (never targets vm-b)
+        for bad_reg in ('"-bad-reg"', '" vm-a "', '""'):
+            (reims_cfg / "vms.toml").write_text(
+                f"[[vm]]\nname = {bad_reg}\ndir = {_toml_str(alias_vm)}\n",
+                encoding="utf-8",
+            )
+            with patch("simbox.doctor.detect_btrfs_nocomp", return_value=False):
+                res_bad_reg = _check_vm_storage()
+            assert res_bad_reg.severity is Severity.WARN
+            assert "vm-b" in res_bad_reg.summary
+            assert "simbox vm optimize vm-b" not in res_bad_reg.fix_hint
+            assert "simbox vm optimize vm-a" not in res_bad_reg.fix_hint
+            assert "btrfs property set" in res_bad_reg.fix_hint
+
+        # 3. Finding 3 & Finding 4: Missing/invalid/malformed cpus + network.enabled=false MUST NOT
+        #    emit `reims-ctl set`, while valid cpus=8 + network.enabled=false keeps `reims-ctl set`.
+        fake_home = tmp_path / "home_r5"
+        monkeypatch.setenv("HOME", str(fake_home))
+        ctl_bin = fake_home / ".cargo" / "bin" / "reims-ctl"
+        ctl_bin.parent.mkdir(parents=True, exist_ok=True)
+        ctl_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        ctl_bin.chmod(0o755)
+
+        (reims_cfg / "vms.toml").write_text(
+            f'[[vm]]\nname = "vm-a"\ndir = {_toml_str(alias_vm)}\n',
+            encoding="utf-8",
+        )
+        expected_ctl = shlex.quote(str(ctl_bin))
+
+        for bad_cpus_toml in (
+            "cpus = -1\n",
+            "cpus = 0\n",
+            "cpus = true\n",
+            'cpus = "4"\n',
+            "",
+        ):
+            (alias_vm / "vm.toml").write_text(
+                f'name = "vm-b"\nprofile = "vmapple-arm64"\n{bad_cpus_toml}'
+                "[network]\nenabled = false\n",
+                encoding="utf-8",
+            )
+            with patch("simbox.doctor.platform.machine", return_value="x86_64"):
+                res_bad_net = _check_arm64_tcg(paths)
+            assert res_bad_net.severity is Severity.WARN
+            assert "network.enabled=false on vm-b" in res_bad_net.summary
+            assert f"{expected_ctl} set" not in res_bad_net.fix_hint
+            assert (
+                "Fix invalid/missing fields and set [network] enabled = true in the VM's vm.toml"
+                in res_bad_net.fix_hint
+            )
+
+        # Valid cpus=8 + network.enabled=false preserves `reims-ctl set vm-a --network true`
+        (alias_vm / "vm.toml").write_text(
+            'name = "vm-b"\nprofile = "vmapple-arm64"\ncpus = 8\n[network]\nenabled = false\n',
+            encoding="utf-8",
+        )
+        with patch("simbox.doctor.platform.machine", return_value="x86_64"):
+            res_high_net = _check_arm64_tcg(paths)
+        assert res_high_net.severity is Severity.WARN
+        assert f"{expected_ctl} set vm-a --network true" in res_high_net.fix_hint
+        assert "simbox vm optimize vm-a --cpus 4" in res_high_net.fix_hint
+
+        # 4. Finding 5: RuntimeError at get_engine_status in run_doctor() and in
+        #    is_generic_system_root() is handled cleanly without retrying discovery.
+        with patch.object(Path, "resolve", side_effect=RuntimeError("Symlink loop")):
+            assert is_generic_system_root(tmp_path / "loop_root") is False
+
+        fake_kvm = tmp_path / "dev_kvm_r5"
+        fake_udmabuf = tmp_path / "dev_udmabuf_r5"
+        fake_meminfo = tmp_path / "proc_meminfo_r5"
+        fake_kvm.write_text("", encoding="utf-8")
+        fake_udmabuf.write_text("", encoding="utf-8")
+        fake_meminfo.write_text(
+            "MemTotal:       16777216 kB\nSwapTotal:       8388608 kB\n", encoding="utf-8"
+        )
+        monkeypatch.setattr("simbox.doctor._DEV_KVM", fake_kvm)
+        monkeypatch.setattr("simbox.doctor._DEV_UDMABUF", fake_udmabuf)
+        monkeypatch.setattr("simbox.doctor._PROC_MEMINFO", fake_meminfo)
+        disk_ok = type("Usage", (), {"total": 500 * 1024**3, "used": 0, "free": 250 * 1024**3})()
+
+        with (
+            patch("simbox.doctor.platform.release", return_value="7.2.15-4-omarchy"),
+            patch("simbox.doctor.platform.machine", return_value="x86_64"),
+            patch("simbox.doctor.os.cpu_count", return_value=8),
+            patch("simbox.doctor.shutil.disk_usage", return_value=disk_ok),
+            patch(
+                "simbox.doctor._check_vulkan",
+                return_value=(
+                    CheckResult(name="vulkan", severity=Severity.OK, summary="mocked vulkan ok"),
+                    ({"id": "GPU0", "device_name": "Mock GPU"},),
+                ),
+            ),
+            patch(
+                "simbox.doctor._check_host_libs",
+                return_value=CheckResult(
+                    name="shared_libs", severity=Severity.OK, summary="mocked libs ok"
+                ),
+            ),
+            patch("simbox.doctor.get_engine_status", side_effect=RuntimeError("Symlink loop")),
+            patch("simbox.doctor.find_reims_ctl") as mock_find_ctl,
+            patch("simbox.doctor.find_qemu_binary") as mock_find_qemu,
+            patch("simbox.doctor.find_engine_tool") as mock_find_tool,
+        ):
+            report_rt = run_doctor(paths)
+
+        mock_find_ctl.assert_not_called()
+        mock_find_qemu.assert_not_called()
+        mock_find_tool.assert_not_called()
+        eng_chk = next(c for c in report_rt.checks if c.name == "engine")
+        assert eng_chk.severity is Severity.WARN
+        arm_chk = next(c for c in report_rt.checks if c.name == "arm64_tcg")
+        assert arm_chk.severity is Severity.WARN
+        assert "reims-ctl set" not in arm_chk.fix_hint

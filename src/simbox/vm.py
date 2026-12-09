@@ -600,13 +600,13 @@ def build_create_argv(
 
 
 def _ensure_free_disk_space(target_dir: Path, min_free_gb: int) -> None:
-    probe = target_dir.expanduser()
-    while not probe.exists() and probe != probe.parent:
-        probe = probe.parent
     try:
+        probe = target_dir.expanduser()
+        while not probe.exists() and probe != probe.parent:
+            probe = probe.parent
         usage = shutil.disk_usage(probe)
-    except OSError as exc:
-        raise VmError(f"Unable to check free disk space at {probe}: {exc}") from exc
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise VmError(f"Unable to check free disk space at {target_dir}: {exc}") from exc
 
     required_bytes = min_free_gb * _BYTES_PER_GIB
     if usage.free < required_bytes:
@@ -840,7 +840,14 @@ class VmManager:
             profile.ssh_port if ssh_port is None else _validate_port(ssh_port, "ssh_port")
         )
         reims_ctl = self._require_reims_ctl()
-        _ensure_free_disk_space(self.reims_data_dir(), profile.min_free_gb)
+        try:
+            data_dir = self.reims_data_dir()
+        except (ValueError, RuntimeError, OSError) as exc:
+            raise VmError(
+                f"Failed to resolve reims-ctl data directory: {exc}",
+                hint="Check REIMS_CTL_DATA_DIR, XDG_DATA_HOME, and HOME environment variables.",
+            ) from exc
+        _ensure_free_disk_space(data_dir, profile.min_free_gb)
 
         argv = build_create_argv(
             reims_ctl,
@@ -1049,7 +1056,7 @@ class VmManager:
         try:
             raw_bytes = _read_bounded_regular_bytes(toml_path, _MAX_TOML_BYTES)
             parsed = tomllib.loads(raw_bytes.decode("utf-8"))
-        except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError, ValueError):
+        except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError, ValueError, RecursionError):
             return VmTomlSshResolution(port=None)
 
         network = parsed.get("network")
@@ -1101,10 +1108,21 @@ class VmManager:
         timeout: float = DEFAULT_QMP_TIMEOUT,
     ) -> Iterator[QmpClient]:
         clean_name = validate_vm_name(name)
+        try:
+            data_dir = self.reims_data_dir()
+            config_dir = self.reims_config_dir()
+        except (ValueError, RuntimeError, OSError) as exc:
+            raise QmpError(
+                f"Failed to resolve reims-ctl directories for {clean_name!r}: {exc}",
+                hint=(
+                    "Check REIMS_CTL_DATA_DIR, REIMS_CTL_CONFIG_DIR, XDG_DATA_HOME, "
+                    "XDG_CONFIG_HOME, and HOME environment variables."
+                ),
+            ) from exc
         sock_path = discover_qmp_socket(
             clean_name,
-            self.reims_data_dir(),
-            reims_config_dir=self.reims_config_dir(),
+            data_dir,
+            reims_config_dir=config_dir,
         )
         with QmpClient(sock_path, timeout=timeout) as qmp:
             yield qmp

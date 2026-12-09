@@ -737,7 +737,7 @@ def _check_engine(
                 tool: find_engine_tool(tool, paths)
                 for tool in ("reims-vgpu-compile", "reims-restore", "reims-util")
             }
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, RuntimeError) as exc:
             return CheckResult(
                 name="engine",
                 severity=Severity.WARN,
@@ -925,7 +925,7 @@ def _collect_reims_vm_dirs() -> list[tuple[Path, str | None]]:
 
     try:
         registry_path: Path | None = reims_config_dir() / "vms.toml"
-    except (RuntimeError, OSError):
+    except (ValueError, RuntimeError, OSError):
         registry_path = None
     if registry_path is not None:
         try:
@@ -943,10 +943,16 @@ def _collect_reims_vm_dirs() -> list[tuple[Path, str | None]]:
                         continue
                     raw_name = item.get("name")
                     reg_name = (
-                        raw_name.strip()
+                        raw_name
                         if isinstance(raw_name, str)
                         and raw_name.strip()
-                        and not any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_name)
+                        and not any(
+                            ord(ch) < 0x20
+                            or ord(ch) == 0x7F
+                            or 0x80 <= ord(ch) <= 0x9F
+                            or ord(ch) in (0x2028, 0x2029)
+                            for ch in raw_name
+                        )
                         else None
                     )
                     try:
@@ -954,7 +960,7 @@ def _collect_reims_vm_dirs() -> list[tuple[Path, str | None]]:
                     except (RuntimeError, ValueError, OSError):
                         continue
                     candidates.append((expanded_dir, reg_name))
-        except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError, ValueError):
+        except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError, ValueError, RecursionError):
             pass
 
     try:
@@ -962,7 +968,7 @@ def _collect_reims_vm_dirs() -> list[tuple[Path, str | None]]:
         if vms_root.is_dir():
             for entry in sorted(vms_root.iterdir()):
                 candidates.append((entry, None))
-    except (RuntimeError, OSError):
+    except (ValueError, RuntimeError, OSError):
         pass
 
     deduped: list[tuple[Path, str | None]] = []
@@ -1002,8 +1008,8 @@ def _check_vm_storage() -> CheckResult:
             summary="Mount table unavailable; skipped btrfs VM disk compression check",
         )
 
-    unoptimized: list[str] = []
-    unverified_btrfs: list[str] = []
+    unoptimized: list[tuple[str, str | None]] = []
+    unverified_btrfs: list[tuple[str, str | None]] = []
     confirmed_nocomp = 0
 
     for entry, reg_name in vm_dirs:
@@ -1011,7 +1017,7 @@ def _check_vm_storage() -> CheckResult:
         try:
             raw_toml = _read_bounded_regular_bytes(vm_toml, _MAX_TOML_BYTES)
             doc = tomllib.loads(raw_toml.decode("utf-8"))
-        except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError, ValueError):
+        except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError, ValueError, RecursionError):
             continue
 
         raw_disk = doc.get("disk")
@@ -1052,21 +1058,29 @@ def _check_vm_storage() -> CheckResult:
                 fallback_label,
             )
             if nocomp is False:
-                unoptimized.append(vm_label)
+                unoptimized.append((vm_label, reg_name))
             else:
-                unverified_btrfs.append(vm_label)
+                unverified_btrfs.append((vm_label, reg_name))
 
     if unoptimized:
-        names_str = ", ".join(unoptimized)
+        names_str = ", ".join(label for label, _ in unoptimized)
         detail = (
             "Transparent btrfs compression adds CPU overhead and extent fragmentation to "
             "VM disk images while CoW reflinks remain intact with compression=none."
         )
         if unverified_btrfs:
-            unverified_str = ", ".join(unverified_btrfs)
+            unverified_str = ", ".join(label for label, _ in unverified_btrfs)
             detail += (
                 f" Additionally, compression flags could not be verified on "
                 f"{len(unverified_btrfs)} btrfs VM disk(s): {unverified_str}."
+            )
+        target_opt_name = _valid_optimize_vm_name(unoptimized[0][1])
+        if target_opt_name is not None:
+            fix_hint = f"simbox vm optimize {shlex.quote(target_opt_name)}"
+        else:
+            fix_hint = (
+                "Run 'simbox vm optimize <registered-vm-name>' or "
+                "'btrfs property set -- <disk-image> compression none'"
             )
         return CheckResult(
             name="vm_storage",
@@ -1075,11 +1089,11 @@ def _check_vm_storage() -> CheckResult:
                 f"btrfs compression still enabled on {len(unoptimized)} VM disk(s): {names_str}"
             ),
             detail=detail,
-            fix_hint=f"simbox vm optimize {shlex.quote(unoptimized[0])}",
+            fix_hint=fix_hint,
         )
 
     if unverified_btrfs:
-        unverified_str = ", ".join(unverified_btrfs)
+        unverified_str = ", ".join(label for label, _ in unverified_btrfs)
         if confirmed_nocomp > 0:
             summary = (
                 f"Confirmed compression=none on {confirmed_nocomp} btrfs VM disk(s); "
@@ -1089,6 +1103,14 @@ def _check_vm_storage() -> CheckResult:
             summary = (
                 f"Could not verify btrfs compression flags on {len(unverified_btrfs)} VM disk(s)"
             )
+        target_unverified_name = _valid_optimize_vm_name(unverified_btrfs[0][1])
+        if target_unverified_name is not None:
+            unverified_hint = f"simbox vm optimize {shlex.quote(target_unverified_name)}"
+        else:
+            unverified_hint = (
+                "Check disk permissions or run 'simbox vm optimize <registered-vm-name>' "
+                "/ 'btrfs property set -- <disk-image> compression none'"
+            )
         return CheckResult(
             name="vm_storage",
             severity=Severity.WARN,
@@ -1097,7 +1119,7 @@ def _check_vm_storage() -> CheckResult:
                 f"Unable to read btrfs inode compression flags for: {unverified_str}. "
                 "Check disk file permissions or kernel FS_IOC_GETFLAGS support."
             ),
-            fix_hint=f"simbox vm optimize {shlex.quote(unverified_btrfs[0])}",
+            fix_hint=unverified_hint,
         )
 
     if confirmed_nocomp > 0:
@@ -1185,7 +1207,7 @@ def _check_arm64_tcg(
         try:
             raw_toml = _read_bounded_regular_bytes(vm_toml, _MAX_TOML_BYTES)
             doc = tomllib.loads(raw_toml.decode("utf-8"))
-        except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError, ValueError):
+        except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError, ValueError, RecursionError):
             continue
         if doc.get("profile") != "vmapple-arm64":
             continue
@@ -1217,31 +1239,45 @@ def _check_arm64_tcg(
         else None
     )
 
-    net_disabled_vms: list[tuple[str, str | None]] = []
+    net_disabled_vms: list[tuple[str, str | None, bool]] = []
     malformed_net_table_vms: list[tuple[str, str | None]] = []
     malformed_net_enabled_vms: list[tuple[str, str | None]] = []
-    high_cpu_vms: list[tuple[str, str | None, int]] = []
+    high_cpu_vms: list[tuple[str, str | None, int, bool]] = []
     out_of_range_cpu_vms: list[tuple[str, str | None]] = []
     malformed_cpu_vms: list[tuple[str, str | None]] = []
+    missing_cpu_vms: list[tuple[str, str | None]] = []
     for vm_label, reg_name, doc in arm64_vms:
-        if "network" in doc:
-            net_tbl = doc["network"]
-            if not isinstance(net_tbl, dict):
-                malformed_net_table_vms.append((vm_label, reg_name))
-            elif "enabled" in net_tbl:
-                raw_enabled = net_tbl["enabled"]
-                if not isinstance(raw_enabled, bool):
-                    malformed_net_enabled_vms.append((vm_label, reg_name))
-                elif raw_enabled is False:
-                    net_disabled_vms.append((vm_label, reg_name))
-        if "cpus" in doc:
+        cpus_valid = False
+        high_cpus: int | None = None
+        if "cpus" not in doc:
+            missing_cpu_vms.append((vm_label, reg_name))
+        else:
             raw_cpus = doc["cpus"]
             if isinstance(raw_cpus, bool) or not isinstance(raw_cpus, int):
                 malformed_cpu_vms.append((vm_label, reg_name))
             elif raw_cpus <= 0 or raw_cpus > MAX_VM_CPUS:
                 out_of_range_cpu_vms.append((vm_label, reg_name))
-            elif not is_arm64 and raw_cpus > 4:
-                high_cpu_vms.append((vm_label, reg_name, raw_cpus))
+            else:
+                cpus_valid = True
+                if not is_arm64 and raw_cpus > 4:
+                    high_cpus = raw_cpus
+
+        network_valid = True
+        if "network" in doc:
+            net_tbl = doc["network"]
+            if not isinstance(net_tbl, dict):
+                network_valid = False
+                malformed_net_table_vms.append((vm_label, reg_name))
+            elif "enabled" in net_tbl:
+                raw_enabled = net_tbl["enabled"]
+                if not isinstance(raw_enabled, bool):
+                    network_valid = False
+                    malformed_net_enabled_vms.append((vm_label, reg_name))
+                elif raw_enabled is False:
+                    net_disabled_vms.append((vm_label, reg_name, cpus_valid))
+
+        if high_cpus is not None:
+            high_cpu_vms.append((vm_label, reg_name, high_cpus, network_valid))
 
     if (
         net_disabled_vms
@@ -1250,6 +1286,7 @@ def _check_arm64_tcg(
         or high_cpu_vms
         or out_of_range_cpu_vms
         or malformed_cpu_vms
+        or missing_cpu_vms
     ):
         summary_parts: list[str] = []
         detail_parts: list[str] = []
@@ -1270,25 +1307,35 @@ def _check_arm64_tcg(
             else:
                 reims_ctl_path = None
             summary_parts.append(
-                f"network.enabled=false on {', '.join(label for label, _ in net_disabled_vms)}"
+                f"network.enabled=false on {', '.join(label for label, _, _ in net_disabled_vms)}"
             )
             detail_parts.append(
                 "Disabling networking on vmapple-arm64 shifts reims-graphics-pci from "
                 "PCI slot 00:05.0 to 00:04.0 and can hang macOS 27 boot at 50%."
             )
-            target_reg_name = net_disabled_vms[0][1]
-            if (
-                reims_ctl_path is not None
-                and target_reg_name is not None
-                and not target_reg_name.startswith("-")
-            ):
+            cli_net_targets = [
+                reg
+                for _, reg, cpus_ok in net_disabled_vms
+                if cpus_ok and reg is not None and not reg.startswith("-")
+            ]
+            has_invalid_cfg_net = any(not cpus_ok for _, _, cpus_ok in net_disabled_vms)
+            has_unreg_valid_net = any(
+                cpus_ok and (reg is None or reg.startswith("-"))
+                for _, reg, cpus_ok in net_disabled_vms
+            )
+            if reims_ctl_path is not None and cli_net_targets:
                 _add_hint(
                     f"{shlex.quote(str(reims_ctl_path))} set "
-                    f"{shlex.quote(target_reg_name)} --network true"
+                    f"{shlex.quote(cli_net_targets[0])} --network true"
                 )
-            elif reims_ctl_path is not None:
+            if has_invalid_cfg_net:
+                _add_hint(
+                    "Fix invalid/missing fields and set [network] enabled = true "
+                    "in the VM's vm.toml"
+                )
+            elif has_unreg_valid_net and reims_ctl_path is not None:
                 _add_hint("Set [network] enabled = true in the VM's vm.toml")
-            else:
+            elif reims_ctl_path is None:
                 _add_hint(
                     "Install the engine ('simbox engine install') or set "
                     "[network] enabled = true in the VM's vm.toml"
@@ -1303,16 +1350,24 @@ def _check_arm64_tcg(
             detail_parts.append("Configured [network] must be a table with boolean enabled = true.")
             _add_hint("Set [network] enabled = true in the VM's vm.toml")
         if high_cpu_vms:
-            cpu_desc = ", ".join(f"{name} ({cnt} vCPUs)" for name, _, cnt in high_cpu_vms)
+            cpu_desc = ", ".join(f"{name} ({cnt} vCPUs)" for name, _, cnt, _ in high_cpu_vms)
             summary_parts.append(f"cpus > 4 on {cpu_desc}")
             detail_parts.append(
                 ">4 vCPUs under ARM64 TCG causes >2x slower boot due to host APU "
                 "all-core downclocking and MTTCG contention."
             )
-            target_cpu_name = _valid_optimize_vm_name(high_cpu_vms[0][1])
-            if target_cpu_name is not None:
-                _add_hint(f"simbox vm optimize {shlex.quote(target_cpu_name)} --cpus 4")
-            else:
+            cli_cpu_targets = [
+                valid_name
+                for _, reg, _, net_ok in high_cpu_vms
+                if net_ok and (valid_name := _valid_optimize_vm_name(reg)) is not None
+            ]
+            has_manual_cpu = any(
+                not net_ok or _valid_optimize_vm_name(reg) is None
+                for _, reg, _, net_ok in high_cpu_vms
+            )
+            if cli_cpu_targets:
+                _add_hint(f"simbox vm optimize {shlex.quote(cli_cpu_targets[0])} --cpus 4")
+            if has_manual_cpu:
                 _add_hint("Set cpus = 4 in the VM's vm.toml")
         if out_of_range_cpu_vms:
             oor_desc = ", ".join(
@@ -1320,15 +1375,18 @@ def _check_arm64_tcg(
             )
             summary_parts.append(f"invalid cpus on {oor_desc}")
             detail_parts.append(f"Configured vCPU count must be between 1 and {MAX_VM_CPUS}.")
-            target_oor_name = _valid_optimize_vm_name(out_of_range_cpu_vms[0][1])
-            if target_oor_name is not None:
-                _add_hint(f"simbox vm optimize {shlex.quote(target_oor_name)} --cpus 4")
-            else:
-                _add_hint("Set cpus = 4 in the VM's vm.toml")
+            _add_hint("Set cpus = 4 in the VM's vm.toml")
         if malformed_cpu_vms:
             malformed_cpu_desc = ", ".join(label for label, _ in malformed_cpu_vms)
             summary_parts.append(f"malformed cpus setting on {malformed_cpu_desc}")
             detail_parts.append(f"Configured cpus must be an integer between 1 and {MAX_VM_CPUS}.")
+            _add_hint("Set cpus = 4 in the VM's vm.toml")
+        if missing_cpu_vms:
+            missing_cpu_desc = ", ".join(label for label, _ in missing_cpu_vms)
+            summary_parts.append(f"missing cpus setting on {missing_cpu_desc}")
+            detail_parts.append(
+                f"reims-ctl requires an explicit cpus setting between 1 and {MAX_VM_CPUS}."
+            )
             _add_hint("Set cpus = 4 in the VM's vm.toml")
         if tb_size_mb is not None:
             detail_parts.append(f"Source build configured with tb-size={tb_size_mb}.")
@@ -1408,7 +1466,7 @@ def run_doctor(paths: SimboxPaths, profile_name: str | None = None) -> DoctorRep
     engine_status: EngineStatus | None
     try:
         engine_status = get_engine_status(paths)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RuntimeError):
         engine_status = None
     engine_check = _check_engine(paths, profile=profile, engine_status=engine_status)
     mglru_check = _check_mglru()
