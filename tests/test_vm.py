@@ -1216,3 +1216,33 @@ class TestWave2VmLifecycle:
             fail_qmp.resume.assert_called_once()
             mock_start.assert_not_called()
             mock_pin.assert_not_called()
+
+    def test_start_vm_subtracts_setup_elapsed_time_from_run_cmd_timeout(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path / "simbox")
+        _install_fake_engine(paths)
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(tmp_path / "reims"))
+        mgr = VmManager(paths)
+        vm_dir = mgr.vm_dir("macos26")
+        vm_dir.mkdir(parents=True)
+
+        # 1. Partial budget spent during vm_dir/lock setup reduces timeout passed to _run_cmd
+        clock = iter([100.0, 103.5])
+        with (
+            patch("simbox.vm.time.monotonic", side_effect=lambda: next(clock)),
+            patch.object(mgr, "_run_cmd", return_value=_completed("started\n")) as mock_run,
+        ):
+            assert mgr.start_vm("macos26", headless=True, timeout=10.0) == "started\n"
+        mock_run.assert_called_once()
+        assert mock_run.call_args.kwargs["timeout"] == pytest.approx(6.5)
+
+        # 2. Expired budget before _run_cmd raises VmError without launching reims-ctl
+        expired_clock = iter([200.0, 210.5])
+        with (
+            patch("simbox.vm.time.monotonic", side_effect=lambda: next(expired_clock)),
+            patch.object(mgr, "_run_cmd") as mock_run_expired,
+            pytest.raises(VmError, match=r"Starting VM 'macos26' timed out after 10s"),
+        ):
+            mgr.start_vm("macos26", headless=True, timeout=10.0)
+        mock_run_expired.assert_not_called()

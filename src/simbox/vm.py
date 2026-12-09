@@ -1019,9 +1019,10 @@ class VmManager:
             else contextlib.nullcontext()
         )
         with lock_ctx:
-            proc = self._run_cmd(
-                argv, timeout=clean_timeout, action=f"reims-ctl start {clean_name}"
-            )
+            cmd_timeout = deadline - time.monotonic()
+            if cmd_timeout <= 0.0:
+                raise VmError(f"Starting VM {clean_name!r} timed out after {clean_timeout:g}s")
+            proc = self._run_cmd(argv, timeout=cmd_timeout, action=f"reims-ctl start {clean_name}")
         if pin:
             remaining = deadline - time.monotonic()
             if remaining <= 0.0:

@@ -950,7 +950,8 @@ def _check_vm_storage() -> CheckResult:
         )
 
     unoptimized: list[str] = []
-    checked_btrfs = 0
+    unverified_btrfs: list[str] = []
+    confirmed_nocomp = 0
 
     for entry, reg_name in vm_dirs:
         vm_toml = entry / "vm.toml"
@@ -987,38 +988,71 @@ def _check_vm_storage() -> CheckResult:
         if fstype != "btrfs":
             continue
 
-        checked_btrfs += 1
         nocomp = detect_btrfs_nocomp(disk_path)
-        if nocomp is False:
+        if nocomp is True:
+            confirmed_nocomp += 1
+        else:
             vm_name = doc.get("name")
             if isinstance(vm_name, str) and vm_name.strip():
-                label = vm_name.strip()
+                vm_label = vm_name.strip()
             elif reg_name:
-                label = reg_name
+                vm_label = reg_name
             else:
-                label = entry.name
-            unoptimized.append(label)
+                vm_label = entry.name
+            if nocomp is False:
+                unoptimized.append(vm_label)
+            else:
+                unverified_btrfs.append(vm_label)
 
     if unoptimized:
         names_str = ", ".join(unoptimized)
+        detail = (
+            "Transparent btrfs compression adds CPU overhead and extent fragmentation to "
+            "VM disk images while CoW reflinks remain intact with compression=none."
+        )
+        if unverified_btrfs:
+            unverified_str = ", ".join(unverified_btrfs)
+            detail += (
+                f" Additionally, compression flags could not be verified on "
+                f"{len(unverified_btrfs)} btrfs VM disk(s): {unverified_str}."
+            )
         return CheckResult(
             name="vm_storage",
             severity=Severity.WARN,
             summary=(
                 f"btrfs compression still enabled on {len(unoptimized)} VM disk(s): {names_str}"
             ),
-            detail=(
-                "Transparent btrfs compression adds CPU overhead and extent fragmentation to "
-                "VM disk images while CoW reflinks remain intact with compression=none."
-            ),
+            detail=detail,
             fix_hint=f"simbox vm optimize {shlex.quote(unoptimized[0])}",
         )
 
-    if checked_btrfs > 0:
+    if unverified_btrfs:
+        unverified_str = ", ".join(unverified_btrfs)
+        if confirmed_nocomp > 0:
+            summary = (
+                f"Confirmed compression=none on {confirmed_nocomp} btrfs VM disk(s); "
+                f"{len(unverified_btrfs)} could not be verified"
+            )
+        else:
+            summary = (
+                f"Could not verify btrfs compression flags on {len(unverified_btrfs)} VM disk(s)"
+            )
+        return CheckResult(
+            name="vm_storage",
+            severity=Severity.WARN,
+            summary=summary,
+            detail=(
+                f"Unable to read btrfs inode compression flags for: {unverified_str}. "
+                "Check disk file permissions or kernel FS_IOC_GETFLAGS support."
+            ),
+            fix_hint=f"simbox vm optimize {shlex.quote(unverified_btrfs[0])}",
+        )
+
+    if confirmed_nocomp > 0:
         return CheckResult(
             name="vm_storage",
             severity=Severity.OK,
-            summary=f"All {checked_btrfs} btrfs VM disk(s) have compression=none",
+            summary=f"All {confirmed_nocomp} btrfs VM disk(s) have compression=none",
         )
 
     return CheckResult(

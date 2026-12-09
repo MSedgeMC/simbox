@@ -1017,6 +1017,7 @@ class TestSshConfigRenderAndGuestScripts:
                 capture_output=True,
                 text=True,
                 env=_controlled_bash_env(),
+                timeout=15,
                 check=False,
             )
             assert proc.returncode == 0, f"bash -n failed for {script_name}: {proc.stderr}"
@@ -1064,6 +1065,7 @@ class TestSshConfigRenderAndGuestScripts:
                 capture_output=True,
                 text=True,
                 env=env,
+                timeout=15,
                 check=False,
             )
         assert proc.returncode == 0, proc.stderr
@@ -1137,6 +1139,7 @@ class TestSshConfigRenderAndGuestScripts:
                 capture_output=True,
                 text=True,
                 env=env,
+                timeout=15,
                 check=False,
             )
         assert proc.returncode == 0, proc.stderr
@@ -1204,6 +1207,7 @@ class TestSshConfigRenderAndGuestScripts:
                 capture_output=True,
                 text=True,
                 env=_controlled_bash_env(bin_dir),
+                timeout=15,
                 check=False,
             )
         assert proc.returncode == 0, proc.stderr
@@ -1265,6 +1269,7 @@ class TestSshConfigRenderAndGuestScripts:
                 capture_output=True,
                 text=True,
                 env=_controlled_bash_env(bin_dir),
+                timeout=15,
                 check=False,
             )
         assert proc.returncode == 0, proc.stderr
@@ -1359,6 +1364,7 @@ class TestSshConfigRenderAndGuestScripts:
                 capture_output=True,
                 text=True,
                 env=_controlled_bash_env(bin_dir),
+                timeout=15,
                 check=False,
             )
         assert proc.returncode == 0, proc.stderr
@@ -2939,6 +2945,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
             capture_output=True,
             text=True,
             env=_controlled_bash_env(bin_dir),
+            timeout=15,
             check=False,
         )
         assert proc.returncode == 0, proc.stderr
@@ -2954,6 +2961,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
             capture_output=True,
             text=True,
             env=_controlled_bash_env(bin_dir),
+            timeout=15,
             check=False,
         )
         assert proc2.returncode == 0, proc2.stderr
@@ -3002,6 +3010,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
             capture_output=True,
             text=True,
             env=_controlled_bash_env(bin_dir),
+            timeout=15,
             check=False,
         )
         assert proc_space.returncode == 0, proc_space.stderr
@@ -3021,6 +3030,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
                 capture_output=True,
                 text=True,
                 env=_controlled_bash_env(bin_dir),
+                timeout=15,
                 check=False,
             )
         assert proc_bs_fast.returncode == 0, proc_bs_fast.stderr
@@ -3048,6 +3058,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
             capture_output=True,
             text=True,
             env=_controlled_bash_env(bin_dir),
+            timeout=15,
             check=False,
         )
         assert proc_clt.returncode == 0, proc_clt.stderr
@@ -3063,6 +3074,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
                 capture_output=True,
                 text=True,
                 env=_controlled_bash_env(bin_dir),
+                timeout=15,
                 check=False,
             )
         assert proc_bs_clt.returncode == 0, proc_bs_clt.stderr
@@ -3086,8 +3098,17 @@ class TestCompoundProbeFastXcodeAndDebloat:
             "#!/bin/sh\n"
             "cat >/dev/null\n"
             f'echo "$*" >> {shlex.quote(str(defaults_log))}\n'
-            'if [ "$3" = "CFBundleIdentifier" ]; then echo "com.apple.dt.Xcode"; '
-            'elif [ "$3" = "CFBundleShortVersionString" ]; then echo "27.2"; fi\n',
+            'if [ "$1" = "read" ]; then\n'
+            '  if [ "$3" = "CFBundleIdentifier" ]; then echo "com.apple.dt.Xcode"; exit 0; fi\n'
+            '  if [ "$3" = "CFBundleShortVersionString" ]; then echo "27.2"; exit 0; fi\n'
+            '  if [ "$3" = "reduceMotion" ] || [ "$3" = "reduceTransparency" ]; then\n'
+            "    echo 0\n"
+            "    exit 0\n"
+            "  fi\n"
+            '  echo "The domain/default pair of ($2, $3) does not exist" >&2\n'
+            "  exit 1\n"
+            "fi\n"
+            "exit 0\n",
             encoding="utf-8",
         )
         (bin_dir / "defaults").chmod(0o755)
@@ -3112,13 +3133,15 @@ class TestCompoundProbeFastXcodeAndDebloat:
                 capture_output=True,
                 text=True,
                 env=debloat_env,
+                timeout=15,
                 check=False,
             )
         assert proc_debloat.returncode == 0, proc_debloat.stderr
         assert "=== simbox macOS debloat summary ===" in proc_debloat.stdout
+        assert "  + ui:reduce-motion" in proc_debloat.stdout
         logged = defaults_log.read_text(encoding="utf-8")
         assert "autohide-time-modifier" in logged
-        assert "reduceMotion" in logged
+        assert "write com.apple.universalaccess reduceMotion -bool true" in logged
         assert "idleTime" in logged
 
         # 2. bootstrap-simulator.sh piped into `bash -O compat32 -s --` (both python3 stub failing
@@ -3153,6 +3176,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
                 capture_output=True,
                 text=True,
                 env=_controlled_bash_env(bin_dir),
+                timeout=15,
                 check=False,
             )
             assert proc_bs_fallback.returncode == 0, proc_bs_fallback.stderr
@@ -3168,6 +3192,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
                 capture_output=True,
                 text=True,
                 env=_controlled_bash_env(bin_dir),
+                timeout=15,
                 check=False,
             )
             assert proc_bs_py.returncode == 0, proc_bs_py.stderr
@@ -3200,6 +3225,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
             "    echo 0\n"
             "    exit 0\n"
             "  fi\n"
+            '  echo "The domain/default pair of ($2, $3) does not exist" >&2\n'
             "  exit 1\n"
             "fi\n"
             "exit 0\n",
@@ -3226,6 +3252,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
                 capture_output=True,
                 text=True,
                 env=isolated_env,
+                timeout=15,
                 check=False,
             )
             assert syn.returncode == 0, syn.stderr
@@ -3243,6 +3270,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
                 capture_output=True,
                 text=True,
                 env=isolated_env,
+                timeout=15,
                 check=False,
             )
             assert proc_default.returncode == 0, proc_default.stderr
@@ -3270,6 +3298,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
                 capture_output=True,
                 text=True,
                 env=isolated_env,
+                timeout=15,
                 check=False,
             )
             assert proc_min.returncode == 0, proc_min.stderr
@@ -3310,6 +3339,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
                 "    echo 0\n"
                 "    exit 0\n"
                 "  fi\n"
+                '  echo "The domain/default pair of ($2, $3) does not exist" >&2\n'
                 "  exit 1\n"
                 "fi\n"
                 "exit 0\n",
@@ -3321,6 +3351,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
                 capture_output=True,
                 text=True,
                 env=isolated_env,
+                timeout=15,
                 check=False,
             )
             assert proc_min_2.returncode == 0, proc_min_2.stderr
@@ -3335,6 +3366,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
                 capture_output=True,
                 text=True,
                 env=isolated_env,
+                timeout=15,
                 check=False,
             )
             assert proc_restore_from_state.returncode == 0, proc_restore_from_state.stderr
@@ -3356,6 +3388,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
                 capture_output=True,
                 text=True,
                 env=isolated_env,
+                timeout=15,
                 check=False,
             )
             assert proc_explicit_restore.returncode == 0, proc_explicit_restore.stderr
@@ -3382,6 +3415,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
                 capture_output=True,
                 text=True,
                 env=isolated_env,
+                timeout=15,
                 check=False,
             )
             assert conflict_proc.returncode == 2
@@ -3393,6 +3427,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
                 capture_output=True,
                 text=True,
                 env=isolated_env,
+                timeout=15,
                 check=False,
             )
             assert help_proc.returncode == 0
@@ -3404,6 +3439,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
                 capture_output=True,
                 text=True,
                 env=isolated_env,
+                timeout=15,
                 check=False,
             )
             assert bad_proc.returncode == 2
@@ -3486,6 +3522,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
                 capture_output=True,
                 text=True,
                 env=env,
+                timeout=15,
                 check=False,
             )
             assert proc.returncode == 0, proc.stderr
@@ -3529,6 +3566,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
                 capture_output=True,
                 text=True,
                 env=env,
+                timeout=15,
                 check=False,
             )
             assert proc_upgrade.returncode == 0, proc_upgrade.stderr
@@ -3549,6 +3587,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
                     capture_output=True,
                     text=True,
                     env=env,
+                    timeout=15,
                     check=False,
                 )
                 assert proc_admin.returncode == 0, proc_admin.stderr
@@ -3572,6 +3611,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
                 capture_output=True,
                 text=True,
                 env=env,
+                timeout=15,
                 check=False,
             )
             assert proc_rb.returncode == 0, proc_rb.stderr
@@ -3595,6 +3635,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
                 capture_output=True,
                 text=True,
                 env=env,
+                timeout=15,
                 check=False,
             )
             assert proc_udid.returncode == 0, proc_udid.stderr
@@ -3606,6 +3647,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
                 capture_output=True,
                 text=True,
                 env=env,
+                timeout=15,
                 check=False,
             )
             assert bad_udid.returncode == 2
@@ -3678,6 +3720,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
                 capture_output=True,
                 text=True,
                 env=env,
+                timeout=15,
                 check=False,
             )
             assert proc_new_fail.returncode == 0, proc_new_fail.stderr
@@ -3699,6 +3742,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
                 capture_output=True,
                 text=True,
                 env=env,
+                timeout=15,
                 check=False,
             )
             assert proc_keep_mode.returncode == 0, proc_keep_mode.stderr
@@ -3718,6 +3762,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
                 capture_output=True,
                 text=True,
                 env=env,
+                timeout=15,
                 check=False,
             )
             assert proc_sym.returncode == 0, proc_sym.stderr
@@ -3732,6 +3777,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
                 capture_output=True,
                 text=True,
                 env=env,
+                timeout=15,
                 check=False,
             )
             assert proc_dir.returncode == 0, proc_dir.stderr
@@ -3764,6 +3810,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
                 capture_output=True,
                 text=True,
                 env=env,
+                timeout=15,
                 check=False,
             )
             assert proc_rb_fail.returncode == 0, proc_rb_fail.stderr
@@ -3788,6 +3835,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
                 capture_output=True,
                 text=True,
                 env=env,
+                timeout=15,
                 check=False,
             )
             assert proc_sym_conf.returncode == 0, proc_sym_conf.stderr
@@ -3801,6 +3849,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
                     capture_output=True,
                     text=True,
                     env=env,
+                    timeout=15,
                     check=False,
                 )
                 assert proc_bad.returncode == 2
@@ -3858,6 +3907,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
                 capture_output=True,
                 text=True,
                 env=env,
+                timeout=15,
                 check=False,
             )
             assert proc_rm_fail.returncode == 0, proc_rm_fail.stderr
@@ -3978,6 +4028,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
                 capture_output=True,
                 text=True,
                 env=empty_env,
+                timeout=15,
                 check=False,
             )
             assert proc_empty.returncode == 0, proc_empty.stderr
@@ -4001,7 +4052,10 @@ class TestCompoundProbeFastXcodeAndDebloat:
             'if [ -n "$fail_key" ] && [ "$1" = "write" ] && [ "$3" = "$fail_key" ]; then\n'
             "  exit 1\n"
             "fi\n"
-            'if [ "$1" = "read" ]; then exit 1; fi\n'
+            'if [ "$1" = "read" ]; then\n'
+            '  echo "The domain/default pair of ($2, $3) does not exist" >&2\n'
+            "  exit 1\n"
+            "fi\n"
             "exit 0\n",
             encoding="utf-8",
         )
@@ -4036,6 +4090,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
                 capture_output=True,
                 text=True,
                 env=env_partial,
+                timeout=15,
                 check=False,
             )
             assert proc_partial.returncode == 0, proc_partial.stderr
@@ -4064,6 +4119,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
                 capture_output=True,
                 text=True,
                 env=env_sym,
+                timeout=15,
                 check=False,
             )
             assert proc_sym_min.returncode == 0, proc_sym_min.stderr
@@ -4082,6 +4138,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
                 capture_output=True,
                 text=True,
                 env=env_sym,
+                timeout=15,
                 check=False,
             )
             assert proc_sym_def.returncode == 0, proc_sym_def.stderr
@@ -4098,6 +4155,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
                 capture_output=True,
                 text=True,
                 env=env_sym,
+                timeout=15,
                 check=False,
             )
             assert proc_sym_restore.returncode == 0, proc_sym_restore.stderr
@@ -4121,6 +4179,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
                         capture_output=True,
                         text=True,
                         env=env_unreadable,
+                        timeout=15,
                         check=False,
                     )
                 finally:
@@ -4184,6 +4243,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
                     capture_output=True,
                     text=True,
                     env=env_priv,
+                    timeout=15,
                     check=False,
                 )
             finally:
@@ -4210,6 +4270,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
                 capture_output=True,
                 text=True,
                 env=env_no_home,
+                timeout=15,
                 check=False,
             )
             assert proc_no_home_def.returncode == 0, proc_no_home_def.stderr
@@ -4222,8 +4283,852 @@ class TestCompoundProbeFastXcodeAndDebloat:
                 capture_output=True,
                 text=True,
                 env=env_no_home,
+                timeout=15,
                 check=False,
             )
             assert proc_no_home_min.returncode == 0, proc_no_home_min.stderr
             assert "HOME and SIMBOX_GUEST_STATE_DIR are unset" in proc_no_home_min.stdout
             assert "reduceMotion" not in defaults_log.read_text(encoding="utf-8")
+
+    def test_debloat_script_round2_hardening_under_compat32(self, tmp_path: Path) -> None:
+        resource = importlib.resources.files("simbox.guest").joinpath("debloat-macos.sh")
+        bin_dir = tmp_path / "r2_bin"
+        bin_dir.mkdir()
+        defaults_log = tmp_path / "r2_defaults.log"
+        defaults_mode = tmp_path / "r2_defaults_mode.txt"
+        defaults_mode.write_text("normal", encoding="utf-8")
+
+        (bin_dir / "defaults").write_text(
+            "#!/bin/sh\n"
+            f'echo "$*" >> {shlex.quote(str(defaults_log))}\n'
+            f'mode="$(cat {shlex.quote(str(defaults_mode))})"\n'
+            'if [ "$1" = "read" ]; then\n'
+            '  if [ "$mode" = "nonbool" ]; then\n'
+            '    if [ "$3" = "reduceMotion" ]; then echo "custom-value"; exit 0; fi\n'
+            '    echo "The domain/default pair of ($2, $3) does not exist" >&2\n'
+            "    exit 1\n"
+            "  fi\n"
+            '  if [ "$mode" = "backend_err" ]; then\n'
+            '    echo "cfprefsd backend connection interrupted" >&2\n'
+            "    exit 1\n"
+            "  fi\n"
+            '  if [ "$mode" = "empty_err" ]; then\n'
+            "    exit 1\n"
+            "  fi\n"
+            '  if [ "$mode" = "del_unconfirmed" ]; then\n'
+            '    echo "cfprefsd backend error" >&2\n'
+            "    exit 1\n"
+            "  fi\n"
+            '  if [ "$mode" = "del_still_present" ]; then\n'
+            "    echo 0\n"
+            "    exit 0\n"
+            "  fi\n"
+            '  if [ "$mode" = "del_confirmed_read" ]; then\n'
+            '    echo "The domain/default pair of ($2, $3) does not exist" >&2\n'
+            "    exit 1\n"
+            "  fi\n"
+            '  if [ "$3" = "reduceMotion" ]; then echo 1; exit 0; fi\n'
+            '  echo "The domain/default pair of ($2, $3) does not exist" >&2\n'
+            "  exit 1\n"
+            "fi\n"
+            'if [ "$1" = "delete" ]; then\n'
+            '  if [ "$mode" = "del_unconfirmed" ] || [ "$mode" = "del_still_present" ]; then\n'
+            '    echo "cfprefsd temporary failure" >&2\n'
+            "    exit 1\n"
+            "  fi\n"
+            '  if [ "$mode" = "del_confirmed_msg" ]; then\n'
+            '    echo "Domain ($2) not found." >&2\n'
+            "    exit 1\n"
+            "  fi\n"
+            '  if [ "$mode" = "del_confirmed_read" ]; then\n'
+            '    echo "There is no ($3) default for the ($2) domain." >&2\n'
+            "    exit 1\n"
+            "  fi\n"
+            "fi\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        for tool in ("mdutil", "pmset", "launchctl", "xcrun"):
+            (bin_dir / tool).write_text("#!/bin/sh\ncat >/dev/null\nexit 0\n", encoding="utf-8")
+        (bin_dir / "sysctl").write_text("#!/bin/sh\ncat >/dev/null\necho 4\n", encoding="utf-8")
+        (bin_dir / "sudo").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        for script in bin_dir.iterdir():
+            script.chmod(0o755)
+
+        with importlib.resources.as_file(resource) as script_path:
+            script_text = script_path.read_text(encoding="utf-8")
+
+            # 1. Non-boolean defaults read and backend/empty read errors fail closed (Item 3)
+            for bad_mode in ("nonbool", "backend_err", "empty_err"):
+                defaults_mode.write_text(bad_mode, encoding="utf-8")
+                defaults_log.unlink(missing_ok=True)
+                st_dir = tmp_path / f"state_{bad_mode}"
+                env_bad = _controlled_bash_env(bin_dir)
+                env_bad["SIMBOX_SSHD_ETC_DIR"] = str(tmp_path / "missing_etc_ssh")
+                env_bad["SIMBOX_GUEST_STATE_DIR"] = str(st_dir)
+                proc_bad = subprocess.run(
+                    [
+                        _bash_executable(),
+                        "-O",
+                        "compat32",
+                        "-s",
+                        "--",
+                        "--minimal-ui",
+                        "--no-sim-tune",
+                    ],
+                    input=script_text,
+                    capture_output=True,
+                    text=True,
+                    env=env_bad,
+                    timeout=15,
+                    check=False,
+                )
+                assert proc_bad.returncode == 0, proc_bad.stderr
+                assert "ui:save-state (failed to read" in proc_bad.stdout
+                assert "ui:minimal-ui (skipped" in proc_bad.stdout
+                assert not (st_dir / "minimal-ui.state").exists()
+                logged = defaults_log.read_text(encoding="utf-8")
+                assert "write com.apple.universalaccess reduceMotion" not in logged
+                assert "write com.apple.universalaccess reduceTransparency" not in logged
+                assert "write NSGlobalDomain NSAutomaticWindowAnimationsEnabled" not in logged
+
+            # 2. Empty, malformed, duplicate-key, or missing-key minimal-ui.state is rejected
+            #    before --minimal-ui overrides preferences (Item 4)
+            defaults_mode.write_text("normal", encoding="utf-8")
+            for idx, bad_payload in enumerate(
+                (
+                    "",
+                    "not-a-kv-line\n",
+                    (
+                        "reduceMotion=true\n"
+                        "reduceMotion=false\n"
+                        "reduceTransparency=false\n"
+                        "NSAutomaticWindowAnimationsEnabled=__UNSET__\n"
+                    ),
+                    "reduceMotion=true\nreduceTransparency=false\n",
+                )
+            ):
+                st_dir = tmp_path / f"bad_existing_{idx}"
+                st_dir.mkdir()
+                st_file = st_dir / "minimal-ui.state"
+                st_file.write_text(bad_payload, encoding="utf-8")
+                defaults_log.unlink(missing_ok=True)
+                env_exist = _controlled_bash_env(bin_dir)
+                env_exist["SIMBOX_SSHD_ETC_DIR"] = str(tmp_path / "missing_etc_ssh")
+                env_exist["SIMBOX_GUEST_STATE_DIR"] = str(st_dir)
+                proc_exist = subprocess.run(
+                    [
+                        _bash_executable(),
+                        "-O",
+                        "compat32",
+                        "-s",
+                        "--",
+                        "--minimal-ui",
+                        "--no-sim-tune",
+                    ],
+                    input=script_text,
+                    capture_output=True,
+                    text=True,
+                    env=env_exist,
+                    timeout=15,
+                    check=False,
+                )
+                assert proc_exist.returncode == 0, proc_exist.stderr
+                assert "existing snapshot is invalid or unusable" in proc_exist.stdout
+                assert "ui:minimal-ui (skipped" in proc_exist.stdout
+                assert st_file.read_text(encoding="utf-8") == bad_payload
+                assert "reduceMotion" not in defaults_log.read_text(encoding="utf-8")
+
+            # 3. Atomic no-clobber ln publication: normal succeeds + concurrent winner preserved
+            #    while loser cleans up temp file and skips overriding defaults (Item 5)
+            real_ln = next((p for p in ("/usr/bin/ln", "/bin/ln") if os.path.exists(p)), None)
+            assert real_ln is not None
+            ln_log = tmp_path / "r2_ln.log"
+            ln_race_flag = tmp_path / "r2_ln_race.txt"
+            ln_race_flag.write_text("0", encoding="utf-8")
+            winner_payload = (
+                "reduceMotion=false\n"
+                "reduceTransparency=true\n"
+                "NSAutomaticWindowAnimationsEnabled=true\n"
+            )
+            (bin_dir / "ln").write_text(
+                f"#!/bin/sh\n"
+                f'echo "$*" >> {shlex.quote(str(ln_log))}\n'
+                f'if [ "$(cat {shlex.quote(str(ln_race_flag))})" = "1" ]; then\n'
+                f'  for arg in "$@"; do last="$arg"; done\n'
+                f'  printf %s {shlex.quote(winner_payload)} > "$last"\n'
+                f"fi\n"
+                f'exec {shlex.quote(real_ln)} "$@"\n',
+                encoding="utf-8",
+            )
+            (bin_dir / "ln").chmod(0o755)
+
+            ln_ok_dir = tmp_path / "ln_ok_state"
+            env_ln_ok = _controlled_bash_env(bin_dir)
+            env_ln_ok["SIMBOX_SSHD_ETC_DIR"] = str(tmp_path / "missing_etc_ssh")
+            env_ln_ok["SIMBOX_GUEST_STATE_DIR"] = str(ln_ok_dir)
+            proc_ln_ok = subprocess.run(
+                [_bash_executable(), "-O", "compat32", "-s", "--", "--minimal-ui", "--no-sim-tune"],
+                input=script_text,
+                capture_output=True,
+                text=True,
+                env=env_ln_ok,
+                timeout=15,
+                check=False,
+            )
+            assert proc_ln_ok.returncode == 0, proc_ln_ok.stderr
+            assert "minimal-ui.state" in ln_log.read_text(encoding="utf-8")
+            assert [p.name for p in ln_ok_dir.iterdir()] == ["minimal-ui.state"]
+            assert ((ln_ok_dir / "minimal-ui.state").stat().st_mode & 0o777) == 0o600
+
+            ln_race_flag.write_text("1", encoding="utf-8")
+            ln_race_dir = tmp_path / "ln_race_state"
+            defaults_log.unlink(missing_ok=True)
+            env_ln_race = _controlled_bash_env(bin_dir)
+            env_ln_race["SIMBOX_SSHD_ETC_DIR"] = str(tmp_path / "missing_etc_ssh")
+            env_ln_race["SIMBOX_GUEST_STATE_DIR"] = str(ln_race_dir)
+            proc_ln_race = subprocess.run(
+                [_bash_executable(), "-O", "compat32", "-s", "--", "--minimal-ui", "--no-sim-tune"],
+                input=script_text,
+                capture_output=True,
+                text=True,
+                env=env_ln_race,
+                timeout=15,
+                check=False,
+            )
+            assert proc_ln_race.returncode == 0, proc_ln_race.stderr
+            assert "could not atomically publish" in proc_ln_race.stdout
+            assert "ui:minimal-ui (skipped" in proc_ln_race.stdout
+            assert [p.name for p in ln_race_dir.iterdir()] == ["minimal-ui.state"]
+            assert (ln_race_dir / "minimal-ui.state").read_text(encoding="utf-8") == winner_payload
+            assert "write com.apple.universalaccess reduceMotion" not in defaults_log.read_text(
+                encoding="utf-8"
+            )
+            (bin_dir / "ln").unlink()
+
+            # 4. Unconfirmed defaults delete + backend/still-present read preserves snapshot;
+            #    confirmed absence succeeds (Item 6)
+            valid_state = (
+                "reduceMotion=true\n"
+                "reduceTransparency=false\n"
+                "NSAutomaticWindowAnimationsEnabled=__UNSET__\n"
+            )
+            for fail_del_mode in ("del_unconfirmed", "del_still_present"):
+                defaults_mode.write_text(fail_del_mode, encoding="utf-8")
+                st_dir = tmp_path / f"state_{fail_del_mode}"
+                st_dir.mkdir()
+                st_file = st_dir / "minimal-ui.state"
+                st_file.write_text(valid_state, encoding="utf-8")
+                env_del = _controlled_bash_env(bin_dir)
+                env_del["SIMBOX_SSHD_ETC_DIR"] = str(tmp_path / "missing_etc_ssh")
+                env_del["SIMBOX_GUEST_STATE_DIR"] = str(st_dir)
+                proc_del = subprocess.run(
+                    [_bash_executable(), "-O", "compat32", "-s", "--", "--no-sim-tune"],
+                    input=script_text,
+                    capture_output=True,
+                    text=True,
+                    env=env_del,
+                    timeout=15,
+                    check=False,
+                )
+                assert proc_del.returncode == 0, proc_del.stderr
+                assert "ui:restore-window-anim (defaults delete failed)" in proc_del.stdout
+                assert st_file.is_file()
+                assert st_file.read_text(encoding="utf-8") == valid_state
+
+            for ok_del_mode in ("del_confirmed_msg", "del_confirmed_read"):
+                defaults_mode.write_text(ok_del_mode, encoding="utf-8")
+                st_dir = tmp_path / f"state_{ok_del_mode}"
+                st_dir.mkdir()
+                st_file = st_dir / "minimal-ui.state"
+                st_file.write_text(valid_state, encoding="utf-8")
+                env_del_ok = _controlled_bash_env(bin_dir)
+                env_del_ok["SIMBOX_SSHD_ETC_DIR"] = str(tmp_path / "missing_etc_ssh")
+                env_del_ok["SIMBOX_GUEST_STATE_DIR"] = str(st_dir)
+                proc_del_ok = subprocess.run(
+                    [_bash_executable(), "-O", "compat32", "-s", "--", "--no-sim-tune"],
+                    input=script_text,
+                    capture_output=True,
+                    text=True,
+                    env=env_del_ok,
+                    timeout=15,
+                    check=False,
+                )
+                assert proc_del_ok.returncode == 0, proc_del_ok.stderr
+                assert "ui:restore-window-anim" in proc_del_ok.stdout
+                assert "defaults delete failed" not in proc_del_ok.stdout
+                assert not st_file.exists()
+
+            # 5. Failed rm -f after restore writes `# simbox: restored` so subsequent plain run
+            #    does NOT replay, and later --minimal-ui can replace the marker (Item 7)
+            defaults_mode.write_text("normal", encoding="utf-8")
+            real_rm = next((p for p in ("/usr/bin/rm", "/bin/rm") if os.path.exists(p)), None)
+            assert real_rm is not None
+            (bin_dir / "rm").write_text(
+                f"#!/bin/sh\n"
+                f'for arg in "$@"; do\n'
+                f'  case "$arg" in\n'
+                f"    */minimal-ui.state) exit 1 ;;\n"
+                f"  esac\n"
+                f"done\n"
+                f'exec {shlex.quote(real_rm)} "$@"\n',
+                encoding="utf-8",
+            )
+            (bin_dir / "rm").chmod(0o755)
+            rmfail_dir = tmp_path / "rmfail_state"
+            rmfail_dir.mkdir()
+            rmfail_file = rmfail_dir / "minimal-ui.state"
+            rmfail_file.write_text(valid_state, encoding="utf-8")
+            env_rmfail = _controlled_bash_env(bin_dir)
+            env_rmfail["SIMBOX_SSHD_ETC_DIR"] = str(tmp_path / "missing_etc_ssh")
+            env_rmfail["SIMBOX_GUEST_STATE_DIR"] = str(rmfail_dir)
+
+            defaults_log.unlink(missing_ok=True)
+            proc_rmfail_1 = subprocess.run(
+                [_bash_executable(), "-O", "compat32", "-s", "--", "--no-sim-tune"],
+                input=script_text,
+                capture_output=True,
+                text=True,
+                env=env_rmfail,
+                timeout=15,
+                check=False,
+            )
+            assert proc_rmfail_1.returncode == 0, proc_rmfail_1.stderr
+            assert "restored prefs, but failed to remove" in proc_rmfail_1.stdout
+            assert rmfail_file.read_text(encoding="utf-8") == "# simbox: restored\n"
+
+            # Second plain run MUST recognize `# simbox: restored` and NOT replay defaults!
+            defaults_log.unlink(missing_ok=True)
+            proc_rmfail_2 = subprocess.run(
+                [_bash_executable(), "-O", "compat32", "-s", "--", "--no-sim-tune"],
+                input=script_text,
+                capture_output=True,
+                text=True,
+                env=env_rmfail,
+                timeout=15,
+                check=False,
+            )
+            assert proc_rmfail_2.returncode == 0, proc_rmfail_2.stderr
+            replay_calls = defaults_log.read_text(encoding="utf-8")
+            assert "reduceMotion" not in replay_calls
+            assert "reduceTransparency" not in replay_calls
+            assert "NSAutomaticWindowAnimationsEnabled" not in replay_calls
+            assert "invalid state file" not in proc_rmfail_2.stdout
+
+            # Also verify --restore-ui marks `# simbox: restored` on rm failure
+            rmfail_file.write_text(valid_state, encoding="utf-8")
+            proc_restore_ui_rmfail = subprocess.run(
+                [_bash_executable(), "-O", "compat32", "-s", "--", "--restore-ui", "--no-sim-tune"],
+                input=script_text,
+                capture_output=True,
+                text=True,
+                env=env_rmfail,
+                timeout=15,
+                check=False,
+            )
+            assert proc_restore_ui_rmfail.returncode == 0, proc_restore_ui_rmfail.stderr
+            assert "restored prefs, but failed to remove" in proc_restore_ui_rmfail.stdout
+            assert rmfail_file.read_text(encoding="utf-8") == "# simbox: restored\n"
+
+            # Once rm works again, --minimal-ui replaces `# simbox: restored` with a new snapshot
+            (bin_dir / "rm").unlink()
+            proc_resnapshot = subprocess.run(
+                [_bash_executable(), "-O", "compat32", "-s", "--", "--minimal-ui", "--no-sim-tune"],
+                input=script_text,
+                capture_output=True,
+                text=True,
+                env=env_rmfail,
+                timeout=15,
+                check=False,
+            )
+            assert proc_resnapshot.returncode == 0, proc_resnapshot.stderr
+            resnap_text = rmfail_file.read_text(encoding="utf-8")
+            assert "reduceMotion=true\n" in resnap_text
+            assert "reduceTransparency=__UNSET__\n" in resnap_text
+            assert "NSAutomaticWindowAnimationsEnabled=__UNSET__\n" in resnap_text
+
+            # 6. First-install rollback without `test -e` gate fails honestly when privilege
+            #    helper fails after `sshd -t` fails (Item 2), plus lockdir (Item 8) and
+            #    `sshd -T` effective MaxSessions check (Item 9)
+            sshd_bin_dir = tmp_path / "r2_sshd_bin"
+            sshd_bin_dir.mkdir()
+            for tool in ("defaults", "mdutil", "pmset", "launchctl", "xcrun"):
+                (sshd_bin_dir / tool).write_text(
+                    "#!/bin/sh\ncat >/dev/null\nexit 0\n", encoding="utf-8"
+                )
+            (sshd_bin_dir / "sysctl").write_text(
+                "#!/bin/sh\ncat >/dev/null\necho 4\n", encoding="utf-8"
+            )
+            sshd_behavior = tmp_path / "r2_sshd_behavior.txt"
+            sshd_behavior.write_text("t_fail", encoding="utf-8")
+            (sshd_bin_dir / "sshd").write_text(
+                "#!/bin/sh\n"
+                "cat >/dev/null\n"
+                f'beh="$(cat {shlex.quote(str(sshd_behavior))})"\n'
+                'if [ "$1" = "-t" ]; then\n'
+                '  if [ "$beh" = "t_fail" ]; then exit 1; fi\n'
+                "  exit 0\n"
+                "fi\n"
+                'if [ "$1" = "-T" ]; then\n'
+                '  if [ "$beh" = "override_low" ]; then\n'
+                '    printf "port 22\\nmaxsessions 1\\n"\n'
+                "    exit 0\n"
+                "  fi\n"
+                '  if [ "$beh" = "effective_32" ]; then\n'
+                '    printf "port 22\\nMaxSessions 32\\n"\n'
+                "    exit 0\n"
+                "  fi\n"
+                "  exit 1\n"
+                "fi\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            sudo_fail_after_mv = tmp_path / "r2_sudo_fail_rm.txt"
+            sudo_fail_after_mv.write_text("1", encoding="utf-8")
+            sudo_cmd_log = tmp_path / "r2_sudo_cmds.log"
+            (sshd_bin_dir / "sudo").write_text(
+                "#!/bin/sh\n"
+                'if [ "$1" = "-n" ]; then shift; fi\n'
+                f'echo "$*" >> {shlex.quote(str(sudo_cmd_log))}\n'
+                f'if [ "$(cat {shlex.quote(str(sudo_fail_after_mv))})" = "1" ]; then\n'
+                '  if [ "$1" = "test" ] || [ "$1" = "rm" ]; then\n'
+                '    for a in "$@"; do\n'
+                '      case "$a" in\n'
+                '        */99-simbox.conf) if [ "$1" = "rm" ]; then exit 1; fi ;;\n'
+                "      esac\n"
+                "    done\n"
+                "  fi\n"
+                "fi\n"
+                'exec "$@"\n',
+                encoding="utf-8",
+            )
+            for script in sshd_bin_dir.iterdir():
+                script.chmod(0o755)
+
+            etc_ssh = tmp_path / "r2_etc_ssh"
+            sshd_conf_d = etc_ssh / "sshd_config.d"
+            sshd_conf_d.mkdir(parents=True)
+            (etc_ssh / "sshd_config").write_text(
+                "Include /etc/ssh/sshd_config.d/*.conf\n", encoding="utf-8"
+            )
+            conf_file = sshd_conf_d / "99-simbox.conf"
+
+            env_sshd = _controlled_bash_env(sshd_bin_dir)
+            env_sshd["SIMBOX_SSHD_ETC_DIR"] = str(etc_ssh)
+            env_sshd["SIMBOX_GUEST_STATE_DIR"] = str(tmp_path / "r2_sshd_state")
+
+            # 6a. First-install rollback calls rm -f directly without test -e gate;
+            #     even when sudo fails on rm (or would fail on test -e), it reports failure
+            if os.geteuid() != 0:
+                proc_no_gate = subprocess.run(
+                    [_bash_executable(), "-O", "compat32", "-s", "--", "--no-sim-tune"],
+                    input=script_text,
+                    capture_output=True,
+                    text=True,
+                    env=env_sshd,
+                    timeout=15,
+                    check=False,
+                )
+                assert proc_no_gate.returncode == 0, proc_no_gate.stderr
+                assert "rollback failed; could not remove" in proc_no_gate.stdout
+                assert "rolled back" not in proc_no_gate.stdout
+                assert "warning: sshd rollback failed" in proc_no_gate.stderr
+                assert not (sshd_conf_d / ".99-simbox.lock.d").exists()
+                # Confirm rm -f ran directly and no `test -e .../99-simbox.conf` ran after sshd -t
+                sudo_lines = sudo_cmd_log.read_text(encoding="utf-8").splitlines()
+                sshd_t_idx = next(i for i, ln in enumerate(sudo_lines) if " -t -f " in ln)
+                post_t_lines = sudo_lines[sshd_t_idx + 1 :]
+                assert any(ln.startswith("rm -f -- ") for ln in post_t_lines)
+                assert not any(
+                    ln.startswith("test -e ") and "99-simbox.conf" in ln for ln in post_t_lines
+                )
+                conf_file.unlink(missing_ok=True)
+
+            # 6b. Concurrent lockdir skips safely without modifying drop-in or lock (Item 8)
+            sudo_fail_after_mv.write_text("0", encoding="utf-8")
+            sshd_behavior.write_text("effective_32", encoding="utf-8")
+            lock_dir = sshd_conf_d / ".99-simbox.lock.d"
+            lock_dir.mkdir()
+            proc_locked = subprocess.run(
+                [_bash_executable(), "-O", "compat32", "-s", "--", "--no-sim-tune"],
+                input=script_text,
+                capture_output=True,
+                text=True,
+                env=env_sshd,
+                timeout=15,
+                check=False,
+            )
+            assert proc_locked.returncode == 0, proc_locked.stderr
+            assert "another simbox sshd update is in progress" in proc_locked.stdout
+            assert not conf_file.exists()
+            assert lock_dir.is_dir()
+            lock_dir.rmdir()
+
+            # 6c. sshd -T reporting effective MaxSessions < 32 marks SKIPPED overridden (Item 9)
+            sshd_behavior.write_text("override_low", encoding="utf-8")
+            proc_overridden = subprocess.run(
+                [_bash_executable(), "-O", "compat32", "-s", "--", "--no-sim-tune"],
+                input=script_text,
+                capture_output=True,
+                text=True,
+                env=env_sshd,
+                timeout=15,
+                check=False,
+            )
+            assert proc_overridden.returncode == 0, proc_overridden.stderr
+            assert (
+                "sshd:multiplexing (overridden by sshd_config: effective MaxSessions=1)"
+                in proc_overridden.stdout
+            )
+            assert "  + sshd:multiplexing" not in proc_overridden.stdout
+            assert conf_file.is_file()
+            assert not lock_dir.exists()
+
+            # 6d. sshd -T reporting effective MaxSessions >= 32 marks APPLIED cleanly
+            sshd_behavior.write_text("effective_32", encoding="utf-8")
+            proc_eff_ok = subprocess.run(
+                [_bash_executable(), "-O", "compat32", "-s", "--", "--no-sim-tune"],
+                input=script_text,
+                capture_output=True,
+                text=True,
+                env=env_sshd,
+                timeout=15,
+                check=False,
+            )
+            assert proc_eff_ok.returncode == 0, proc_eff_ok.stderr
+            assert "  + sshd:multiplexing" in proc_eff_ok.stdout
+            assert "overridden by sshd_config" not in proc_eff_ok.stdout
+            assert not lock_dir.exists()
+
+    def test_debloat_script_round3_hardening_under_compat32(self, tmp_path: Path) -> None:
+        resource = importlib.resources.files("simbox.guest").joinpath("debloat-macos.sh")
+        bin_dir = tmp_path / "r3_bin"
+        bin_dir.mkdir()
+        defaults_log = tmp_path / "r3_defaults.log"
+        defaults_mode = tmp_path / "r3_defaults_mode.txt"
+        defaults_mode.write_text("unrelated_err", encoding="utf-8")
+        sshd_log = tmp_path / "r3_sshd.log"
+        sshd_mode = tmp_path / "r3_sshd_mode.txt"
+        sshd_mode.write_text("max0", encoding="utf-8")
+
+        (bin_dir / "defaults").write_text(
+            "#!/bin/sh\n"
+            "cat >/dev/null\n"
+            f'echo "$*" >> {shlex.quote(str(defaults_log))}\n'
+            f'mode="$(cat {shlex.quote(str(defaults_mode))})"\n'
+            'if [ "$1" = "read" ]; then\n'
+            '  if [ "$mode" = "unrelated_err" ]; then\n'
+            '    echo "No such file or directory; does not exist" >&2\n'
+            "    exit 1\n"
+            "  fi\n"
+            '  if [ "$mode" = "block_for_sigterm" ]; then\n'
+            f"    echo ready > {shlex.quote(str(tmp_path / 'ui_sig.tmp'))}\n"
+            f"    mv -f {shlex.quote(str(tmp_path / 'ui_sig.tmp'))} "
+            f"{shlex.quote(str(tmp_path / 'ui_sig.ready'))}\n"
+            "    sleep 30\n"
+            "  fi\n"
+            "  echo 0\n"
+            "  exit 0\n"
+            "fi\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        for tool in ("mdutil", "pmset", "launchctl", "xcrun"):
+            (bin_dir / tool).write_text("#!/bin/sh\ncat >/dev/null\nexit 0\n", encoding="utf-8")
+        (bin_dir / "sysctl").write_text("#!/bin/sh\ncat >/dev/null\necho 4\n", encoding="utf-8")
+        (bin_dir / "sudo").write_text(
+            '#!/bin/sh\nif [ "$1" = "-n" ]; then shift; fi\nexec "$@"\n',
+            encoding="utf-8",
+        )
+        (bin_dir / "sshd").write_text(
+            "#!/bin/sh\n"
+            "cat >/dev/null\n"
+            f'echo "$*" >> {shlex.quote(str(sshd_log))}\n'
+            f'mode="$(cat {shlex.quote(str(sshd_mode))})"\n'
+            'if [ "$1" = "-t" ]; then exit 0; fi\n'
+            'if [ "$1" = "-T" ]; then\n'
+            '  if [ "$mode" = "max0" ]; then\n'
+            '    printf "port 22\\nmaxsessions 0\\n"\n'
+            "    exit 0\n"
+            "  fi\n"
+            '  printf "port 22\\nmaxsessions 32\\n"\n'
+            "  exit 0\n"
+            "fi\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        # Stub `id` so `id -u` returns non-root uid while `id -un` fails, exercising $USER fallback
+        (bin_dir / "id").write_text(
+            '#!/bin/sh\nif [ "$1" = "-u" ]; then echo 501; exit 0; fi\nexit 1\n',
+            encoding="utf-8",
+        )
+        for script in bin_dir.iterdir():
+            script.chmod(0o755)
+
+        etc_ssh = tmp_path / "r3_etc_ssh"
+        sshd_conf_d = etc_ssh / "sshd_config.d"
+        sshd_conf_d.mkdir(parents=True)
+        (etc_ssh / "sshd_config").write_text(
+            "Include /etc/ssh/sshd_config.d/*.conf\n", encoding="utf-8"
+        )
+
+        with importlib.resources.as_file(resource) as script_path:
+            script_text = script_path.read_text(encoding="utf-8")
+
+            # 1. `maxsessions 0` is reported as overridden (effective MaxSessions=0),
+            #    unsanitized $USER is sanitized to "simbox" for `sshd -T -C`, and
+            #    unrelated "No such file or directory; does not exist" fails closed!
+            unrelated_state_dir = tmp_path / "r3_unrelated_state"
+            env_r3 = _controlled_bash_env(bin_dir)
+            env_r3["SIMBOX_SSHD_ETC_DIR"] = str(etc_ssh)
+            env_r3["SIMBOX_GUEST_STATE_DIR"] = str(unrelated_state_dir)
+            env_r3["USER"] = "alice,host=evil"
+            proc_r3 = subprocess.run(
+                [_bash_executable(), "-O", "compat32", "-s", "--", "--minimal-ui", "--no-sim-tune"],
+                input=script_text,
+                capture_output=True,
+                text=True,
+                env=env_r3,
+                timeout=15,
+                check=False,
+            )
+            assert proc_r3.returncode == 0, proc_r3.stderr
+            assert (
+                "sshd:multiplexing (overridden by sshd_config: effective MaxSessions=0)"
+                in proc_r3.stdout
+            )
+            assert "  + sshd:multiplexing" not in proc_r3.stdout
+            assert "-C user=simbox,host=localhost,addr=127.0.0.1" in sshd_log.read_text(
+                encoding="utf-8"
+            )
+            assert "alice,host=evil" not in sshd_log.read_text(encoding="utf-8")
+            assert "ui:save-state (failed to read reduceMotion preference)" in proc_r3.stdout
+            assert "ui:minimal-ui (skipped" in proc_r3.stdout
+            assert not (unrelated_state_dir / "minimal-ui.state").exists()
+            assert not (unrelated_state_dir / ".minimal-ui.lock.d").exists()
+            assert "write com.apple.universalaccess reduceMotion" not in defaults_log.read_text(
+                encoding="utf-8"
+            )
+
+            # 2. Trailing slash on SIMBOX_GUEST_STATE_DIR pointing to a symlink is rejected
+            defaults_mode.write_text("ok", encoding="utf-8")
+            real_target = tmp_path / "r3_real_target"
+            real_target.mkdir()
+            sentinel = real_target / "minimal-ui.state"
+            sentinel_body = (
+                "reduceMotion=true\n"
+                "reduceTransparency=false\n"
+                "NSAutomaticWindowAnimationsEnabled=true\n"
+            )
+            sentinel.write_text(sentinel_body, encoding="utf-8")
+            sym_state = tmp_path / "r3_sym_state"
+            sym_state.symlink_to(real_target)
+
+            env_slash = _controlled_bash_env(bin_dir)
+            env_slash["SIMBOX_SSHD_ETC_DIR"] = str(tmp_path / "missing_etc_ssh")
+            env_slash["SIMBOX_GUEST_STATE_DIR"] = f"{sym_state}///"
+
+            for extra_args, expected_msg in (
+                (["--minimal-ui", "--no-sim-tune"], "is a symlink or non-directory"),
+                (["--no-sim-tune"], "is a symlink or non-directory"),
+                (["--restore-ui", "--no-sim-tune"], "ui:restore-motion"),
+            ):
+                proc_slash = subprocess.run(
+                    [_bash_executable(), "-O", "compat32", "-s", "--", *extra_args],
+                    input=script_text,
+                    capture_output=True,
+                    text=True,
+                    env=env_slash,
+                    timeout=15,
+                    check=False,
+                )
+                assert proc_slash.returncode == 0, proc_slash.stderr
+                assert expected_msg in proc_slash.stdout
+                assert sentinel.read_text(encoding="utf-8") == sentinel_body
+                assert not (real_target / ".minimal-ui.lock.d").exists()
+
+            # 3. Concurrent `.minimal-ui.lock.d` contention skips safely across --minimal-ui,
+            #    default restore, and --restore-ui without modifying state or removing lock
+            lock_state_dir = tmp_path / "r3_locked_state"
+            lock_state_dir.mkdir()
+            ui_lock = lock_state_dir / ".minimal-ui.lock.d"
+            ui_lock.mkdir()
+            locked_state_file = lock_state_dir / "minimal-ui.state"
+            locked_state_file.write_text("# simbox: restored\n", encoding="utf-8")
+
+            env_ui_lock = _controlled_bash_env(bin_dir)
+            env_ui_lock["SIMBOX_SSHD_ETC_DIR"] = str(tmp_path / "missing_etc_ssh")
+            env_ui_lock["SIMBOX_GUEST_STATE_DIR"] = str(lock_state_dir)
+
+            defaults_log.unlink(missing_ok=True)
+            proc_lock_min = subprocess.run(
+                [_bash_executable(), "-O", "compat32", "-s", "--", "--minimal-ui", "--no-sim-tune"],
+                input=script_text,
+                capture_output=True,
+                text=True,
+                env=env_ui_lock,
+                timeout=15,
+                check=False,
+            )
+            assert proc_lock_min.returncode == 0, proc_lock_min.stderr
+            assert "ui:save-state (concurrent ui state update in progress)" in proc_lock_min.stdout
+            assert "ui:minimal-ui (skipped" in proc_lock_min.stdout
+            assert ui_lock.is_dir()
+            assert locked_state_file.read_text(encoding="utf-8") == "# simbox: restored\n"
+            assert "reduceMotion" not in defaults_log.read_text(encoding="utf-8")
+
+            locked_state_file.write_text(sentinel_body, encoding="utf-8")
+            defaults_log.unlink(missing_ok=True)
+            proc_lock_def = subprocess.run(
+                [_bash_executable(), "-O", "compat32", "-s", "--", "--no-sim-tune"],
+                input=script_text,
+                capture_output=True,
+                text=True,
+                env=env_ui_lock,
+                timeout=15,
+                check=False,
+            )
+            assert proc_lock_def.returncode == 0, proc_lock_def.stderr
+            assert (
+                "ui:restore-state (concurrent ui state update in progress)" in proc_lock_def.stdout
+            )
+            assert ui_lock.is_dir()
+            assert locked_state_file.read_text(encoding="utf-8") == sentinel_body
+            assert "reduceMotion" not in defaults_log.read_text(encoding="utf-8")
+
+            defaults_log.unlink(missing_ok=True)
+            proc_lock_restore = subprocess.run(
+                [_bash_executable(), "-O", "compat32", "-s", "--", "--restore-ui", "--no-sim-tune"],
+                input=script_text,
+                capture_output=True,
+                text=True,
+                env=env_ui_lock,
+                timeout=15,
+                check=False,
+            )
+            assert proc_lock_restore.returncode == 0, proc_lock_restore.stderr
+            assert (
+                "ui:restore-ui (concurrent ui state update in progress)" in proc_lock_restore.stdout
+            )
+            assert ui_lock.is_dir()
+            assert locked_state_file.read_text(encoding="utf-8") == sentinel_body
+            assert "reduceMotion" not in defaults_log.read_text(encoding="utf-8")
+            ui_lock.rmdir()
+
+            # 4. SIGTERM while holding `.minimal-ui.lock.d` cleans up UI_STATE_LOCK_DIR via trap
+            defaults_mode.write_text("block_for_sigterm", encoding="utf-8")
+            sig_state_dir = tmp_path / "r3_sig_state"
+            sig_ready = tmp_path / "ui_sig.ready"
+            env_ui_sig = _controlled_bash_env(bin_dir)
+            env_ui_sig["SIMBOX_SSHD_ETC_DIR"] = str(tmp_path / "missing_etc_ssh")
+            env_ui_sig["SIMBOX_GUEST_STATE_DIR"] = str(sig_state_dir)
+            proc_ui_sig = subprocess.Popen(
+                [_bash_executable(), "-O", "compat32", "-s", "--", "--minimal-ui", "--no-sim-tune"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env_ui_sig,
+                start_new_session=True,
+            )
+            try:
+                assert proc_ui_sig.stdin is not None
+                proc_ui_sig.stdin.write(script_text)
+                proc_ui_sig.stdin.close()
+                deadline = time.monotonic() + 10.0
+                while not sig_ready.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                assert sig_ready.exists(), "defaults stub did not reach locked read step"
+                assert (sig_state_dir / ".minimal-ui.lock.d").is_dir()
+                os.killpg(proc_ui_sig.pid, signal.SIGTERM)
+                proc_ui_sig.wait(timeout=10.0)
+            finally:
+                if proc_ui_sig.poll() is None:
+                    with contextlib.suppress(OSError):
+                        os.killpg(proc_ui_sig.pid, signal.SIGKILL)
+                    proc_ui_sig.wait(timeout=5.0)
+                if proc_ui_sig.stdout is not None:
+                    proc_ui_sig.stdout.close()
+                if proc_ui_sig.stderr is not None:
+                    proc_ui_sig.stderr.close()
+
+            assert proc_ui_sig.returncode == 143
+            assert not (sig_state_dir / ".minimal-ui.lock.d").exists()
+
+            # 5. Failed `rmdir` on SSHD_LOCK_DIR prints warning to stderr
+            defaults_mode.write_text("ok", encoding="utf-8")
+            sshd_mode.write_text("ok", encoding="utf-8")
+            real_rmdir = next(
+                (p for p in ("/usr/bin/rmdir", "/bin/rmdir") if os.path.exists(p)), None
+            )
+            assert real_rmdir is not None
+            (bin_dir / "rmdir").write_text(
+                "#!/bin/sh\n"
+                'for arg in "$@"; do\n'
+                '  case "$arg" in\n'
+                "    */.99-simbox.lock.d) exit 1 ;;\n"
+                "  esac\n"
+                "done\n"
+                f'exec {shlex.quote(real_rmdir)} "$@"\n',
+                encoding="utf-8",
+            )
+            (bin_dir / "rmdir").chmod(0o755)
+            proc_rmdir_warn = subprocess.run(
+                [_bash_executable(), "-O", "compat32", "-s", "--", "--no-sim-tune"],
+                input=script_text,
+                capture_output=True,
+                text=True,
+                env=env_r3,
+                timeout=15,
+                check=False,
+            )
+            assert proc_rmdir_warn.returncode == 0
+            assert "warning: failed to remove sshd lock directory:" in proc_rmdir_warn.stderr
+            (sshd_conf_d / ".99-simbox.lock.d").rmdir()
+            (bin_dir / "rmdir").unlink()
+
+            # 6. UI_STATE_LOCK_DIR stays held across all three --minimal-ui defaults writes
+            lock_check_dir = tmp_path / "r3_lock_held_state"
+            lock_observed_log = tmp_path / "r3_lock_observed.log"
+            (bin_dir / "defaults").write_text(
+                "#!/bin/sh\n"
+                "cat >/dev/null\n"
+                'if [ "$1" = "read" ]; then echo 0; exit 0; fi\n'
+                'if [ "$1" = "write" ] && [ "$3" = "reduceMotion" ]; then\n'
+                f"  if [ -d {shlex.quote(str(lock_check_dir / '.minimal-ui.lock.d'))} ]; then\n"
+                f'    echo "LOCK_HELD" >> {shlex.quote(str(lock_observed_log))}\n'
+                "  else\n"
+                f'    echo "LOCK_MISSING" >> {shlex.quote(str(lock_observed_log))}\n'
+                "  fi\n"
+                "fi\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            (bin_dir / "defaults").chmod(0o755)
+            env_lock_held = dict(env_r3)
+            env_lock_held["SIMBOX_GUEST_STATE_DIR"] = str(lock_check_dir)
+            for _ in range(2):
+                proc_lh = subprocess.run(
+                    [
+                        _bash_executable(),
+                        "-O",
+                        "compat32",
+                        "-s",
+                        "--",
+                        "--minimal-ui",
+                        "--no-sim-tune",
+                    ],
+                    input=script_text,
+                    capture_output=True,
+                    text=True,
+                    env=env_lock_held,
+                    timeout=15,
+                    check=False,
+                )
+                assert proc_lh.returncode == 0, proc_lh.stderr
+                assert "  + ui:reduce-motion" in proc_lh.stdout
+                assert not (lock_check_dir / ".minimal-ui.lock.d").exists()
+            assert lock_observed_log.read_text(encoding="utf-8").splitlines() == [
+                "LOCK_HELD",
+                "LOCK_HELD",
+            ]

@@ -25,6 +25,9 @@ SSHD_PRESERVE_BACKUP=0
 SSHD_VALIDATION_PENDING=0
 SSHD_HAD_BACKUP=0
 SSHD_TARGET_CONF=""
+SSHD_LOCK_DIR=""
+UI_STATE_LOCK_DIR=""
+UI_STATE_TMP=""
 
 usage() {
   echo "Usage: debloat-macos.sh [--minimal-ui | --restore-ui] [--no-sim-tune] [--sim-udid <UDID>]"
@@ -126,19 +129,28 @@ rollback_sshd_dropin() {
     fi
   elif [[ -n "${SSHD_TARGET_CONF:-}" ]]; then
     SSHD_PRESERVE_BACKUP=0
-    if exec_privileged test -e "$SSHD_TARGET_CONF" >/dev/null 2>&1; then
-      if exec_privileged rm -f -- "$SSHD_TARGET_CONF" >/dev/null 2>&1; then
-        SSHD_TARGET_CONF=""
-      else
-        echo "warning: sshd rollback failed; could not remove unvalidated config at: ${SSHD_TARGET_CONF}" >&2
-        rc=1
-      fi
-    else
+    if exec_privileged rm -f -- "$SSHD_TARGET_CONF" >/dev/null 2>&1; then
       SSHD_TARGET_CONF=""
+    else
+      echo "warning: sshd rollback failed; could not remove unvalidated config at: ${SSHD_TARGET_CONF}" >&2
+      rc=1
     fi
   fi
   SSHD_VALIDATION_PENDING=0
   return "$rc"
+}
+
+cleanup_ui_state_temps() {
+  if [[ -n "${UI_STATE_TMP:-}" ]]; then
+    rm -f -- "$UI_STATE_TMP" </dev/null >/dev/null 2>&1 || true
+    UI_STATE_TMP=""
+  fi
+  if [[ -n "${UI_STATE_LOCK_DIR:-}" ]]; then
+    if ! rmdir -- "$UI_STATE_LOCK_DIR" </dev/null >/dev/null 2>&1; then
+      echo "warning: failed to remove ui state lock directory: ${UI_STATE_LOCK_DIR}" >&2
+    fi
+    UI_STATE_LOCK_DIR=""
+  fi
 }
 
 cleanup_sshd_temps() {
@@ -153,12 +165,23 @@ cleanup_sshd_temps() {
     exec_privileged rm -f -- "$SSHD_BACKUP_TMP" >/dev/null 2>&1 || true
     SSHD_BACKUP_TMP=""
   fi
+  if [[ -n "${SSHD_LOCK_DIR:-}" ]]; then
+    if ! exec_privileged rmdir -- "$SSHD_LOCK_DIR" >/dev/null 2>&1; then
+      echo "warning: failed to remove sshd lock directory: ${SSHD_LOCK_DIR}" >&2
+    fi
+    SSHD_LOCK_DIR=""
+  fi
 }
 
-trap cleanup_sshd_temps EXIT
-trap 'cleanup_sshd_temps; exit 129' HUP
-trap 'cleanup_sshd_temps; exit 130' INT
-trap 'cleanup_sshd_temps; exit 143' TERM
+cleanup_temps() {
+  cleanup_ui_state_temps
+  cleanup_sshd_temps
+}
+
+trap cleanup_temps EXIT
+trap 'cleanup_temps; exit 129' HUP
+trap 'cleanup_temps; exit 130' INT
+trap 'cleanup_temps; exit 143' TERM
 
 run_privileged() {
   local label="$1"
@@ -211,35 +234,209 @@ run_user_default "siri:declined" defaults write com.apple.Siri UserHasDeclinedEn
 # with pre-change state capture, or explicitly reset via --restore-ui.
 if [[ -n "${SIMBOX_GUEST_STATE_DIR:-}" ]]; then
   STATE_DIR="$SIMBOX_GUEST_STATE_DIR"
-  MINIMAL_UI_STATE_FILE="${STATE_DIR}/minimal-ui.state"
 elif [[ -n "${HOME:-}" ]]; then
   STATE_DIR="${HOME}/.local/state/simbox"
-  MINIMAL_UI_STATE_FILE="${STATE_DIR}/minimal-ui.state"
 else
   STATE_DIR=""
-  MINIMAL_UI_STATE_FILE=""
 fi
+while [[ "$STATE_DIR" != "/" && "$STATE_DIR" == */ ]]; do
+  STATE_DIR="${STATE_DIR%/}"
+done
+if [[ -n "$STATE_DIR" ]]; then
+  if [[ "$STATE_DIR" == "/" ]]; then
+    MINIMAL_UI_STATE_FILE="/minimal-ui.state"
+    UI_STATE_LOCK_PATH="/.minimal-ui.lock.d"
+  else
+    MINIMAL_UI_STATE_FILE="${STATE_DIR}/minimal-ui.state"
+    UI_STATE_LOCK_PATH="${STATE_DIR}/.minimal-ui.lock.d"
+  fi
+else
+  MINIMAL_UI_STATE_FILE=""
+  UI_STATE_LOCK_PATH=""
+fi
+
+is_defaults_absence_error() {
+  local msg="$1"
+  if [[ -z "$msg" ]]; then
+    return 1
+  fi
+  printf '%s\n' "$msg" | LC_ALL=C grep -Eiq '(domain/default pair of .*does not exist|domain[[:space:]]+[^[:space:]].*(does not exist|not found))'
+}
 
 read_user_default_bool() {
   local domain="$1"
   local key="$2"
-  local raw=""
-  if ! raw="$(defaults read "$domain" "$key" </dev/null 2>/dev/null)"; then
-    printf '%s\n' "__UNSET__"
-    return 0
+  local out=""
+  local rc=0
+  out="$(defaults read "$domain" "$key" </dev/null 2>&1)" || rc=$?
+  if [[ "$rc" -ne 0 ]]; then
+    if is_defaults_absence_error "$out"; then
+      printf '%s\n' "__UNSET__"
+      return 0
+    fi
+    return 1
   fi
-  raw="$(printf '%s' "$raw" | tr -d '[:space:]')"
+  local raw=""
+  raw="$(printf '%s' "$out" | tr -d '[:space:]')"
   case "$raw" in
     1|true|TRUE|True|yes|YES|Yes)
       printf '%s\n' "true"
+      return 0
       ;;
     0|false|FALSE|False|no|NO|No)
       printf '%s\n' "false"
+      return 0
       ;;
     *)
-      printf '%s\n' "__UNSET__"
+      return 1
       ;;
   esac
+}
+
+PARSED_UI_STATE_STATUS=""
+PARSED_UI_MOTION=""
+PARSED_UI_TRANS=""
+PARSED_UI_ANIM=""
+
+parse_minimal_ui_state_file() {
+  local state_file="$1"
+  PARSED_UI_STATE_STATUS="invalid"
+  PARSED_UI_MOTION=""
+  PARSED_UI_TRANS=""
+  PARSED_UI_ANIM=""
+
+  if [[ -L "$state_file" || ! -f "$state_file" ]]; then
+    PARSED_UI_STATE_STATUS="invalid"
+    return 1
+  fi
+  if [[ ! -r "$state_file" ]]; then
+    PARSED_UI_STATE_STATUS="unreadable"
+    return 1
+  fi
+
+  local state_content=""
+  if ! state_content="$(cat -- "$state_file" </dev/null 2>/dev/null)"; then
+    PARSED_UI_STATE_STATUS="unreadable"
+    return 1
+  fi
+
+  local line=""
+  local key=""
+  local val=""
+  local non_empty_lines=0
+  local saw_restored_marker=0
+  local saved_motion=""
+  local saved_trans=""
+  local saved_anim=""
+  local seen_motion=0
+  local seen_trans=0
+  local seen_anim=0
+
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    if [[ -z "$line" ]]; then
+      continue
+    fi
+    non_empty_lines=$((non_empty_lines + 1))
+    if [[ "$line" == "# simbox: restored" ]]; then
+      if [[ "$saw_restored_marker" -ne 0 || "$non_empty_lines" -gt 1 ]]; then
+        PARSED_UI_STATE_STATUS="invalid"
+        return 1
+      fi
+      saw_restored_marker=1
+      continue
+    fi
+    if [[ "$saw_restored_marker" -ne 0 ]]; then
+      PARSED_UI_STATE_STATUS="invalid"
+      return 1
+    fi
+    case "$line" in
+      *=*)
+        key="${line%%=*}"
+        val="${line#*=}"
+        ;;
+      *)
+        PARSED_UI_STATE_STATUS="invalid"
+        return 1
+        ;;
+    esac
+    case "$val" in
+      true|false|__UNSET__) ;;
+      *)
+        PARSED_UI_STATE_STATUS="invalid"
+        return 1
+        ;;
+    esac
+    case "$key" in
+      reduceMotion)
+        if [[ "$seen_motion" -ne 0 ]]; then
+          PARSED_UI_STATE_STATUS="invalid"
+          return 1
+        fi
+        seen_motion=1
+        saved_motion="$val"
+        ;;
+      reduceTransparency)
+        if [[ "$seen_trans" -ne 0 ]]; then
+          PARSED_UI_STATE_STATUS="invalid"
+          return 1
+        fi
+        seen_trans=1
+        saved_trans="$val"
+        ;;
+      NSAutomaticWindowAnimationsEnabled)
+        if [[ "$seen_anim" -ne 0 ]]; then
+          PARSED_UI_STATE_STATUS="invalid"
+          return 1
+        fi
+        seen_anim=1
+        saved_anim="$val"
+        ;;
+      *)
+        PARSED_UI_STATE_STATUS="invalid"
+        return 1
+        ;;
+    esac
+  done <<EOF
+$state_content
+EOF
+
+  if [[ "$saw_restored_marker" -eq 1 && "$non_empty_lines" -eq 1 ]]; then
+    PARSED_UI_STATE_STATUS="restored"
+    return 0
+  fi
+
+  if [[ "$seen_motion" -ne 1 || "$seen_trans" -ne 1 || "$seen_anim" -ne 1 ]]; then
+    PARSED_UI_STATE_STATUS="invalid"
+    return 1
+  fi
+
+  PARSED_UI_MOTION="$saved_motion"
+  PARSED_UI_TRANS="$saved_trans"
+  PARSED_UI_ANIM="$saved_anim"
+  PARSED_UI_STATE_STATUS="valid"
+  return 0
+}
+
+clear_minimal_ui_state_file() {
+  if [[ -z "$STATE_DIR" || -z "$MINIMAL_UI_STATE_FILE" ]]; then
+    return 0
+  fi
+  if [[ -L "$STATE_DIR" || ! -d "$STATE_DIR" || -L "$MINIMAL_UI_STATE_FILE" || ! -f "$MINIMAL_UI_STATE_FILE" ]]; then
+    return 0
+  fi
+  if rm -f -- "$MINIMAL_UI_STATE_FILE" </dev/null >/dev/null 2>&1; then
+    return 0
+  fi
+  SKIPPED+=("ui:restore-state (restored prefs, but failed to remove ${MINIMAL_UI_STATE_FILE})")
+  if [[ ! -L "$MINIMAL_UI_STATE_FILE" && -f "$MINIMAL_UI_STATE_FILE" && -w "$MINIMAL_UI_STATE_FILE" ]]; then
+    if ! printf '# simbox: restored\n' 2>/dev/null > "$MINIMAL_UI_STATE_FILE"; then
+      echo "warning: failed to remove or mark restored state file: ${MINIMAL_UI_STATE_FILE}" >&2
+    fi
+  else
+    echo "warning: failed to remove or mark restored state file: ${MINIMAL_UI_STATE_FILE}" >&2
+  fi
+  return 0
 }
 
 save_minimal_ui_state_if_needed() {
@@ -251,40 +448,96 @@ save_minimal_ui_state_if_needed() {
     SKIPPED+=("ui:save-state (${STATE_DIR} is a symlink or non-directory)")
     return 1
   fi
-  if [[ -L "$MINIMAL_UI_STATE_FILE" || ( -e "$MINIMAL_UI_STATE_FILE" && ! -f "$MINIMAL_UI_STATE_FILE" ) ]]; then
-    SKIPPED+=("ui:save-state (${MINIMAL_UI_STATE_FILE} is a symlink or non-regular file)")
-    return 1
+  if [[ ! -d "$STATE_DIR" ]]; then
+    if ! mkdir -p -- "$STATE_DIR" </dev/null >/dev/null 2>&1; then
+      SKIPPED+=("ui:save-state (failed to create ${STATE_DIR})")
+      return 1
+    fi
   fi
-  if [[ -f "$MINIMAL_UI_STATE_FILE" ]]; then
-    return 0
-  fi
-  if ! mkdir -p -- "$STATE_DIR" </dev/null >/dev/null 2>&1; then
-    SKIPPED+=("ui:save-state (failed to create ${STATE_DIR})")
+  if [[ -L "$STATE_DIR" || ! -d "$STATE_DIR" ]]; then
+    SKIPPED+=("ui:save-state (${STATE_DIR} is a symlink or non-directory)")
     return 1
   fi
   chmod -- 700 "$STATE_DIR" </dev/null >/dev/null 2>&1 || true
 
+  if ! mkdir -- "$UI_STATE_LOCK_PATH" </dev/null >/dev/null 2>&1; then
+    if [[ -e "$UI_STATE_LOCK_PATH" || -L "$UI_STATE_LOCK_PATH" ]]; then
+      SKIPPED+=("ui:save-state (concurrent ui state update in progress)")
+    else
+      SKIPPED+=("ui:save-state (could not lock ${STATE_DIR})")
+    fi
+    return 1
+  fi
+  UI_STATE_LOCK_DIR="$UI_STATE_LOCK_PATH"
+
+  local had_restored_marker=0
+  if [[ -L "$MINIMAL_UI_STATE_FILE" || ( -e "$MINIMAL_UI_STATE_FILE" && ! -f "$MINIMAL_UI_STATE_FILE" ) ]]; then
+    cleanup_ui_state_temps
+    SKIPPED+=("ui:save-state (${MINIMAL_UI_STATE_FILE} is a symlink or non-regular file)")
+    return 1
+  fi
+  if [[ -f "$MINIMAL_UI_STATE_FILE" ]]; then
+    if parse_minimal_ui_state_file "$MINIMAL_UI_STATE_FILE"; then
+      if [[ "$PARSED_UI_STATE_STATUS" == "valid" ]]; then
+        # Keep UI_STATE_LOCK_DIR held across the caller's defaults writes.
+        return 0
+      fi
+      had_restored_marker=1
+    else
+      cleanup_ui_state_temps
+      SKIPPED+=("ui:save-state (existing snapshot is invalid or unusable)")
+      return 1
+    fi
+  fi
+
   local prev_motion=""
   local prev_trans=""
   local prev_anim=""
-  local tmp_state=""
-  prev_motion="$(read_user_default_bool com.apple.universalaccess reduceMotion)"
-  prev_trans="$(read_user_default_bool com.apple.universalaccess reduceTransparency)"
-  prev_anim="$(read_user_default_bool NSGlobalDomain NSAutomaticWindowAnimationsEnabled)"
+  if ! prev_motion="$(read_user_default_bool com.apple.universalaccess reduceMotion)"; then
+    cleanup_ui_state_temps
+    SKIPPED+=("ui:save-state (failed to read reduceMotion preference)")
+    return 1
+  fi
+  if ! prev_trans="$(read_user_default_bool com.apple.universalaccess reduceTransparency)"; then
+    cleanup_ui_state_temps
+    SKIPPED+=("ui:save-state (failed to read reduceTransparency preference)")
+    return 1
+  fi
+  if ! prev_anim="$(read_user_default_bool NSGlobalDomain NSAutomaticWindowAnimationsEnabled)"; then
+    cleanup_ui_state_temps
+    SKIPPED+=("ui:save-state (failed to read NSAutomaticWindowAnimationsEnabled preference)")
+    return 1
+  fi
 
-  tmp_state="$(mktemp "${STATE_DIR}/.minimal-ui.state.tmp.XXXXXX" </dev/null 2>/dev/null || true)"
-  if [[ -z "$tmp_state" ]]; then
+  local state_dir_prefix="${STATE_DIR%/}"
+  UI_STATE_TMP="$(mktemp "${state_dir_prefix}/.minimal-ui.state.tmp.XXXXXX" </dev/null 2>/dev/null || true)"
+  if [[ -z "$UI_STATE_TMP" ]]; then
+    cleanup_ui_state_temps
     SKIPPED+=("ui:save-state (mktemp failed)")
     return 1
   fi
-  if ! chmod -- 600 "$tmp_state" </dev/null >/dev/null 2>&1 \
+  if ! chmod -- 600 "$UI_STATE_TMP" </dev/null >/dev/null 2>&1 \
     || ! printf 'reduceMotion=%s\nreduceTransparency=%s\nNSAutomaticWindowAnimationsEnabled=%s\n' \
-         "$prev_motion" "$prev_trans" "$prev_anim" > "$tmp_state" \
-    || ! mv -f -- "$tmp_state" "$MINIMAL_UI_STATE_FILE" </dev/null >/dev/null 2>&1; then
-    rm -f -- "$tmp_state" </dev/null >/dev/null 2>&1 || true
+         "$prev_motion" "$prev_trans" "$prev_anim" > "$UI_STATE_TMP"; then
+    cleanup_ui_state_temps
     SKIPPED+=("ui:save-state (failed to write ${MINIMAL_UI_STATE_FILE})")
     return 1
   fi
+  if [[ "$had_restored_marker" -eq 1 ]]; then
+    if ! rm -f -- "$MINIMAL_UI_STATE_FILE" </dev/null >/dev/null 2>&1; then
+      cleanup_ui_state_temps
+      SKIPPED+=("ui:save-state (failed to replace restored marker ${MINIMAL_UI_STATE_FILE})")
+      return 1
+    fi
+  fi
+  if ! ln -- "$UI_STATE_TMP" "$MINIMAL_UI_STATE_FILE" </dev/null >/dev/null 2>&1; then
+    cleanup_ui_state_temps
+    SKIPPED+=("ui:save-state (could not atomically publish ${MINIMAL_UI_STATE_FILE}; concurrent update or write error)")
+    return 1
+  fi
+  # Remove staging temp only; keep UI_STATE_LOCK_DIR held until defaults writes finish.
+  rm -f -- "$UI_STATE_TMP" </dev/null >/dev/null 2>&1 || true
+  UI_STATE_TMP=""
   return 0
 }
 
@@ -294,11 +547,21 @@ restore_user_default_bool() {
   local key="$3"
   local val="$4"
   if [[ "$val" == "__UNSET__" ]]; then
-    if defaults delete "$domain" "$key" </dev/null >/dev/null 2>&1; then
+    local del_out=""
+    local del_rc=0
+    del_out="$(defaults delete "$domain" "$key" </dev/null 2>&1)" || del_rc=$?
+    if [[ "$del_rc" -eq 0 ]]; then
       APPLIED+=("$label")
       return 0
     fi
-    if ! defaults read "$domain" "$key" </dev/null >/dev/null 2>&1; then
+    if is_defaults_absence_error "$del_out"; then
+      APPLIED+=("$label")
+      return 0
+    fi
+    local read_out=""
+    local read_rc=0
+    read_out="$(defaults read "$domain" "$key" </dev/null 2>&1)" || read_rc=$?
+    if [[ "$read_rc" -ne 0 ]] && is_defaults_absence_error "$read_out"; then
       APPLIED+=("$label")
       return 0
     fi
@@ -321,84 +584,56 @@ restore_minimal_ui_from_state() {
     SKIPPED+=("ui:restore-state (${STATE_DIR} is a symlink or non-directory)")
     return 0
   fi
+  if [[ ! -d "$STATE_DIR" ]]; then
+    return 0
+  fi
+  if ! mkdir -- "$UI_STATE_LOCK_PATH" </dev/null >/dev/null 2>&1; then
+    if [[ -e "$UI_STATE_LOCK_PATH" || -L "$UI_STATE_LOCK_PATH" ]]; then
+      SKIPPED+=("ui:restore-state (concurrent ui state update in progress)")
+    elif [[ -e "$MINIMAL_UI_STATE_FILE" || -L "$MINIMAL_UI_STATE_FILE" ]]; then
+      SKIPPED+=("ui:restore-state (could not lock ${STATE_DIR})")
+    fi
+    return 0
+  fi
+  UI_STATE_LOCK_DIR="$UI_STATE_LOCK_PATH"
+
   if [[ -L "$MINIMAL_UI_STATE_FILE" || ( -e "$MINIMAL_UI_STATE_FILE" && ! -f "$MINIMAL_UI_STATE_FILE" ) ]]; then
+    cleanup_ui_state_temps
     SKIPPED+=("ui:restore-state (${MINIMAL_UI_STATE_FILE} is a symlink or non-regular file)")
     return 0
   fi
   if [[ ! -f "$MINIMAL_UI_STATE_FILE" ]]; then
+    cleanup_ui_state_temps
     return 0
   fi
-  if [[ ! -r "$MINIMAL_UI_STATE_FILE" ]]; then
-    SKIPPED+=("ui:restore-state (state file unreadable)")
+  if ! parse_minimal_ui_state_file "$MINIMAL_UI_STATE_FILE"; then
+    cleanup_ui_state_temps
+    if [[ "$PARSED_UI_STATE_STATUS" == "unreadable" ]]; then
+      SKIPPED+=("ui:restore-state (state file unreadable)")
+    else
+      SKIPPED+=("ui:restore-state (invalid state file ${MINIMAL_UI_STATE_FILE})")
+    fi
+    return 0
+  fi
+  if [[ "$PARSED_UI_STATE_STATUS" == "restored" ]]; then
+    cleanup_ui_state_temps
     return 0
   fi
   if ! command -v defaults >/dev/null 2>&1; then
+    cleanup_ui_state_temps
     SKIPPED+=("ui:restore-state (defaults command not available)")
     return 0
   fi
 
-  local saved_motion=""
-  local saved_trans=""
-  local saved_anim=""
-  local line=""
-  local key=""
-  local val=""
-  local invalid=0
-  local state_content=""
-
-  if ! state_content="$(cat -- "$MINIMAL_UI_STATE_FILE" </dev/null 2>/dev/null)"; then
-    SKIPPED+=("ui:restore-state (state file unreadable)")
-    return 0
-  fi
-
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    line="${line%$'\r'}"
-    if [[ -z "$line" ]]; then
-      continue
-    fi
-    case "$line" in
-      *=*)
-        key="${line%%=*}"
-        val="${line#*=}"
-        ;;
-      *)
-        invalid=1
-        break
-        ;;
-    esac
-    case "$val" in
-      true|false|__UNSET__) ;;
-      *)
-        invalid=1
-        break
-        ;;
-    esac
-    case "$key" in
-      reduceMotion) saved_motion="$val" ;;
-      reduceTransparency) saved_trans="$val" ;;
-      NSAutomaticWindowAnimationsEnabled) saved_anim="$val" ;;
-      *)
-        invalid=1
-        break
-        ;;
-    esac
-  done <<EOF
-$state_content
-EOF
-
-  if [[ "$invalid" -ne 0 || -z "$saved_motion" || -z "$saved_trans" || -z "$saved_anim" ]]; then
-    SKIPPED+=("ui:restore-state (invalid state file ${MINIMAL_UI_STATE_FILE})")
-    return 0
-  fi
-
   local restore_ok=1
-  restore_user_default_bool "ui:restore-motion" com.apple.universalaccess reduceMotion "$saved_motion" || restore_ok=0
-  restore_user_default_bool "ui:restore-transparency" com.apple.universalaccess reduceTransparency "$saved_trans" || restore_ok=0
-  restore_user_default_bool "ui:restore-window-anim" NSGlobalDomain NSAutomaticWindowAnimationsEnabled "$saved_anim" || restore_ok=0
+  restore_user_default_bool "ui:restore-motion" com.apple.universalaccess reduceMotion "$PARSED_UI_MOTION" || restore_ok=0
+  restore_user_default_bool "ui:restore-transparency" com.apple.universalaccess reduceTransparency "$PARSED_UI_TRANS" || restore_ok=0
+  restore_user_default_bool "ui:restore-window-anim" NSGlobalDomain NSAutomaticWindowAnimationsEnabled "$PARSED_UI_ANIM" || restore_ok=0
 
-  if [[ "$restore_ok" -eq 1 && -n "$STATE_DIR" && ! -L "$STATE_DIR" && -d "$STATE_DIR" && ! -L "$MINIMAL_UI_STATE_FILE" && -f "$MINIMAL_UI_STATE_FILE" ]]; then
-    rm -f -- "$MINIMAL_UI_STATE_FILE" </dev/null >/dev/null 2>&1 || true
+  if [[ "$restore_ok" -eq 1 ]]; then
+    clear_minimal_ui_state_file
   fi
+  cleanup_ui_state_temps
 }
 
 run_user_default "ui:dock-no-delay" defaults write com.apple.dock autohide-time-modifier -float 0
@@ -411,17 +646,30 @@ if [[ "$MINIMAL_UI" -eq 1 ]]; then
     run_user_default "ui:reduce-motion" defaults write com.apple.universalaccess reduceMotion -bool true
     run_user_default "ui:reduce-transparency" defaults write com.apple.universalaccess reduceTransparency -bool true
     run_user_default "ui:disable-window-anim" defaults write NSGlobalDomain NSAutomaticWindowAnimationsEnabled -bool false
+    cleanup_ui_state_temps
   else
     SKIPPED+=("ui:minimal-ui (skipped because pre-change state could not be saved)")
   fi
 elif [[ "$RESTORE_UI" -eq 1 ]]; then
   if command -v defaults >/dev/null 2>&1; then
-    restore_ui_ok=1
-    restore_user_default_bool "ui:restore-motion" com.apple.universalaccess reduceMotion "false" || restore_ui_ok=0
-    restore_user_default_bool "ui:restore-transparency" com.apple.universalaccess reduceTransparency "false" || restore_ui_ok=0
-    restore_user_default_bool "ui:restore-window-anim" NSGlobalDomain NSAutomaticWindowAnimationsEnabled "true" || restore_ui_ok=0
-    if [[ "$restore_ui_ok" -eq 1 && -n "$STATE_DIR" && ! -L "$STATE_DIR" && -d "$STATE_DIR" && -n "$MINIMAL_UI_STATE_FILE" && ! -L "$MINIMAL_UI_STATE_FILE" && -f "$MINIMAL_UI_STATE_FILE" ]]; then
-      rm -f -- "$MINIMAL_UI_STATE_FILE" </dev/null >/dev/null 2>&1 || true
+    restore_ui_can_run=1
+    if [[ -n "$STATE_DIR" && ! -L "$STATE_DIR" && -d "$STATE_DIR" ]]; then
+      if mkdir -- "$UI_STATE_LOCK_PATH" </dev/null >/dev/null 2>&1; then
+        UI_STATE_LOCK_DIR="$UI_STATE_LOCK_PATH"
+      elif [[ -e "$UI_STATE_LOCK_PATH" || -L "$UI_STATE_LOCK_PATH" ]]; then
+        SKIPPED+=("ui:restore-ui (concurrent ui state update in progress)")
+        restore_ui_can_run=0
+      fi
+    fi
+    if [[ "$restore_ui_can_run" -eq 1 ]]; then
+      restore_ui_ok=1
+      restore_user_default_bool "ui:restore-motion" com.apple.universalaccess reduceMotion "false" || restore_ui_ok=0
+      restore_user_default_bool "ui:restore-transparency" com.apple.universalaccess reduceTransparency "false" || restore_ui_ok=0
+      restore_user_default_bool "ui:restore-window-anim" NSGlobalDomain NSAutomaticWindowAnimationsEnabled "true" || restore_ui_ok=0
+      if [[ "$restore_ui_ok" -eq 1 ]]; then
+        clear_minimal_ui_state_file
+      fi
+      cleanup_ui_state_temps
     fi
   else
     SKIPPED+=("ui:restore-motion (defaults command not available)")
@@ -601,36 +849,49 @@ tune_sshd_multiplexing() {
     SKIPPED+=("sshd:multiplexing (${sshd_conf_d} directory not found)")
     return 0
   fi
-  if exec_privileged test -L "$sshd_conf" >/dev/null 2>&1 \
-    || ! exec_privileged test -f "$sshd_conf" >/dev/null 2>&1 \
-    || ! exec_privileged grep -Eiq -e '^[[:space:]]*include[[:space:]]+[^#]*sshd_config\.d/(\*|\*\.conf)([[:space:]]|$|")' -- "$sshd_conf" >/dev/null 2>&1; then
-    SKIPPED+=("sshd:multiplexing (sshd_config does not include sshd_config.d)")
-    return 0
-  fi
-  if exec_privileged test -L "$target_conf" >/dev/null 2>&1 \
-    || { exec_privileged test -e "$target_conf" >/dev/null 2>&1 && ! exec_privileged test -f "$target_conf" >/dev/null 2>&1; }; then
-    SKIPPED+=("sshd:multiplexing (${target_conf} is a symlink or non-regular file)")
-    return 0
-  fi
 
   local stage_tmp=""
   local backup_tmp=""
   local had_backup=0
+  local lock_dir="${sshd_conf_d}/.99-simbox.lock.d"
   SSHD_STAGE_TMP=""
   SSHD_BACKUP_TMP=""
   SSHD_PRESERVE_BACKUP=0
   SSHD_VALIDATION_PENDING=0
   SSHD_HAD_BACKUP=0
   SSHD_TARGET_CONF=""
+  SSHD_LOCK_DIR=""
+
+  if ! exec_privileged mkdir -- "$lock_dir" >/dev/null 2>&1; then
+    SKIPPED+=("sshd:multiplexing (another simbox sshd update is in progress)")
+    return 0
+  fi
+  SSHD_LOCK_DIR="$lock_dir"
+
+  if exec_privileged test -L "$sshd_conf" >/dev/null 2>&1 \
+    || ! exec_privileged test -f "$sshd_conf" >/dev/null 2>&1 \
+    || ! exec_privileged grep -Eiq -e '^[[:space:]]*include[[:space:]]+[^#]*sshd_config\.d/(\*|\*\.conf)([[:space:]]|$|")' -- "$sshd_conf" >/dev/null 2>&1; then
+    cleanup_sshd_temps
+    SKIPPED+=("sshd:multiplexing (sshd_config does not include sshd_config.d)")
+    return 0
+  fi
+  if exec_privileged test -L "$target_conf" >/dev/null 2>&1 \
+    || { exec_privileged test -e "$target_conf" >/dev/null 2>&1 && ! exec_privileged test -f "$target_conf" >/dev/null 2>&1; }; then
+    cleanup_sshd_temps
+    SKIPPED+=("sshd:multiplexing (${target_conf} is a symlink or non-regular file)")
+    return 0
+  fi
 
   if ! exec_privileged test -L "$target_conf" >/dev/null 2>&1 \
     && exec_privileged test -f "$target_conf" >/dev/null 2>&1; then
     if ! is_simbox_managed_sshd_dropin "$target_conf"; then
+      cleanup_sshd_temps
       SKIPPED+=("sshd:multiplexing (existing drop-in has custom administrator settings; left untouched)")
       return 0
     fi
     backup_tmp="$(exec_privileged mktemp "${sshd_conf_d}/.99-simbox.tmp.XXXXXX" 2>/dev/null || true)"
     if [[ -z "$backup_tmp" ]]; then
+      cleanup_sshd_temps
       SKIPPED+=("sshd:multiplexing (backup mktemp failed)")
       return 0
     fi
@@ -688,8 +949,37 @@ EOF
     SSHD_PRESERVE_BACKUP=0
     SSHD_HAD_BACKUP=0
     SSHD_TARGET_CONF=""
+
+    local target_user=""
+    target_user="$(id -un </dev/null 2>/dev/null || printf '%s' "${USER:-simbox}")"
+    case "$target_user" in
+      ''|*[!A-Za-z0-9._-]*)
+        target_user="simbox"
+        ;;
+    esac
+    local eff_out=""
+    local eff_rc=0
+    local eff_max=""
+    eff_out="$(exec_privileged "$sshd_bin" -T -f "$sshd_conf" -C "user=${target_user},host=localhost,addr=127.0.0.1" 2>/dev/null)" || eff_rc=$?
+    if [[ "$eff_rc" -eq 0 && -n "$eff_out" ]]; then
+      eff_max="$(printf '%s\n' "$eff_out" | tr -d '\r' | LC_ALL=C grep -Eim 1 '^[[:space:]]*maxsessions[[:space:]]+[0-9]+[[:space:]]*$' | LC_ALL=C awk '{print $2}' || true)"
+    fi
+
     cleanup_sshd_temps
-    APPLIED+=("sshd:multiplexing")
+
+    case "$eff_max" in
+      ''|*[!0-9]*)
+        APPLIED+=("sshd:multiplexing")
+        ;;
+      *)
+        local eff_max_dec=$((10#$eff_max))
+        if [[ "$eff_max_dec" -lt 32 ]]; then
+          SKIPPED+=("sshd:multiplexing (overridden by sshd_config: effective MaxSessions=${eff_max_dec})")
+        else
+          APPLIED+=("sshd:multiplexing")
+        fi
+        ;;
+    esac
   else
     local saved_backup="${SSHD_BACKUP_TMP:-}"
     local saved_target="${SSHD_TARGET_CONF:-}"

@@ -683,3 +683,66 @@ class TestHostPerformanceChecks:
         assert res.severity is Severity.WARN
         assert "validvm" in res.summary
         assert probed == [spaced_disk]
+
+    def test_check_vm_storage_reports_unverified_btrfs_flags_honestly(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from simbox.doctor import _check_vm_storage
+
+        reims_data = tmp_path / "reims_unverified"
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(reims_data))
+        mounts = tmp_path / "mounts"
+        mounts.write_text(f"/dev/root {tmp_path.resolve()} btrfs rw 0 0\n", encoding="utf-8")
+        monkeypatch.setattr("simbox.doctor._PROC_MOUNTS", mounts)
+
+        vm_a = reims_data / "vms" / "vm_a"
+        vm_b = reims_data / "vms" / "vm_b"
+        for vm_dir, vm_name in ((vm_a, "vm_a"), (vm_b, "vm_b")):
+            vm_dir.mkdir(parents=True)
+            (vm_dir / "vm.toml").write_text(
+                f'name = "{vm_name}"\ndisk = "disk.qcow2"\n', encoding="utf-8"
+            )
+            (vm_dir / "disk.qcow2").write_bytes(b"qcow2")
+
+        # 1. All btrfs disks unverified (None) -> WARN, never claims compression=none
+        with patch("simbox.doctor.detect_btrfs_nocomp", return_value=None):
+            res_all_unverified = _check_vm_storage()
+        assert res_all_unverified.severity is Severity.WARN
+        assert "Could not verify btrfs compression flags on 2 VM disk(s)" in (
+            res_all_unverified.summary
+        )
+        assert "All 2 btrfs" not in res_all_unverified.summary
+        assert "vm_a" in res_all_unverified.detail
+        assert "vm_b" in res_all_unverified.detail
+
+        # 2. Mixed confirmed (True) + unverified (None) -> WARN reporting exact counts
+        def fake_mixed_confirmed_unverified(p: Path) -> bool | None:
+            return True if p.parent == vm_a else None
+
+        with patch(
+            "simbox.doctor.detect_btrfs_nocomp", side_effect=fake_mixed_confirmed_unverified
+        ):
+            res_partial = _check_vm_storage()
+        assert res_partial.severity is Severity.WARN
+        assert (
+            "Confirmed compression=none on 1 btrfs VM disk(s); 1 could not be verified"
+            in res_partial.summary
+        )
+        assert "vm_b" in res_partial.detail
+        assert "vm_a" not in res_partial.detail
+
+        # 3. Mixed unoptimized (False) + unverified (None) -> WARN naming both
+        def fake_mixed_unopt_unverified(p: Path) -> bool | None:
+            return False if p.parent == vm_a else None
+
+        with patch("simbox.doctor.detect_btrfs_nocomp", side_effect=fake_mixed_unopt_unverified):
+            res_both = _check_vm_storage()
+        assert res_both.severity is Severity.WARN
+        assert "vm_a" in res_both.summary
+        assert "vm_b" in res_both.detail
+
+        # 4. All confirmed (True) -> OK with exact count
+        with patch("simbox.doctor.detect_btrfs_nocomp", return_value=True):
+            res_ok = _check_vm_storage()
+        assert res_ok.severity is Severity.OK
+        assert res_ok.summary == "All 2 btrfs VM disk(s) have compression=none"
