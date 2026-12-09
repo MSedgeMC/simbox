@@ -8033,6 +8033,8 @@ Port:
             )
             ok_inst_bin = tmp_path / "inst_ok_bin"
             ok_inst_bin.mkdir()
+            (ok_inst_bin / "sudo").write_text("#!/bin/sh\nexit 99\n", encoding="utf-8")
+            (ok_inst_bin / "sudo").chmod(0o755)
             seen_plist = tmp_path / "seen_plist.txt"
             (ok_inst_bin / "xcrun").write_text(
                 "#!/bin/sh\n"
@@ -8055,6 +8057,8 @@ Port:
 
             hang_inst_bin = tmp_path / "inst_hang_bin"
             hang_inst_bin.mkdir()
+            (hang_inst_bin / "sudo").write_text("#!/bin/sh\nexit 99\n", encoding="utf-8")
+            (hang_inst_bin / "sudo").chmod(0o755)
             (hang_inst_bin / "xcrun").write_text("#!/bin/sh\nsleep 30\n", encoding="utf-8")
             (hang_inst_bin / "xcrun").chmod(0o755)
             hang_inst_proc = subprocess.run(
@@ -8072,6 +8076,8 @@ Port:
             #     never invokes xcrun, and still removes isolated_guest_tmp.
             bad_tar_bin = tmp_path / "inst_bad_tar_bin"
             bad_tar_bin.mkdir()
+            (bad_tar_bin / "sudo").write_text("#!/bin/sh\nexit 99\n", encoding="utf-8")
+            (bad_tar_bin / "sudo").chmod(0o755)
             xcrun_called = tmp_path / "xcrun_should_not_run.txt"
             (bad_tar_bin / "xcrun").write_text(
                 f"#!/bin/sh\necho called > {shlex.quote(str(xcrun_called))}\nexit 0\n",
@@ -8089,6 +8095,41 @@ Port:
             assert bad_tar_proc.returncode not in (0, 124)
             assert not xcrun_called.exists()
             assert not isolated_guest_tmp.exists()
+
+        # Watchdog loop uses wall-clock SECONDS (not sleep-iteration count), so heavy CPU
+        # load stretching `sleep 1` to 3s still triggers a 3s timeout after 1 loop tick
+        # (+ at most 1 post-TERM grace `sleep 1`, i.e. 1..2 calls vs 3..4 under counting).
+        from simbox.iphone import _wrap_guest_timeout
+
+        drift_bin = tmp_path / "drift_bin"
+        drift_bin.mkdir()
+        (drift_bin / "sudo").write_text("#!/bin/sh\nexit 99\n", encoding="utf-8")
+        (drift_bin / "sudo").chmod(0o755)
+        sleep_count_file = tmp_path / "sleep_ticks.log"
+        real_sleep = "/bin/sleep" if Path("/bin/sleep").exists() else "/usr/bin/sleep"
+        (drift_bin / "sleep").write_text(
+            "#!/bin/sh\n"
+            'if [ "$1" = "1" ]; then\n'
+            f"  printf 'x\\n' >> {shlex.quote(str(sleep_count_file))}\n"
+            f"  exec {shlex.quote(real_sleep)} 3\n"
+            "fi\n"
+            f'exec {shlex.quote(real_sleep)} "$@"\n',
+            encoding="utf-8",
+        )
+        (drift_bin / "sleep").chmod(0o755)
+        drift_cmd = _wrap_guest_timeout(f"{shlex.quote(real_sleep)} 30", 3.0)
+        drift_proc = subprocess.run(
+            _bash_compat32_argv("-c", drift_cmd),
+            capture_output=True,
+            text=True,
+            env=_controlled_bash_env(drift_bin),
+            timeout=20,
+            check=False,
+        )
+        assert drift_proc.returncode == 124
+        assert "timed out after 3s" in drift_proc.stderr
+        sleep_calls = len(sleep_count_file.read_text(encoding="utf-8").splitlines())
+        assert 1 <= sleep_calls <= 2
 
         # Max host SSH timeout must stay below Linux epoll/poll INT32_MAX ms cap
         # across _exec, run_bytes, run_stdout_to_file, and run_stream_stdin.

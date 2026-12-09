@@ -817,12 +817,11 @@ def _wrap_guest_timeout(
         '_sbx_slp=""; '
         'trap \'if [ -n "$_sbx_slp" ]; then kill "$_sbx_slp" 2>/dev/null || true; fi; exit 0\' '
         "TERM INT HUP; "
-        "_sbx_i=0; "
-        f'while [ "$_sbx_i" -lt {limit_expr} ]; do '
+        "SECONDS=0; "
+        f'while [ "$SECONDS" -lt {limit_expr} ]; do '
         'kill -0 "$_sbx_pid" 2>/dev/null || exit 0; '
         'sleep 1 </dev/null >/dev/null 2>&1 & _sbx_slp=$!; wait "$_sbx_slp" 2>/dev/null || true; '
         '_sbx_slp=""; '
-        "_sbx_i=$((_sbx_i + 1)); "
         "done; "
         'if kill -0 "$_sbx_pid" 2>/dev/null; then '
         'if [ -n "$_sbx_flag" ]; then printf \'1\\n\' > "$_sbx_flag" 2>/dev/null || true; fi; '
