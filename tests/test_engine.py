@@ -5,9 +5,12 @@ import http.client
 import io
 import json
 import os
+import shlex
+import shutil
 import stat
 import subprocess
 import tarfile
+import tempfile
 import urllib.request
 from collections.abc import Mapping
 from pathlib import Path
@@ -70,6 +73,8 @@ from simbox.paths import (
     find_reims_ctl,
     xdg_data_home,
 )
+
+_REAL_SHUTIL_WHICH = shutil.which
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -5163,23 +5168,15 @@ esac
     def test_qemu_configure_append_bash_tokenization_parity(self) -> None:
         from simbox.engine import _append_configure_flags, _tokenize_configure_block
 
-        # Locate real bash directly via filesystem search (not shutil.which, which conftest
-        # autouse-patches to return None).
-        search_dirs = [
-            d for d in os.environ.get("PATH", "/usr/bin:/bin").split(os.pathsep) if d
-        ] + ["/usr/bin", "/bin"]
+        # Locate real system bash directly via fixed controlled paths (never reading caller PATH
+        # or shutil.which, which conftest autouse-patches to return None).
         bash_bin: str | None = None
-        seen_dirs: set[str] = set()
-        for directory in search_dirs:
-            if directory in seen_dirs:
-                continue
-            seen_dirs.add(directory)
-            candidate = os.path.join(directory, "bash")
+        for candidate in ("/usr/bin/bash", "/bin/bash", "/usr/local/bin/bash"):
             if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
                 bash_bin = candidate
                 break
         if bash_bin is None:
-            pytest.skip("bash not installed")
+            pytest.skip("system bash not installed")
 
         cases = [
             (
@@ -5233,177 +5230,155 @@ esac
 
         from simbox.engine import _normalize_pkg_config_env
 
-        work_base = tmp_path / "pkg_r7_work"
-        tools_dir = work_base / "tools"
-        tools_dir.mkdir(parents=True)
+        # Use a space-free temp dir for positive executable wrapper cases so tests stay
+        # deterministic even when pytest runs with --basetemp="/tmp/pytest space;test".
+        with tempfile.TemporaryDirectory(prefix="simbox_pkgcfg_", dir="/tmp") as clean_dir:
+            work_base = Path(clean_dir) / "pkg_r7_work"
+            tools_dir = work_base / "tools"
+            tools_dir.mkdir(parents=True)
 
-        # Wrapper scripts: one fails (exit 1) and logs, one succeeds (exit 0) and logs.
-        fail_log = work_base / "fail_wrapper.log"
-        fail_wrapper = tools_dir / "pkg-config-fail"
-        fail_wrapper.write_text(
-            f'#!/bin/sh\nprintf "%s\\n" "$*" >> {shlex.quote(str(fail_log))}\nexit 1\n',
-            encoding="utf-8",
-        )
-        fail_wrapper.chmod(0o755)
-
-        ok_log = work_base / "ok_wrapper.log"
-        ok_wrapper = tools_dir / "pkg-config-ok"
-        ok_wrapper.write_text(
-            f'#!/bin/sh\nprintf "%s\\n" "$*" >> {shlex.quote(str(ok_log))}\nexit 0\n',
-            encoding="utf-8",
-        )
-        ok_wrapper.chmod(0o755)
-
-        # 1. Unsafe PKG_CONFIG values (bare whitespace, command+args, control chars, or non-space
-        #    whitespace) fail closed cleanly and are not mutated by _normalize_pkg_config_env().
-        for unsafe_cmd in (
-            "pkg-config --static",
-            "env pkg-config",
-            "   ",
-            "env ./tools/pkg-config-ok",
-            "./tools/pkg-config-ok --static",
-            f"env {ok_wrapper}",
-            "./tools/pkg\tconfig",
-            "./tools/pkg\nconfig",
-        ):
-            env_unsafe = {"PKG_CONFIG": unsafe_cmd}
-            _normalize_pkg_config_env(env_unsafe, base_dir=work_base)
-            assert env_unsafe["PKG_CONFIG"] == unsafe_cmd
-            assert _pkg_config_exists("liburing", min_version="0.3", env=env_unsafe) is False
-
-        # Bare command name in PKG_CONFIG is NOT absolutized by _normalize_pkg_config_env()
-        # and invokes that exact command via PATH lookup.
-        env_bare = {"PKG_CONFIG": "custom-pkg-config"}
-        _normalize_pkg_config_env(env_bare, base_dir=work_base)
-        assert env_bare["PKG_CONFIG"] == "custom-pkg-config"
-
-        custom_log = work_base / "custom_pkg_config.log"
-        custom_wrapper = tools_dir / "custom-pkg-config"
-        custom_wrapper.write_text(
-            f'#!/bin/sh\nprintf "%s\\n" "$*" >> {shlex.quote(str(custom_log))}\nexit 0\n',
-            encoding="utf-8",
-        )
-        custom_wrapper.chmod(0o755)
-        looked_up_bare: list[str] = []
-
-        def fake_which_bare(name: str) -> str | None:
-            looked_up_bare.append(name)
-            return str(custom_wrapper) if name == "custom-pkg-config" else None
-
-        with patch("simbox.engine.shutil.which", side_effect=fake_which_bare):
-            assert (
-                _pkg_config_exists(
-                    "liburing", min_version="0.3", env={"PKG_CONFIG": "custom-pkg-config"}
-                )
-                is True
+            # Wrapper scripts: one fails (exit 1) and logs, one succeeds (exit 0) and logs.
+            fail_log = work_base / "fail_wrapper.log"
+            fail_wrapper = tools_dir / "pkg-config-fail"
+            fail_wrapper.write_text(
+                f'#!/bin/sh\nprintf "%s\\n" "$*" >> {shlex.quote(str(fail_log))}\nexit 1\n',
+                encoding="utf-8",
             )
-        assert looked_up_bare == ["custom-pkg-config"]
-        assert "--atleast-version=0.3 -- liburing" in custom_log.read_text(encoding="utf-8")
+            fail_wrapper.chmod(0o755)
 
-        # PKG_CONFIG="" and unset PKG_CONFIG both fall back to "pkg-config".
-        fallback_log = work_base / "fallback_pkg_config.log"
-        fallback_wrapper = tools_dir / "fallback-pkg-config"
-        fallback_wrapper.write_text(
-            f'#!/bin/sh\nprintf "%s\\n" "$*" >> {shlex.quote(str(fallback_log))}\nexit 0\n',
-            encoding="utf-8",
-        )
-        fallback_wrapper.chmod(0o755)
-        env_empty = {"PKG_CONFIG": ""}
-        _normalize_pkg_config_env(env_empty, base_dir=work_base)
-        assert env_empty["PKG_CONFIG"] == ""
-
-        looked_up_fallback: list[str] = []
-
-        def fake_which_fallback(name: str) -> str | None:
-            looked_up_fallback.append(name)
-            return str(fallback_wrapper) if name == "pkg-config" else None
-
-        with patch("simbox.engine.shutil.which", side_effect=fake_which_fallback):
-            assert _pkg_config_exists("liburing", min_version="0.3", env={}) is True
-            assert _pkg_config_exists("liburing", min_version="0.3", env={"PKG_CONFIG": ""}) is True
-        assert looked_up_fallback == ["pkg-config", "pkg-config"]
-        assert fallback_log.read_text(encoding="utf-8").splitlines() == [
-            "--atleast-version=0.3 -- liburing",
-            "--atleast-version=0.3 -- liburing",
-        ]
-
-        # 2. Custom PKG_CONFIG failing wrapper overrides a succeeding system pkg-config so
-        #    io_uring stays in safe "auto" mode and --enable-linux-io-uring is NOT injected.
-        paths_r7 = SimboxPaths(home=tmp_path / "simbox_r7")
-        (paths_r7.engine_source_dir / ".git").mkdir(parents=True)
-        script_path = paths_r7.engine_source_dir / "scripts" / "install-ctl.sh"
-        script_path.parent.mkdir(parents=True)
-        base_script = (
-            '#!/bin/bash\ncase "$OS/$ARCH" in\n'
-            "  Linux/x86_64)\n"
-            "    QEMU_CONFIGURE=(--enable-kvm --enable-gnutls)\n"
-            "    ;;\n"
-            "esac\n"
-        )
-        script_path.write_text(base_script, encoding="utf-8")
-
-        xdg_data_r7 = tmp_path / "xdg_data_r7"
-        cargo_r7 = Path(os.environ["HOME"]) / ".cargo"
-        monkeypatch.chdir(work_base)
-        monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg_cache_r7"))
-        monkeypatch.setenv("XDG_DATA_HOME", str(xdg_data_r7))
-        monkeypatch.setenv("CARGO_INSTALL_ROOT", str(cargo_r7))
-        monkeypatch.setenv("PKG_CONFIG", str(fail_wrapper))
-        monkeypatch.setenv("PKG_CONFIG_PATH", "custom/pc")
-        monkeypatch.setenv("PKG_CONFIG_LIBDIR", "custom/libdir")
-
-        seen_script_texts: list[str] = []
-        seen_script_envs: list[dict[str, str]] = []
-
-        def spy_run_checked(
-            cmd: list[str],
-            *,
-            cwd: Path | None = None,
-            env: dict[str, str] | None = None,
-            timeout: float = 300.0,
-        ) -> subprocess.CompletedProcess[str]:
-            if cmd[0].endswith("bash"):
-                assert env is not None
-                seen_script_envs.append(dict(env))
-                seen_script_texts.append(script_path.read_text(encoding="utf-8"))
-                _make_exec(cargo_r7 / "bin" / "reims-ctl")
-                _make_exec(
-                    xdg_data_r7 / "reims-ctl" / "qemu" / "current" / "bin" / "qemu-system-aarch64"
-                )
-            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
-
-        with (
-            patch("simbox.engine.platform.system", return_value="Linux"),
-            patch("simbox.engine.platform.machine", return_value="x86_64"),
-            patch("simbox.engine._ensure_free_disk_space"),
-            patch(
-                "simbox.engine.shutil.which",
-                side_effect=lambda name: (
-                    str(ok_wrapper)
-                    if name == "pkg-config"
-                    else (f"/usr/bin/{name}" if name in ("git", "bash") else None)
-                ),
-            ),
-            patch("simbox.engine._run_checked", side_effect=spy_run_checked),
-        ):
-            status_fail = install_engine_from_source(
-                paths_r7, ref="master", disable_spice=False, optimize_tcg=True
+            ok_log = work_base / "ok_wrapper.log"
+            ok_wrapper = tools_dir / "pkg-config-ok"
+            ok_wrapper.write_text(
+                f'#!/bin/sh\nprintf "%s\\n" "$*" >> {shlex.quote(str(ok_log))}\nexit 0\n',
+                encoding="utf-8",
             )
+            ok_wrapper.chmod(0o755)
 
-        assert len(seen_script_texts) == 1
-        assert "--enable-linux-io-uring" not in seen_script_texts[0]
-        assert "--disable-qom-cast-debug" in seen_script_texts[0]
-        assert status_fail.io_uring_state == "auto"
-        assert fail_log.exists()
-        assert "--atleast-version=0.3 -- liburing" in fail_log.read_text(encoding="utf-8")
-        assert not ok_log.exists()
+            # 1. Unsafe PKG_CONFIG values (bare whitespace, command+args, control chars, or
+            #    non-space whitespace) fail closed cleanly and are not mutated.
+            for unsafe_cmd in (
+                "pkg-config --static",
+                "env pkg-config",
+                "   ",
+                "env ./tools/pkg-config-ok",
+                "./tools/pkg-config-ok --static",
+                f"env {ok_wrapper}",
+                "./tools/pkg\tconfig",
+                "./tools/pkg\nconfig",
+            ):
+                env_unsafe = {"PKG_CONFIG": unsafe_cmd}
+                _normalize_pkg_config_env(env_unsafe, base_dir=work_base)
+                assert env_unsafe["PKG_CONFIG"] == unsafe_cmd
+                assert _pkg_config_exists("liburing", min_version="0.3", env=env_unsafe) is False
 
-        # 2b. Command+arg values ("env pkg-config", "env ./tools/pkg-config-ok") fail closed
-        #     end-to-end (io_uring stays "auto") and are never mangled by normalization.
-        for bad_cmd in ("env pkg-config", "env ./tools/pkg-config-ok"):
-            seen_script_texts.clear()
-            seen_script_envs.clear()
-            monkeypatch.setenv("PKG_CONFIG", bad_cmd)
+            # Bare command name not found on PATH is left untouched by _normalize_pkg_config_env().
+            env_bare_missing = {"PKG_CONFIG": "custom-pkg-config", "PATH": ""}
+            _normalize_pkg_config_env(env_bare_missing, base_dir=work_base)
+            assert env_bare_missing["PKG_CONFIG"] == "custom-pkg-config"
+
+            custom_log = work_base / "custom_pkg_config.log"
+            custom_wrapper = tools_dir / "custom-pkg-config"
+            custom_wrapper.write_text(
+                f'#!/bin/sh\nprintf "%s\\n" "$*" >> {shlex.quote(str(custom_log))}\nexit 0\n',
+                encoding="utf-8",
+            )
+            custom_wrapper.chmod(0o755)
+            looked_up_bare: list[str] = []
+
+            def fake_which_bare(name: str) -> str | None:
+                looked_up_bare.append(name)
+                return str(custom_wrapper) if name == "custom-pkg-config" else None
+
+            with patch("simbox.engine.shutil.which", side_effect=fake_which_bare):
+                assert (
+                    _pkg_config_exists(
+                        "liburing", min_version="0.3", env={"PKG_CONFIG": "custom-pkg-config"}
+                    )
+                    is True
+                )
+            assert looked_up_bare == ["custom-pkg-config"]
+            assert "--atleast-version=0.3 -- liburing" in custom_log.read_text(encoding="utf-8")
+
+            # PKG_CONFIG="" and unset PKG_CONFIG both fall back to "pkg-config".
+            fallback_log = work_base / "fallback_pkg_config.log"
+            fallback_wrapper = tools_dir / "fallback-pkg-config"
+            fallback_wrapper.write_text(
+                f'#!/bin/sh\nprintf "%s\\n" "$*" >> {shlex.quote(str(fallback_log))}\nexit 0\n',
+                encoding="utf-8",
+            )
+            fallback_wrapper.chmod(0o755)
+            env_empty = {"PKG_CONFIG": ""}
+            _normalize_pkg_config_env(env_empty, base_dir=work_base)
+            assert env_empty["PKG_CONFIG"] == ""
+
+            looked_up_fallback: list[str] = []
+
+            def fake_which_fallback(name: str) -> str | None:
+                looked_up_fallback.append(name)
+                return str(fallback_wrapper) if name == "pkg-config" else None
+
+            with patch("simbox.engine.shutil.which", side_effect=fake_which_fallback):
+                assert _pkg_config_exists("liburing", min_version="0.3", env={}) is True
+                assert (
+                    _pkg_config_exists("liburing", min_version="0.3", env={"PKG_CONFIG": ""})
+                    is True
+                )
+            assert looked_up_fallback == ["pkg-config", "pkg-config"]
+            assert fallback_log.read_text(encoding="utf-8").splitlines() == [
+                "--atleast-version=0.3 -- liburing",
+                "--atleast-version=0.3 -- liburing",
+            ]
+
+            # 2. Custom PKG_CONFIG failing wrapper overrides a succeeding system pkg-config so
+            #    io_uring stays in safe "auto" mode and --enable-linux-io-uring is NOT injected.
+            paths_r7 = SimboxPaths(home=tmp_path / "simbox_r7")
+            (paths_r7.engine_source_dir / ".git").mkdir(parents=True)
+            script_path = paths_r7.engine_source_dir / "scripts" / "install-ctl.sh"
+            script_path.parent.mkdir(parents=True)
+            base_script = (
+                '#!/bin/bash\ncase "$OS/$ARCH" in\n'
+                "  Linux/x86_64)\n"
+                "    QEMU_CONFIGURE=(--enable-kvm --enable-gnutls)\n"
+                "    ;;\n"
+                "esac\n"
+            )
+            script_path.write_text(base_script, encoding="utf-8")
+
+            xdg_data_r7 = tmp_path / "xdg_data_r7"
+            cargo_r7 = Path(os.environ["HOME"]) / ".cargo"
+            monkeypatch.chdir(work_base)
+            monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg_cache_r7"))
+            monkeypatch.setenv("XDG_DATA_HOME", str(xdg_data_r7))
+            monkeypatch.setenv("CARGO_INSTALL_ROOT", str(cargo_r7))
+            monkeypatch.setenv("PKG_CONFIG", str(fail_wrapper))
+            monkeypatch.setenv("PKG_CONFIG_PATH", "custom/pc")
+            monkeypatch.setenv("PKG_CONFIG_LIBDIR", "custom/libdir")
+
+            seen_script_texts: list[str] = []
+            seen_script_envs: list[dict[str, str]] = []
+
+            def spy_run_checked(
+                cmd: list[str],
+                *,
+                cwd: Path | None = None,
+                env: dict[str, str] | None = None,
+                timeout: float = 300.0,
+            ) -> subprocess.CompletedProcess[str]:
+                if cmd[0].endswith("bash"):
+                    assert env is not None
+                    seen_script_envs.append(dict(env))
+                    seen_script_texts.append(script_path.read_text(encoding="utf-8"))
+                    _make_exec(cargo_r7 / "bin" / "reims-ctl")
+                    _make_exec(
+                        xdg_data_r7
+                        / "reims-ctl"
+                        / "qemu"
+                        / "current"
+                        / "bin"
+                        / "qemu-system-aarch64"
+                    )
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
             with (
                 patch("simbox.engine.platform.system", return_value="Linux"),
                 patch("simbox.engine.platform.machine", return_value="x86_64"),
@@ -5418,140 +5393,346 @@ esac
                 ),
                 patch("simbox.engine._run_checked", side_effect=spy_run_checked),
             ):
-                status_bad = install_engine_from_source(
+                status_fail = install_engine_from_source(
                     paths_r7, ref="master", disable_spice=False, optimize_tcg=True
                 )
 
             assert len(seen_script_texts) == 1
             assert "--enable-linux-io-uring" not in seen_script_texts[0]
             assert "--disable-qom-cast-debug" in seen_script_texts[0]
-            assert status_bad.io_uring_state == "auto"
-            assert seen_script_envs[0]["PKG_CONFIG"] == bad_cmd
+            assert status_fail.io_uring_state == "auto"
+            assert fail_log.exists()
+            assert "--atleast-version=0.3 -- liburing" in fail_log.read_text(encoding="utf-8")
             assert not ok_log.exists()
 
-        # 3. Relative PKG_CONFIG wrapper script path is absolutized once and shared identically
-        #    by both _pkg_config_exists (real execution!) and install-ctl.sh.
-        seen_script_texts.clear()
-        seen_script_envs.clear()
-        monkeypatch.setenv("PKG_CONFIG", "tools/pkg-config-ok")
-        monkeypatch.setenv("PKG_CONFIG_PATH", "custom/pc")
-        monkeypatch.setenv("PKG_CONFIG_LIBDIR", "custom/libdir")
+            # 2b. Command+arg values ("env pkg-config", "env ./tools/pkg-config-ok") fail closed
+            #     end-to-end (io_uring stays "auto") and are never mangled by normalization.
+            for bad_cmd in ("env pkg-config", "env ./tools/pkg-config-ok"):
+                seen_script_texts.clear()
+                seen_script_envs.clear()
+                monkeypatch.setenv("PKG_CONFIG", bad_cmd)
+                with (
+                    patch("simbox.engine.platform.system", return_value="Linux"),
+                    patch("simbox.engine.platform.machine", return_value="x86_64"),
+                    patch("simbox.engine._ensure_free_disk_space"),
+                    patch(
+                        "simbox.engine.shutil.which",
+                        side_effect=lambda name: (
+                            str(ok_wrapper)
+                            if name == "pkg-config"
+                            else (f"/usr/bin/{name}" if name in ("git", "bash") else None)
+                        ),
+                    ),
+                    patch("simbox.engine._run_checked", side_effect=spy_run_checked),
+                ):
+                    status_bad = install_engine_from_source(
+                        paths_r7, ref="master", disable_spice=False, optimize_tcg=True
+                    )
 
-        with (
-            patch("simbox.engine.platform.system", return_value="Linux"),
-            patch("simbox.engine.platform.machine", return_value="x86_64"),
-            patch("simbox.engine._ensure_free_disk_space"),
-            patch(
-                "simbox.engine.shutil.which",
-                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
-            ),
-            patch("simbox.engine._run_checked", side_effect=spy_run_checked),
-        ):
-            status_ok = install_engine_from_source(
-                paths_r7, ref="master", disable_spice=False, optimize_tcg=True
+                assert len(seen_script_texts) == 1
+                assert "--enable-linux-io-uring" not in seen_script_texts[0]
+                assert "--disable-qom-cast-debug" in seen_script_texts[0]
+                assert status_bad.io_uring_state == "auto"
+                assert seen_script_envs[0]["PKG_CONFIG"] == bad_cmd
+                assert not ok_log.exists()
+
+            # 3. Space-free relative PKG_CONFIG wrapper script path is absolutized once and shared
+            #    identically by both _pkg_config_exists (real execution!) and install-ctl.sh.
+            seen_script_texts.clear()
+            seen_script_envs.clear()
+            monkeypatch.setenv("PKG_CONFIG", "tools/pkg-config-ok")
+            monkeypatch.setenv("PKG_CONFIG_PATH", "custom/pc")
+            monkeypatch.setenv("PKG_CONFIG_LIBDIR", "custom/libdir")
+
+            with (
+                patch("simbox.engine.platform.system", return_value="Linux"),
+                patch("simbox.engine.platform.machine", return_value="x86_64"),
+                patch("simbox.engine._ensure_free_disk_space"),
+                patch(
+                    "simbox.engine.shutil.which",
+                    side_effect=lambda name: (
+                        f"/usr/bin/{name}" if name in ("git", "bash") else None
+                    ),
+                ),
+                patch("simbox.engine._run_checked", side_effect=spy_run_checked),
+            ):
+                status_ok = install_engine_from_source(
+                    paths_r7, ref="master", disable_spice=False, optimize_tcg=True
+                )
+
+            expected_abs_wrapper = str(work_base.absolute() / "tools/pkg-config-ok")
+            assert ok_log.exists()
+            assert "--atleast-version=0.3 -- liburing" in ok_log.read_text(encoding="utf-8")
+            assert len(seen_script_texts) == 1
+            assert "--enable-linux-io-uring" in seen_script_texts[0]
+            assert status_ok.io_uring_state == "enabled"
+            assert seen_script_envs[0]["PKG_CONFIG"] == expected_abs_wrapper
+            assert seen_script_envs[0]["PKG_CONFIG_PATH"] == str(work_base.absolute() / "custom/pc")
+            assert seen_script_envs[0]["PKG_CONFIG_LIBDIR"] == str(
+                work_base.absolute() / "custom/libdir"
             )
 
-        expected_abs_wrapper = str(work_base.absolute() / "tools/pkg-config-ok")
-        assert ok_log.exists()
-        assert "--atleast-version=0.3 -- liburing" in ok_log.read_text(encoding="utf-8")
-        assert len(seen_script_texts) == 1
-        assert "--enable-linux-io-uring" in seen_script_texts[0]
-        assert status_ok.io_uring_state == "enabled"
-        assert seen_script_envs[0]["PKG_CONFIG"] == expected_abs_wrapper
-        assert seen_script_envs[0]["PKG_CONFIG_PATH"] == str(work_base.absolute() / "custom/pc")
-        assert seen_script_envs[0]["PKG_CONFIG_LIBDIR"] == str(
-            work_base.absolute() / "custom/libdir"
-        )
+            # 3b. Bare PKG_CONFIG="custom-pkg-config" with a relative PATH="tools:..." resolves
+            #     to the exact space-free absolute executable and exports it to install-ctl.sh so
+            #     both the probe and QEMU/Meson configure invoke the identical binary.
+            def fake_which_with_real_path(
+                name: str, mode: int = os.F_OK | os.X_OK, path: str | None = None
+            ) -> str | None:
+                if name in ("git", "bash"):
+                    return f"/usr/bin/{name}"
+                return _REAL_SHUTIL_WHICH(name, mode=mode, path=path)
 
-        # 3b. Relative "./tools/pkg-config-ok" inside a directory with spaces (and spaced relative
-        #     subdirectory "my tools/pkg-config-ok") works end-to-end.
-        spaced_base = tmp_path / "dir with space;test"
-        spaced_tools = spaced_base / "tools"
-        spaced_tools.mkdir(parents=True)
-        spaced_ok_log = spaced_base / "spaced_ok.log"
-        spaced_ok_wrapper = spaced_tools / "pkg-config-ok"
-        spaced_ok_wrapper.write_text(
-            f'#!/bin/sh\nprintf "%s\\n" "$*" >> {shlex.quote(str(spaced_ok_log))}\nexit 0\n',
-            encoding="utf-8",
-        )
-        spaced_ok_wrapper.chmod(0o755)
+            custom_log.unlink()
+            seen_script_texts.clear()
+            seen_script_envs.clear()
+            monkeypatch.setenv("PATH", os.pathsep.join(["tools", "/nonexistent-simbox-bin"]))
+            monkeypatch.setenv("PKG_CONFIG", "custom-pkg-config")
+            monkeypatch.setenv("PKG_CONFIG_PATH", "custom/pc")
+            monkeypatch.setenv("PKG_CONFIG_LIBDIR", "custom/libdir")
 
-        seen_script_texts.clear()
-        seen_script_envs.clear()
-        monkeypatch.chdir(spaced_base)
-        monkeypatch.setenv("PKG_CONFIG", "./tools/pkg-config-ok")
-        monkeypatch.setenv("PKG_CONFIG_PATH", "custom/pc")
-        monkeypatch.setenv("PKG_CONFIG_LIBDIR", "custom/libdir")
+            with (
+                patch("simbox.engine.platform.system", return_value="Linux"),
+                patch("simbox.engine.platform.machine", return_value="x86_64"),
+                patch("simbox.engine._ensure_free_disk_space"),
+                patch("simbox.engine.shutil.which", side_effect=fake_which_with_real_path),
+                patch("simbox.engine._run_checked", side_effect=spy_run_checked),
+            ):
+                status_bare_path = install_engine_from_source(
+                    paths_r7, ref="master", disable_spice=False, optimize_tcg=True
+                )
 
-        with (
-            patch("simbox.engine.platform.system", return_value="Linux"),
-            patch("simbox.engine.platform.machine", return_value="x86_64"),
-            patch("simbox.engine._ensure_free_disk_space"),
-            patch(
-                "simbox.engine.shutil.which",
-                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
-            ),
-            patch("simbox.engine._run_checked", side_effect=spy_run_checked),
-        ):
-            status_spaced = install_engine_from_source(
-                paths_r7, ref="master", disable_spice=False, optimize_tcg=True
+            assert custom_log.exists()
+            assert "--atleast-version=0.3 -- liburing" in custom_log.read_text(encoding="utf-8")
+            assert len(seen_script_texts) == 1
+            assert "--enable-linux-io-uring" in seen_script_texts[0]
+            assert status_bare_path.io_uring_state == "enabled"
+            assert seen_script_envs[0]["PKG_CONFIG"] == str(custom_wrapper.absolute())
+
+            # Unset PKG_CONFIG with relative PATH="tools:..." containing pkg-config pins
+            # env["PKG_CONFIG"] to that exact space-free absolute executable too.
+            rel_default_log = work_base / "rel_default_pkg_config.log"
+            rel_default_wrapper = tools_dir / "pkg-config"
+            rel_default_wrapper.write_text(
+                f'#!/bin/sh\nprintf "%s\\n" "$*" >> {shlex.quote(str(rel_default_log))}\nexit 0\n',
+                encoding="utf-8",
             )
+            rel_default_wrapper.chmod(0o755)
+            seen_script_texts.clear()
+            seen_script_envs.clear()
+            monkeypatch.delenv("PKG_CONFIG", raising=False)
+            with (
+                patch("simbox.engine.platform.system", return_value="Linux"),
+                patch("simbox.engine.platform.machine", return_value="x86_64"),
+                patch("simbox.engine._ensure_free_disk_space"),
+                patch("simbox.engine.shutil.which", side_effect=fake_which_with_real_path),
+                patch("simbox.engine._run_checked", side_effect=spy_run_checked),
+            ):
+                status_rel_default = install_engine_from_source(
+                    paths_r7, ref="master", disable_spice=False, optimize_tcg=True
+                )
 
-        expected_spaced_wrapper = str(spaced_base.absolute() / "tools/pkg-config-ok")
-        assert spaced_ok_log.exists()
-        assert "--atleast-version=0.3 -- liburing" in spaced_ok_log.read_text(encoding="utf-8")
-        assert len(seen_script_texts) == 1
-        assert "--enable-linux-io-uring" in seen_script_texts[0]
-        assert status_spaced.io_uring_state == "enabled"
-        assert seen_script_envs[0]["PKG_CONFIG"] == expected_spaced_wrapper
+            assert rel_default_log.exists()
+            assert "--enable-linux-io-uring" in seen_script_texts[0]
+            assert status_rel_default.io_uring_state == "enabled"
+            assert seen_script_envs[0]["PKG_CONFIG"] == str(rel_default_wrapper.absolute())
 
-        # Relative wrapper whose relative path itself contains spaces is also absolutized & executed
-        # when it points to an existing executable file.
-        my_tools_dir = spaced_base / "my tools"
-        my_tools_dir.mkdir(parents=True)
-        my_tools_log = spaced_base / "my_tools.log"
-        my_tools_wrapper = my_tools_dir / "pkg-config-ok"
-        my_tools_wrapper.write_text(
-            f'#!/bin/sh\nprintf "%s\\n" "$*" >> {shlex.quote(str(my_tools_log))}\nexit 0\n',
-            encoding="utf-8",
-        )
-        my_tools_wrapper.chmod(0o755)
-        env_rel_spaced = {"PKG_CONFIG": "my tools/pkg-config-ok"}
-        _normalize_pkg_config_env(env_rel_spaced, base_dir=spaced_base)
-        assert env_rel_spaced["PKG_CONFIG"] == str(my_tools_wrapper.absolute())
-        assert _pkg_config_exists("liburing", min_version="0.3", env=env_rel_spaced) is True
-        assert "--atleast-version=0.3 -- liburing" in my_tools_log.read_text(encoding="utf-8")
-
-        monkeypatch.chdir(work_base)
-
-        # 4. Finding 6: optimize_tcg=False leaves relative PKG_CONFIG, PKG_CONFIG_PATH, and
-        #    PKG_CONFIG_LIBDIR completely untouched and skips _pkg_config_exists.
-        seen_script_texts.clear()
-        seen_script_envs.clear()
-        monkeypatch.setenv("PKG_CONFIG", "tools/pkg-config-ok")
-        monkeypatch.setenv("PKG_CONFIG_PATH", "custom/pc")
-        monkeypatch.setenv("PKG_CONFIG_LIBDIR", "custom/libdir")
-
-        with (
-            patch("simbox.engine.platform.system", return_value="Linux"),
-            patch("simbox.engine.platform.machine", return_value="x86_64"),
-            patch("simbox.engine._ensure_free_disk_space"),
-            patch(
-                "simbox.engine.shutil.which",
-                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
-            ),
-            patch(
-                "simbox.engine._pkg_config_exists",
-                side_effect=AssertionError("must not probe pkg-config when optimize_tcg=False"),
-            ) as mock_pkg_probe,
-            patch("simbox.engine._run_checked", side_effect=spy_run_checked),
-        ):
-            install_engine_from_source(
-                paths_r7, ref="master", disable_spice=False, optimize_tcg=False
+            # 3c. Relative "./tools/pkg-config-ok" inside a SPACED CWD ("dir with space;test")
+            #     and spaced relative path ("my tools/pkg-config-ok") MUST NOT export a spaced
+            #     path into env["PKG_CONFIG"] (QEMU/Meson splits whitespace) and MUST fail closed
+            #     to io_uring_state == "auto".
+            spaced_base = tmp_path / "dir with space;test"
+            spaced_tools = spaced_base / "tools"
+            spaced_tools.mkdir(parents=True)
+            spaced_ok_log = spaced_base / "spaced_ok.log"
+            spaced_ok_wrapper = spaced_tools / "pkg-config-ok"
+            spaced_ok_wrapper.write_text(
+                f'#!/bin/sh\nprintf "%s\\n" "$*" >> {shlex.quote(str(spaced_ok_log))}\nexit 0\n',
+                encoding="utf-8",
             )
+            spaced_ok_wrapper.chmod(0o755)
 
-        mock_pkg_probe.assert_not_called()
-        assert len(seen_script_envs) == 1
-        assert seen_script_envs[0]["PKG_CONFIG"] == "tools/pkg-config-ok"
-        assert seen_script_envs[0]["PKG_CONFIG_PATH"] == "custom/pc"
-        assert seen_script_envs[0]["PKG_CONFIG_LIBDIR"] == "custom/libdir"
+            seen_script_texts.clear()
+            seen_script_envs.clear()
+            monkeypatch.chdir(spaced_base)
+            monkeypatch.setenv("PKG_CONFIG", "./tools/pkg-config-ok")
+            monkeypatch.setenv("PKG_CONFIG_PATH", "custom/pc")
+            monkeypatch.setenv("PKG_CONFIG_LIBDIR", "custom/libdir")
+
+            with (
+                patch("simbox.engine.platform.system", return_value="Linux"),
+                patch("simbox.engine.platform.machine", return_value="x86_64"),
+                patch("simbox.engine._ensure_free_disk_space"),
+                patch(
+                    "simbox.engine.shutil.which",
+                    side_effect=lambda name: (
+                        f"/usr/bin/{name}" if name in ("git", "bash") else None
+                    ),
+                ),
+                patch("simbox.engine._run_checked", side_effect=spy_run_checked),
+            ):
+                status_spaced = install_engine_from_source(
+                    paths_r7, ref="master", disable_spice=False, optimize_tcg=True
+                )
+
+            assert not spaced_ok_log.exists()
+            assert len(seen_script_texts) == 1
+            assert "--enable-linux-io-uring" not in seen_script_texts[0]
+            assert status_spaced.io_uring_state == "auto"
+            assert seen_script_envs[0]["PKG_CONFIG"] == "./tools/pkg-config-ok"
+
+            # Relative path containing spaces itself also fails closed and is not mutated.
+            my_tools_dir = spaced_base / "my tools"
+            my_tools_dir.mkdir(parents=True)
+            my_tools_log = spaced_base / "my_tools.log"
+            my_tools_wrapper = my_tools_dir / "pkg-config-ok"
+            my_tools_wrapper.write_text(
+                f'#!/bin/sh\nprintf "%s\\n" "$*" >> {shlex.quote(str(my_tools_log))}\nexit 0\n',
+                encoding="utf-8",
+            )
+            my_tools_wrapper.chmod(0o755)
+            env_rel_spaced = {"PKG_CONFIG": "my tools/pkg-config-ok"}
+            _normalize_pkg_config_env(env_rel_spaced, base_dir=spaced_base)
+            assert env_rel_spaced["PKG_CONFIG"] == "my tools/pkg-config-ok"
+            assert _pkg_config_exists("liburing", min_version="0.3", env=env_rel_spaced) is False
+            assert not my_tools_log.exists()
+
+            # Bare command resolved from a spaced relative PATH entry also fails closed.
+            spaced_custom = spaced_tools / "custom-pkg-config"
+            spaced_custom.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            spaced_custom.chmod(0o755)
+            env_bare_spaced = {
+                "PKG_CONFIG": "custom-pkg-config",
+                "PATH": os.pathsep.join(["tools", "/nonexistent-simbox-bin"]),
+            }
+            with patch("simbox.engine.shutil.which", side_effect=fake_which_with_real_path):
+                _normalize_pkg_config_env(env_bare_spaced, base_dir=spaced_base)
+                assert env_bare_spaced["PKG_CONFIG"] == "custom-pkg-config"
+                assert (
+                    _pkg_config_exists("liburing", min_version="0.3", env=env_bare_spaced) is False
+                )
+
+            monkeypatch.chdir(work_base)
+
+            # 4. Finding 6: optimize_tcg=False leaves relative/bare PKG_CONFIG, PKG_CONFIG_PATH,
+            #    and PKG_CONFIG_LIBDIR completely untouched and skips _pkg_config_exists.
+            for raw_pkg_cfg in ("tools/pkg-config-ok", "custom-pkg-config"):
+                seen_script_texts.clear()
+                seen_script_envs.clear()
+                monkeypatch.setenv("PATH", os.pathsep.join(["tools", "/nonexistent-simbox-bin"]))
+                monkeypatch.setenv("PKG_CONFIG", raw_pkg_cfg)
+                monkeypatch.setenv("PKG_CONFIG_PATH", "custom/pc")
+                monkeypatch.setenv("PKG_CONFIG_LIBDIR", "custom/libdir")
+
+                with (
+                    patch("simbox.engine.platform.system", return_value="Linux"),
+                    patch("simbox.engine.platform.machine", return_value="x86_64"),
+                    patch("simbox.engine._ensure_free_disk_space"),
+                    patch("simbox.engine.shutil.which", side_effect=fake_which_with_real_path),
+                    patch(
+                        "simbox.engine._pkg_config_exists",
+                        side_effect=AssertionError(
+                            "must not probe pkg-config when optimize_tcg=False"
+                        ),
+                    ) as mock_pkg_probe,
+                    patch("simbox.engine._run_checked", side_effect=spy_run_checked),
+                ):
+                    install_engine_from_source(
+                        paths_r7, ref="master", disable_spice=False, optimize_tcg=False
+                    )
+
+                mock_pkg_probe.assert_not_called()
+                assert len(seen_script_envs) == 1
+                assert seen_script_envs[0]["PKG_CONFIG"] == raw_pkg_cfg
+                assert seen_script_envs[0]["PKG_CONFIG_PATH"] == "custom/pc"
+                assert seen_script_envs[0]["PKG_CONFIG_LIBDIR"] == "custom/libdir"
+            monkeypatch.chdir(tmp_path)
+
+    def test_wave3_round8_pkg_config_path_edge_cases(self, tmp_path: Path) -> None:
+        from simbox.engine import (
+            _normalize_pkg_config_env,
+            _pkg_config_exists,
+            _resolve_effective_pkg_config,
+        )
+
+        with tempfile.TemporaryDirectory(prefix="simbox_pkg_edge_") as raw_edge_dir:
+            edge_base = Path(raw_edge_dir)
+            shadow_dir = edge_base / "shadow_bin"
+            real_dir = edge_base / "real_bin"
+            shadow_dir.mkdir()
+            real_dir.mkdir()
+
+            # Non-executable shadowed entry in earlier relative PATH dir must fall through
+            # to the real executable in a later relative PATH dir.
+            shadow_file = shadow_dir / "pkg-config"
+            shadow_file.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            shadow_file.chmod(0o644)
+
+            real_log = edge_base / "real_pc.log"
+            real_exec = real_dir / "pkg-config"
+            real_exec.write_text(
+                f'#!/bin/sh\nprintf "%s\\n" "$*" >> {shlex.quote(str(real_log))}\nexit 0\n',
+                encoding="utf-8",
+            )
+            real_exec.chmod(0o755)
+
+            # 1. Explicit PKG_CONFIG="" with relative PATH falls through
+            # non-exec shadow to real_exec.
+            env_empty_override = {
+                "PKG_CONFIG": "",
+                "PATH": os.pathsep.join(["shadow_bin", "real_bin"]),
+            }
+            with patch("simbox.engine.shutil.which", side_effect=_REAL_SHUTIL_WHICH):
+                _normalize_pkg_config_env(env_empty_override, base_dir=edge_base)
+                assert env_empty_override["PKG_CONFIG"] == str(real_exec.absolute())
+                assert _pkg_config_exists("liburing", min_version="0.3", env=env_empty_override)
+            assert real_log.exists()
+
+            # 2. PATH="" returns (None, False) with BOTH real shutil.which AND a 1-arg test stub!
+            env_empty_path = {"PATH": ""}
+            with patch("simbox.engine.shutil.which", side_effect=_REAL_SHUTIL_WHICH):
+                assert _resolve_effective_pkg_config(env_empty_path, base_dir=edge_base) == (
+                    None,
+                    False,
+                )
+            with patch(
+                "simbox.engine.shutil.which",
+                side_effect=lambda name: str(real_exec.absolute()),
+            ):
+                assert _resolve_effective_pkg_config(env_empty_path, base_dir=edge_base) == (
+                    None,
+                    False,
+                )
+
+            # 3. Missing "PATH" key falls back to os.defpath.
+            seen_defpaths: list[str | None] = []
+
+            def spy_which_defpath(cmd: str, path: str | None = None) -> str | None:
+                seen_defpaths.append(path)
+                return str(real_exec.absolute()) if cmd == "pkg-config" else None
+
+            with patch("simbox.engine.shutil.which", side_effect=spy_which_defpath):
+                resolved_def, should_export_def = _resolve_effective_pkg_config(
+                    {}, base_dir=edge_base
+                )
+            assert seen_defpaths == [os.defpath]
+            assert resolved_def == str(real_exec.absolute())
+            assert should_export_def is False
+
+            # 4. Path.cwd() raising OSError fails closed cleanly without mutating env.
+            def fail_cwd() -> Path:
+                raise OSError("deleted cwd")
+
+            for raw_env in (
+                {"PKG_CONFIG": "./real_bin/pkg-config"},
+                {"PATH": "real_bin"},
+                {"PKG_CONFIG_PATH": "rel/pc", "PKG_CONFIG_LIBDIR": "rel/lib"},
+            ):
+                env_copy = dict(raw_env)
+                with (
+                    patch("simbox.engine.Path.cwd", side_effect=fail_cwd),
+                    patch("simbox.engine.shutil.which", side_effect=_REAL_SHUTIL_WHICH),
+                ):
+                    _normalize_pkg_config_env(env_copy)
+                    if "PKG_CONFIG" in raw_env or "PATH" in raw_env:
+                        assert _resolve_effective_pkg_config(env_copy) == (None, False)
+                assert env_copy == raw_env

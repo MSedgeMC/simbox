@@ -656,11 +656,14 @@ class TestHostPerformanceChecks:
         (bad_vm / "vm.toml").write_bytes(bad_bytes)
         assert _check_vm_storage().severity is Severity.OK
 
-        # Valid mounts + non-UTF-8 vm.toml must also not crash
+        # Valid mounts + non-UTF-8 vm.toml must not crash and must warn about incomplete discovery
         bad_mounts.write_text(
             f"/dev/root {_mount_escape(tmp_path)} btrfs rw 0 0\n", encoding="utf-8"
         )
-        assert _check_vm_storage().severity is Severity.OK
+        res_bad_toml = _check_vm_storage()
+        assert res_bad_toml.severity is Severity.WARN
+        assert "badvm" in res_bad_toml.summary
+        assert "vm.toml" in res_bad_toml.summary
 
     def test_check_vm_storage_skips_bad_tilde_user_and_preserves_unstripped_disk_filename(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -985,7 +988,7 @@ class TestArm64TcgDoctorCheck:
         reims_data = tmp_path / "reims_arm64_edge"
         monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(reims_data))
 
-        # 1. Symlinked vm.toml is skipped safely
+        # 1. Symlinked vm.toml is refused (never reads target) and reported as incomplete discovery
         outside_toml = tmp_path / "outside.toml"
         outside_toml.write_text(
             'name = "sneaky"\nprofile = "vmapple-arm64"\ncpus = 8\n[network]\nenabled = false\n',
@@ -997,8 +1000,11 @@ class TestArm64TcgDoctorCheck:
 
         with patch("simbox.doctor.platform.machine", return_value="x86_64"):
             res_sym = _check_arm64_tcg(paths)
-        assert res_sym.severity is Severity.OK
-        assert res_sym.summary == "No arm64 vmapple VMs configured"
+        assert res_sym.severity is Severity.WARN
+        assert "symvm" in res_sym.summary
+        assert "vm.toml" in res_sym.summary
+        assert "sneaky" not in res_sym.summary
+        assert "sneaky" not in res_sym.detail
         (sym_vm / "vm.toml").unlink()
 
         # 2. Corrupt source-manifest.json + non-bool network.enabled="false" + bool cpus=true
@@ -2001,17 +2007,28 @@ class TestArm64TcgDoctorCheck:
         assert "vms.toml" in res_arm_rec.detail
 
         # Removing the unreadable/deeply-nested vms.toml while keeping broken_nested_vm/vm.toml
-        # still skips the malformed sibling VM cleanly and reports OK for the healthy sibling.
+        # MUST still report WARN (incomplete discovery) for the unreadable sibling vm.toml while
+        # continuing to inspect and report the healthy sibling.
         (reims_cfg / "vms.toml").unlink()
         with patch("simbox.doctor.detect_btrfs_nocomp", return_value=True):
-            res_storage_rec_clean = _check_vm_storage()
-        assert res_storage_rec_clean.severity is Severity.OK
-        assert "All 1 btrfs VM disk(s) have compression=none" in res_storage_rec_clean.summary
+            res_storage_rec_partial = _check_vm_storage()
+        assert res_storage_rec_partial.severity is Severity.WARN
+        assert (
+            "Confirmed compression=none on 1 btrfs VM disk(s), but VM discovery was incomplete"
+            in res_storage_rec_partial.summary
+        )
+        assert "nested_broken" in res_storage_rec_partial.detail
+        assert "vm.toml" in res_storage_rec_partial.detail
 
         with patch("simbox.doctor.platform.machine", return_value="x86_64"):
-            res_arm_rec_clean = _check_arm64_tcg(paths)
-        assert res_arm_rec_clean.severity is Severity.OK
-        assert "1 arm64 vmapple VM(s) healthy" in res_arm_rec_clean.summary
+            res_arm_rec_partial = _check_arm64_tcg(paths)
+        assert res_arm_rec_partial.severity is Severity.WARN
+        assert (
+            "1 discovered arm64 vmapple VM(s) healthy, but VM discovery was incomplete"
+            in res_arm_rec_partial.summary
+        )
+        assert "nested_broken" in res_arm_rec_partial.detail
+        assert "vm.toml" in res_arm_rec_partial.detail
 
         # optimize.py parity for RecursionError (mock tomllib.loads for Python 3.12 compatibility)
         with patch("tomllib.loads", side_effect=RecursionError):
@@ -2541,3 +2558,300 @@ class TestArm64TcgDoctorCheck:
             assert res_256.severity is Severity.WARN
             assert expected_net_hint in res_256.fix_hint
             assert "--network true (" not in res_256.fix_hint
+
+    def test_wave3_round8_entry_discovery_and_vm_toml_inspection_errors(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import errno
+
+        from simbox.doctor import _check_arm64_tcg, _check_vm_storage, _collect_reims_vm_dirs
+
+        paths = SimboxPaths(home=tmp_path / "simbox_r8")
+        cfg_dir = tmp_path / "cfg_r8"
+        data_dir = tmp_path / "data_r8"
+        cfg_dir.mkdir(parents=True)
+        data_dir.mkdir(parents=True)
+        monkeypatch.setenv("REIMS_CTL_CONFIG_DIR", str(cfg_dir))
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(data_dir))
+        mounts = tmp_path / "mounts_r8"
+        mounts.write_text(
+            f"/dev/nvme0n1p2 {_mount_escape(tmp_path)} btrfs rw 0 0\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr("simbox.doctor._PROC_MOUNTS", mounts)
+
+        # 1. Finding 1a: Single registry entry with unexpandable ~missing_user/vm dir and empty
+        #    data tree -> Severity.WARN (incomplete discovery), never Severity.OK.
+        reg_file = cfg_dir / "vms.toml"
+        reg_file.write_text(
+            '[[vm]]\nname = "ghost\\nctrl"\ndir = "~simbox_nonexistent_r8_99999/vm"\n',
+            encoding="utf-8",
+        )
+        disc_errs: list[str] = []
+        assert _collect_reims_vm_dirs(errors=disc_errs) == []
+        assert len(disc_errs) == 1
+        assert "~simbox_nonexistent_r8_99999/vm" in disc_errs[0]
+        assert "\n" not in disc_errs[0]
+
+        with patch("simbox.doctor.platform.machine", return_value="x86_64"):
+            res_tilde_arm = _check_arm64_tcg(paths)
+            res_tilde_storage = _check_vm_storage()
+        assert res_tilde_arm.severity is Severity.WARN
+        assert "~simbox_nonexistent_r8_99999/vm" in res_tilde_arm.summary
+        assert "No arm64 vmapple VMs configured" not in res_tilde_arm.summary
+        assert "\n" not in res_tilde_arm.summary
+        assert res_tilde_storage.severity is Severity.WARN
+        assert "~simbox_nonexistent_r8_99999/vm" in res_tilde_storage.summary
+        assert "No reims-ctl VM disks found yet" not in res_tilde_storage.summary
+
+        # Registry entry with embedded NUL / non-string dir also records sanitized error.
+        reg_file.write_text(
+            '[[vm]]\nname = "non-str"\ndir = 123\n'
+            '[[vm]]\nname = "nul-dir"\ndir = "/tmp/bad\\u0000vm"\n',
+            encoding="utf-8",
+        )
+        disc_errs.clear()
+        assert _collect_reims_vm_dirs(errors=disc_errs) == []
+        assert len(disc_errs) == 2
+        assert any("non-str" in err for err in disc_errs)
+        assert any("nul-dir" in err and "\\x00" in err for err in disc_errs)
+        reg_file.unlink()
+
+        # 2. Finding 1b: vms_root entry raising OSError / RuntimeError on .resolve() ->
+        #    Severity.WARN instead of Severity.OK, while sibling entries remain discoverable.
+        broken_root_entry = data_dir / "vms" / "broken_resolve_vm"
+        broken_root_entry.mkdir(parents=True)
+        orig_resolve = Path.resolve
+
+        for resolve_exc in (
+            OSError(errno.EACCES, "Permission denied"),
+            RuntimeError("Symlink loop"),
+        ):
+
+            def fail_entry_resolve(
+                self: Path, strict: bool = False, _exc: Exception = resolve_exc
+            ) -> Path:
+                if self == broken_root_entry:
+                    raise _exc
+                return orig_resolve(self, strict=strict)
+
+            with (
+                patch.object(Path, "resolve", fail_entry_resolve),
+                patch("simbox.doctor.platform.machine", return_value="x86_64"),
+            ):
+                disc_errs.clear()
+                assert _collect_reims_vm_dirs(errors=disc_errs) == []
+                assert len(disc_errs) == 1
+                assert "broken_resolve_vm" in disc_errs[0]
+                res_res_arm = _check_arm64_tcg(paths)
+                res_res_storage = _check_vm_storage()
+            assert res_res_arm.severity is Severity.WARN
+            assert "broken_resolve_vm" in res_res_arm.summary
+            assert "No arm64 vmapple VMs configured" not in res_res_arm.summary
+            assert res_res_storage.severity is Severity.WARN
+            assert "broken_resolve_vm" in res_res_storage.summary
+        broken_root_entry.rmdir()
+
+        # 3. Finding 2a: Arbitrary empty non-VM subdir in vms_root (reg_name is None, no vm.toml)
+        #    is skipped silently -> Severity.OK.
+        empty_subdir = data_dir / "vms" / "scratch_non_vm_dir"
+        empty_subdir.mkdir(parents=True)
+        with patch("simbox.doctor.platform.machine", return_value="x86_64"):
+            assert _check_arm64_tcg(paths).severity is Severity.OK
+            assert _check_vm_storage().severity is Severity.OK
+
+        # Registered VM (reg_name is not None) missing vm.toml -> Severity.WARN!
+        reg_file.write_text(
+            f'[[vm]]\nname = "missing-toml-vm"\ndir = {_toml_str(empty_subdir)}\n',
+            encoding="utf-8",
+        )
+        with patch("simbox.doctor.platform.machine", return_value="x86_64"):
+            res_missing_reg_arm = _check_arm64_tcg(paths)
+            res_missing_reg_storage = _check_vm_storage()
+        assert res_missing_reg_arm.severity is Severity.WARN
+        assert "missing-toml-vm" in res_missing_reg_arm.summary
+        assert res_missing_reg_storage.severity is Severity.WARN
+        assert "missing-toml-vm" in res_missing_reg_storage.summary
+        reg_file.unlink()
+        empty_subdir.rmdir()
+
+        # 4. Finding 2b: Malformed / unreadable vm.toml ALONE -> Severity.WARN (never OK).
+        bad_vm = data_dir / "vms" / "corrupt_r8"
+        bad_vm.mkdir(parents=True)
+        (bad_vm / "vm.toml").write_text("cpus = [broken\n", encoding="utf-8")
+        with patch("simbox.doctor.platform.machine", return_value="x86_64"):
+            res_alone_arm = _check_arm64_tcg(paths)
+            res_alone_storage = _check_vm_storage()
+        assert res_alone_arm.severity is Severity.WARN
+        assert "corrupt_r8" in res_alone_arm.summary
+        assert "vm.toml" in res_alone_arm.summary
+        assert "No arm64 vmapple VMs configured" not in res_alone_arm.summary
+        assert res_alone_storage.severity is Severity.WARN
+        assert "corrupt_r8" in res_alone_storage.summary
+        assert "vm.toml" in res_alone_storage.summary
+
+        # Unreadable (PermissionError) vm.toml ALONE -> Severity.WARN
+        bad_toml = bad_vm / "vm.toml"
+
+        def fail_vm_toml_perm(
+            path: Path, max_bytes: int, *, follow_symlinks: bool = False
+        ) -> bytes:
+            if path == bad_toml:
+                raise PermissionError(errno.EACCES, "Permission denied", str(path))
+            raise FileNotFoundError(path)
+
+        with (
+            patch("simbox.doctor._read_bounded_regular_bytes", side_effect=fail_vm_toml_perm),
+            patch("simbox.doctor.platform.machine", return_value="x86_64"),
+        ):
+            res_perm_alone_arm = _check_arm64_tcg(paths)
+            res_perm_alone_storage = _check_vm_storage()
+        assert res_perm_alone_arm.severity is Severity.WARN
+        assert "corrupt_r8" in res_perm_alone_arm.summary
+        assert "Permission denied" in res_perm_alone_arm.summary
+        assert res_perm_alone_storage.severity is Severity.WARN
+        assert "corrupt_r8" in res_perm_alone_storage.summary
+
+        # 5. Finding 2c: Malformed vm.toml ALONGSIDE a healthy sibling VM -> Severity.WARN
+        #    reporting BOTH the healthy sibling and incomplete discovery.
+        good_vm = data_dir / "vms" / "healthy_r8"
+        good_vm.mkdir(parents=True)
+        (good_vm / "disk.img").write_bytes(b"raw")
+        (good_vm / "vm.toml").write_text(
+            'name = "healthy-r8"\nprofile = "vmapple-arm64"\ncpus = 4\n'
+            'disk = "disk.img"\n[network]\nenabled = true\n',
+            encoding="utf-8",
+        )
+        with (
+            patch("simbox.doctor.platform.machine", return_value="x86_64"),
+            patch("simbox.doctor.detect_btrfs_nocomp", return_value=True),
+        ):
+            res_mixed_arm = _check_arm64_tcg(paths)
+            res_mixed_storage = _check_vm_storage()
+        assert res_mixed_arm.severity is Severity.WARN
+        assert (
+            "1 discovered arm64 vmapple VM(s) healthy, but VM discovery was incomplete"
+            in res_mixed_arm.summary
+        )
+        assert "corrupt_r8" in res_mixed_arm.detail
+        assert res_mixed_storage.severity is Severity.WARN
+        assert (
+            "Confirmed compression=none on 1 btrfs VM disk(s), but VM discovery was incomplete"
+            in res_mixed_storage.summary
+        )
+        assert "corrupt_r8" in res_mixed_storage.detail
+
+    def test_wave3_round8_real_fs_symlink_loops_eacces_and_registered_labels(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from simbox.doctor import _check_arm64_tcg, _check_vm_storage, _collect_reims_vm_dirs
+
+        paths = SimboxPaths(home=tmp_path / "simbox_r8_real")
+        cfg_dir = tmp_path / "cfg_r8_real"
+        data_dir = tmp_path / "data_r8_real"
+        vms_root = data_dir / "vms"
+        cfg_dir.mkdir(parents=True)
+        vms_root.mkdir(parents=True)
+        monkeypatch.setenv("REIMS_CTL_CONFIG_DIR", str(cfg_dir))
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(data_dir))
+        mounts = tmp_path / "mounts_r8_real"
+        mounts.write_text(
+            f"/dev/nvme0n1p2 {_mount_escape(tmp_path)} btrfs rw 0 0\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr("simbox.doctor._PROC_MOUNTS", mounts)
+        reg_file = cfg_dir / "vms.toml"
+
+        # 1. Real symlink loop under vms_root (NO mocks!) -> Severity.WARN
+        loop_a = vms_root / "loop_a"
+        loop_b = vms_root / "loop_b"
+        loop_a.symlink_to(loop_b)
+        loop_b.symlink_to(loop_a)
+        disc_errs: list[str] = []
+        assert _collect_reims_vm_dirs(errors=disc_errs) == []
+        assert len(disc_errs) == 2
+        assert any("loop_a" in err for err in disc_errs)
+        with patch("simbox.doctor.platform.machine", return_value="x86_64"):
+            res_loop_arm = _check_arm64_tcg(paths)
+            res_loop_storage = _check_vm_storage()
+        assert res_loop_arm.severity is Severity.WARN
+        assert "loop_a" in res_loop_arm.summary
+        assert res_loop_storage.severity is Severity.WARN
+        assert "loop_a" in res_loop_storage.summary
+        loop_a.unlink()
+        loop_b.unlink()
+
+        # 2. Real chmod 0o000 parent dir (both vms.toml entry and symlink in vms_root)
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            locked_parent = tmp_path / "locked_parent_r8"
+            locked_vm = locked_parent / "secret_vm"
+            locked_vm.mkdir(parents=True)
+            locked_parent.chmod(0o000)
+            try:
+                reg_file.write_text(
+                    f'[[vm]]\nname = "locked-reg"\ndir = {_toml_str(locked_vm)}\n',
+                    encoding="utf-8",
+                )
+                disc_errs.clear()
+                assert _collect_reims_vm_dirs(errors=disc_errs) == []
+                assert len(disc_errs) == 1
+                assert "locked-reg" in disc_errs[0]
+                with patch("simbox.doctor.platform.machine", return_value="x86_64"):
+                    assert _check_arm64_tcg(paths).severity is Severity.WARN
+                    assert _check_vm_storage().severity is Severity.WARN
+                reg_file.unlink()
+
+                link_to_locked = vms_root / "link_to_locked"
+                link_to_locked.symlink_to(locked_vm)
+                try:
+                    disc_errs.clear()
+                    assert _collect_reims_vm_dirs(errors=disc_errs) == []
+                    assert len(disc_errs) == 1
+                    assert "link_to_locked" in disc_errs[0]
+                    with patch("simbox.doctor.platform.machine", return_value="x86_64"):
+                        assert _check_arm64_tcg(paths).severity is Severity.WARN
+                        assert _check_vm_storage().severity is Severity.WARN
+                finally:
+                    link_to_locked.unlink()
+            finally:
+                locked_parent.chmod(0o755)
+
+        # 3. Missing directory and regular-file (non-directory) entries in vms.toml -> WARN
+        not_a_dir = tmp_path / "regular_file_not_dir"
+        not_a_dir.write_text("not a dir", encoding="utf-8")
+        missing_dir = tmp_path / "does_not_exist_vm_r8"
+        reg_file.write_text(
+            f'[[vm]]\nname = "missing-dir-vm"\ndir = {_toml_str(missing_dir)}\n'
+            f'[[vm]]\nname = "file-not-dir-vm"\ndir = {_toml_str(not_a_dir)}\n',
+            encoding="utf-8",
+        )
+        disc_errs.clear()
+        assert _collect_reims_vm_dirs(errors=disc_errs) == []
+        assert len(disc_errs) == 2
+        assert any("missing-dir-vm" in err for err in disc_errs)
+        assert any("file-not-dir-vm" in err and "not a directory" in err for err in disc_errs)
+        with patch("simbox.doctor.platform.machine", return_value="x86_64"):
+            assert _check_arm64_tcg(paths).severity is Severity.WARN
+            assert _check_vm_storage().severity is Severity.WARN
+
+        # 4. Registered vms.toml entry with control-char or missing name whose dir lacks vm.toml
+        #    MUST still report missing vm.toml (reg_name is None, but reg_label is preserved!).
+        empty_ctrl_dir = tmp_path / "empty_ctrl_reg_dir"
+        empty_ctrl_dir.mkdir()
+        empty_unnamed_dir = tmp_path / "empty_unnamed_reg_dir"
+        empty_unnamed_dir.mkdir()
+        reg_file.write_text(
+            f'[[vm]]\nname = "bad\\nname"\ndir = {_toml_str(empty_ctrl_dir)}\n'
+            f"[[vm]]\ndir = {_toml_str(empty_unnamed_dir)}\n",
+            encoding="utf-8",
+        )
+        with patch("simbox.doctor.platform.machine", return_value="x86_64"):
+            res_ctrl_arm = _check_arm64_tcg(paths)
+            res_ctrl_storage = _check_vm_storage()
+        assert res_ctrl_arm.severity is Severity.WARN
+        assert "bad\\nname" in res_ctrl_arm.summary
+        assert "entry #2" in res_ctrl_arm.summary
+        assert "\n" not in res_ctrl_arm.summary
+        assert res_ctrl_storage.severity is Severity.WARN
+        assert "bad\\nname" in res_ctrl_storage.summary
+        assert "entry #2" in res_ctrl_storage.summary

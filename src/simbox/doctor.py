@@ -943,15 +943,16 @@ def _discovery_fix_hint(discovery_errors: list[str]) -> str:
         return f"Fix or unset invalid {' and '.join(failed_env_vars)} environment variables"
     return (
         "Verify HOME, XDG_CONFIG_HOME, XDG_DATA_HOME, vms.toml validity, "
-        "and reims-ctl directory permissions"
+        "vm.toml files, and reims-ctl directory permissions"
     )
 
 
 def _collect_reims_vm_dirs(
     errors: list[str] | None = None,
+    registered_labels: dict[Path, str] | None = None,
 ) -> list[tuple[Path, str | None]]:
     """Collect deduplicated reims-ctl VM directories from vms.toml and <reims_data_dir>/vms."""
-    candidates: list[tuple[Path, str | None]] = []
+    candidates: list[tuple[Path, str | None, str | None]] = []
 
     try:
         registry_path: Path | None = reims_config_dir() / "vms.toml"
@@ -977,13 +978,10 @@ def _collect_reims_vm_dirs(
             reg_doc = tomllib.loads(reg_bytes.decode("utf-8"))
             raw_vms = reg_doc.get("vm", [])
             if isinstance(raw_vms, list):
-                for item in raw_vms:
+                for idx, item in enumerate(raw_vms):
                     if not isinstance(item, dict):
-                        continue
-                    raw_dir = item.get("dir")
-                    if not isinstance(raw_dir, str) or not raw_dir.strip():
-                        continue
-                    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_dir):
+                        if errors is not None:
+                            errors.append(f"reims-ctl registry entry #{idx + 1}: invalid VM table")
                         continue
                     raw_name = item.get("name")
                     reg_name = (
@@ -999,11 +997,42 @@ def _collect_reims_vm_dirs(
                         )
                         else None
                     )
+                    entry_label = _safe_display_label(
+                        raw_name if isinstance(raw_name, str) else "",
+                        f"entry #{idx + 1}",
+                    )
+                    raw_dir = item.get("dir")
+                    if not isinstance(raw_dir, str) or not raw_dir.strip():
+                        if errors is not None:
+                            errors.append(
+                                f"reims-ctl registry entry '{entry_label}': "
+                                "missing or non-string dir"
+                            )
+                        continue
+                    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_dir):
+                        if errors is not None:
+                            errors.append(
+                                f"reims-ctl registry entry '{entry_label}' "
+                                f"({_escape_control_chars(raw_dir)}): "
+                                "invalid control character in dir"
+                            )
+                        continue
                     try:
                         expanded_dir = Path(raw_dir).expanduser()
-                    except (RuntimeError, ValueError, OSError):
+                    except (RuntimeError, ValueError, OSError) as exc:
+                        if errors is not None:
+                            err_detail = _escape_control_chars(str(exc)) or type(exc).__name__
+                            errors.append(
+                                f"reims-ctl registry entry '{entry_label}' "
+                                f"({_escape_control_chars(raw_dir)}): {err_detail}"
+                            )
                         continue
-                    candidates.append((expanded_dir, reg_name))
+                    candidates.append((expanded_dir, reg_name, entry_label))
+            elif "vm" in reg_doc and errors is not None:
+                errors.append(
+                    f"reims-ctl registry ({_escape_control_chars(str(registry_path))}): "
+                    "invalid 'vm' section (expected list)"
+                )
         except FileNotFoundError:
             pass
         except (
@@ -1041,7 +1070,7 @@ def _collect_reims_vm_dirs(
     if vms_root is not None:
         try:
             for entry in sorted(vms_root.iterdir()):
-                candidates.append((entry, None))
+                candidates.append((entry, None, None))
         except FileNotFoundError:
             pass
         except (ValueError, RuntimeError, OSError) as exc:
@@ -1052,21 +1081,86 @@ def _collect_reims_vm_dirs(
 
     deduped: list[tuple[Path, str | None]] = []
     seen_resolved: set[Path] = set()
-    for cand_dir, reg_name in candidates:
+    for cand_dir, reg_name, reg_label in candidates:
         try:
-            resolved = cand_dir.resolve()
-        except (OSError, RuntimeError):
+            resolved = cand_dir.resolve(strict=True)
+            st = os.stat(resolved)
+        except FileNotFoundError as exc:
+            if errors is not None and reg_label is not None:
+                err_detail = _escape_control_chars(str(exc)) or type(exc).__name__
+                safe_path = _escape_control_chars(str(cand_dir))
+                errors.append(f"reims-ctl registry entry '{reg_label}' ({safe_path}): {err_detail}")
             continue
-        if resolved in seen_resolved or not resolved.is_dir():
+        except (OSError, RuntimeError) as exc:
+            if errors is not None:
+                err_detail = _escape_control_chars(str(exc)) or type(exc).__name__
+                safe_path = _escape_control_chars(str(cand_dir))
+                if reg_label is not None:
+                    errors.append(
+                        f"reims-ctl registry entry '{reg_label}' ({safe_path}): {err_detail}"
+                    )
+                else:
+                    errors.append(f"reims-ctl VM directory ({safe_path}): {err_detail}")
+            continue
+        if not stat.S_ISDIR(st.st_mode):
+            if errors is not None and reg_label is not None:
+                safe_path = _escape_control_chars(str(cand_dir))
+                errors.append(
+                    f"reims-ctl registry entry '{reg_label}' ({safe_path}): not a directory"
+                )
+            continue
+        if resolved in seen_resolved:
             continue
         seen_resolved.add(resolved)
+        if registered_labels is not None and reg_label is not None:
+            registered_labels[resolved] = reg_label
         deduped.append((resolved, reg_name))
     return deduped
 
 
+def _load_vm_toml_for_doctor(
+    entry: Path,
+    reg_name: str | None,
+    discovery_errors: list[str],
+    *,
+    reg_label: str | None = None,
+) -> dict[str, Any] | None:
+    """Read and parse ``<entry>/vm.toml``, recording failed inspections in ``discovery_errors``."""
+    vm_toml = entry / "vm.toml"
+    fallback_raw = reg_name if reg_name else (reg_label or "")
+    try:
+        raw_toml = _read_bounded_regular_bytes(vm_toml, _MAX_TOML_BYTES)
+        return tomllib.loads(raw_toml.decode("utf-8"))
+    except FileNotFoundError as exc:
+        if reg_name is not None or reg_label is not None:
+            vm_label = _safe_display_label(fallback_raw, entry.name)
+            err_detail = _escape_control_chars(str(exc)) or type(exc).__name__
+            discovery_errors.append(
+                f"VM '{vm_label}' ({_escape_control_chars(str(vm_toml))}): {err_detail}"
+            )
+        return None
+    except (
+        OSError,
+        tomllib.TOMLDecodeError,
+        UnicodeDecodeError,
+        ValueError,
+        RecursionError,
+    ) as exc:
+        vm_label = _safe_display_label(fallback_raw, entry.name)
+        err_detail = _escape_control_chars(str(exc)) or type(exc).__name__
+        discovery_errors.append(
+            f"VM '{vm_label}' ({_escape_control_chars(str(vm_toml))}): {err_detail}"
+        )
+        return None
+
+
 def _check_vm_storage() -> CheckResult:
     discovery_errors: list[str] = []
-    vm_dirs = _collect_reims_vm_dirs(errors=discovery_errors)
+    registered_labels: dict[Path, str] = {}
+    vm_dirs = _collect_reims_vm_dirs(
+        errors=discovery_errors,
+        registered_labels=registered_labels,
+    )
     if not vm_dirs:
         if discovery_errors:
             return CheckResult(
@@ -1118,11 +1212,13 @@ def _check_vm_storage() -> CheckResult:
     confirmed_nocomp = 0
 
     for entry, reg_name in vm_dirs:
-        vm_toml = entry / "vm.toml"
-        try:
-            raw_toml = _read_bounded_regular_bytes(vm_toml, _MAX_TOML_BYTES)
-            doc = tomllib.loads(raw_toml.decode("utf-8"))
-        except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError, ValueError, RecursionError):
+        doc = _load_vm_toml_for_doctor(
+            entry,
+            reg_name,
+            discovery_errors,
+            reg_label=registered_labels.get(entry),
+        )
+        if doc is None:
             continue
 
         raw_disk = doc.get("disk")
@@ -1337,14 +1433,20 @@ def _check_arm64_tcg(
     engine_status: EngineStatus | None | _EngineStatusUnsetType = _ENGINE_STATUS_UNSET,
 ) -> CheckResult:
     discovery_errors: list[str] = []
-    vm_dirs = _collect_reims_vm_dirs(errors=discovery_errors)
+    registered_labels: dict[Path, str] = {}
+    vm_dirs = _collect_reims_vm_dirs(
+        errors=discovery_errors,
+        registered_labels=registered_labels,
+    )
     arm64_vms: list[tuple[str, str | None, dict[str, Any]]] = []
     for entry, reg_name in vm_dirs:
-        vm_toml = entry / "vm.toml"
-        try:
-            raw_toml = _read_bounded_regular_bytes(vm_toml, _MAX_TOML_BYTES)
-            doc = tomllib.loads(raw_toml.decode("utf-8"))
-        except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError, ValueError, RecursionError):
+        doc = _load_vm_toml_for_doctor(
+            entry,
+            reg_name,
+            discovery_errors,
+            reg_label=registered_labels.get(entry),
+        )
+        if doc is None:
             continue
         if doc.get("profile") != "vmapple-arm64":
             continue

@@ -23,7 +23,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -1020,8 +1020,13 @@ def _detect_host_ram_bytes() -> int | None:
 
 
 def _has_unsafe_pkg_config_chars(value: str) -> bool:
-    """Return True if value contains control chars or non-space whitespace."""
-    return any(ord(ch) < 0x20 or ord(ch) == 0x7F or (ch.isspace() and ch != " ") for ch in value)
+    """Return True if value contains control chars or any whitespace.
+
+    QEMU's configure writes ``${PKG_CONFIG}`` unquoted into Meson's executable array,
+    so any path containing whitespace or control characters cannot be safely shared
+    between the host probe and QEMU/Meson configure.
+    """
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in value)
 
 
 def _has_path_separator(value: str) -> bool:
@@ -1035,12 +1040,53 @@ def _is_executable_file(path: str | Path) -> bool:
         return False
 
 
-def _normalize_pkg_config_env(
-    env: dict[str, str],
+def _which_in_path(cmd: str, path: str | None) -> str | None:
+    """Resolve a bare command name via ``shutil.which``, supporting 1-arg test stubs."""
+    which_fn = shutil.which
+    if path is None:
+        return which_fn(cmd)
+    if path == "":
+        return None
+    try:
+        return which_fn(cmd, path=path)
+    except TypeError:
+        return which_fn(cmd)
+
+
+def _normalize_search_path(
+    raw_path: str,
+    get_anchor: Callable[[], Path | None],
+) -> tuple[str | None, bool]:
+    """Absolutize relative (and empty/CWD) ``PATH`` entries against ``get_anchor``."""
+    if not raw_path:
+        return "", False
+    parts = raw_path.split(os.pathsep)
+    had_relative = False
+    normalized: list[str] = []
+    for entry in parts:
+        if entry and os.path.isabs(entry):
+            normalized.append(entry)
+            continue
+        had_relative = True
+        resolved_anchor = get_anchor()
+        if resolved_anchor is None:
+            return None, True
+        normalized.append(str(resolved_anchor / entry) if entry else str(resolved_anchor))
+    return os.pathsep.join(normalized), had_relative
+
+
+def _resolve_effective_pkg_config(
+    env: Mapping[str, str],
     *,
     base_dir: Path | None = None,
-) -> None:
-    """Absolutize relative path entries in PKG_CONFIG, PKG_CONFIG_PATH, and PKG_CONFIG_LIBDIR."""
+    require_executable_relative: bool = False,
+) -> tuple[str | None, bool]:
+    """Resolve the effective space-free absolute ``pkg-config`` executable for ``env``.
+
+    Returns ``(resolved_abs_path, should_export_to_env)``. Returns ``(None, False)``
+    when ``PKG_CONFIG`` (or its resolved path) is missing, non-executable, or contains
+    whitespace/control characters that QEMU/Meson would split.
+    """
     anchor: Path | None = None
 
     def _get_anchor() -> Path | None:
@@ -1052,19 +1098,75 @@ def _normalize_pkg_config_env(
                 return None
         return anchor
 
-    raw_pkg_config = env.get("PKG_CONFIG")
-    if (
-        raw_pkg_config
-        and not _has_unsafe_pkg_config_chars(raw_pkg_config)
-        and _has_path_separator(raw_pkg_config)
-        and not Path(raw_pkg_config).is_absolute()
-    ):
+    raw_pkg_config = env.get("PKG_CONFIG", "")
+    if raw_pkg_config:
+        if _has_unsafe_pkg_config_chars(raw_pkg_config):
+            return None, False
+        if _has_path_separator(raw_pkg_config):
+            if Path(raw_pkg_config).is_absolute():
+                return raw_pkg_config, False
+            resolved_anchor = _get_anchor()
+            if resolved_anchor is None:
+                return None, False
+            candidate = resolved_anchor / raw_pkg_config
+            candidate_str = str(candidate)
+            if _has_unsafe_pkg_config_chars(candidate_str):
+                return None, False
+            if require_executable_relative and not _is_executable_file(candidate):
+                return None, False
+            return candidate_str, True
+        cmd = raw_pkg_config
+        explicit_bare = True
+    else:
+        cmd = "pkg-config"
+        explicit_bare = False
+
+    if "PATH" in env:
+        search_path, had_relative_path = _normalize_search_path(env["PATH"], _get_anchor)
+        if not search_path:
+            return None, False
+    else:
+        search_path = os.defpath
+        had_relative_path = False
+
+    resolved = _which_in_path(cmd, search_path)
+    if not resolved:
+        return None, False
+    if not os.path.isabs(resolved):
         resolved_anchor = _get_anchor()
         if resolved_anchor is None:
-            return
-        candidate_pkg_config = resolved_anchor / raw_pkg_config
-        if " " not in raw_pkg_config or _is_executable_file(candidate_pkg_config):
-            env["PKG_CONFIG"] = str(candidate_pkg_config)
+            return None, False
+        resolved = str(resolved_anchor / resolved)
+        had_relative_path = True
+    if _has_unsafe_pkg_config_chars(resolved):
+        return None, False
+    return resolved, (explicit_bare or had_relative_path)
+
+
+def _normalize_pkg_config_env(
+    env: dict[str, str],
+    *,
+    base_dir: Path | None = None,
+) -> None:
+    """Resolve space-free PKG_CONFIG and absolutize PKG_CONFIG_PATH/PKG_CONFIG_LIBDIR."""
+    resolved_pkg_config, should_export = _resolve_effective_pkg_config(
+        env,
+        base_dir=base_dir,
+        require_executable_relative=True,
+    )
+    if resolved_pkg_config is not None and should_export:
+        env["PKG_CONFIG"] = resolved_pkg_config
+
+    anchor: Path | None = None
+
+    def _get_anchor() -> Path | None:
+        nonlocal anchor
+        if anchor is None:
+            try:
+                anchor = (base_dir if base_dir is not None else Path.cwd()).absolute()
+            except OSError:
+                return None
+        return anchor
 
     for var_name in ("PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR"):
         raw = env.get(var_name)
@@ -1103,20 +1205,7 @@ def _pkg_config_exists(
         probe_flag = "--exists"
     probe_env = dict(os.environ if env is None else env)
     probe_env["LC_ALL"] = "C"
-    pkg_config_override = probe_env.get("PKG_CONFIG")
-    if pkg_config_override:
-        if _has_unsafe_pkg_config_chars(pkg_config_override):
-            return False
-        if _has_path_separator(pkg_config_override):
-            if " " in pkg_config_override and not _is_executable_file(pkg_config_override):
-                return False
-            pkg_config: str | None = pkg_config_override
-        else:
-            if " " in pkg_config_override:
-                return False
-            pkg_config = shutil.which(pkg_config_override)
-    else:
-        pkg_config = shutil.which("pkg-config")
+    pkg_config, _ = _resolve_effective_pkg_config(probe_env)
     if pkg_config is None:
         return False
     try:
@@ -2583,8 +2672,9 @@ def install_engine_from_source(
 ) -> EngineStatus:
     """Shallow-clone reims-vgpu (no --recursive) and run scripts/install-ctl.sh --yes.
 
-    When ``optimize_tcg=True``, relative path values in ``PKG_CONFIG``,
-    ``PKG_CONFIG_PATH``, and ``PKG_CONFIG_LIBDIR`` are resolved once against the
+    When ``optimize_tcg=True``, ``PKG_CONFIG`` (when it resolves to a space-free
+    absolute executable via relative path or ``PATH`` lookup) and relative entries
+    in ``PKG_CONFIG_PATH`` and ``PKG_CONFIG_LIBDIR`` are resolved once against the
     invoking working directory so both the ``liburing`` probe and
     ``scripts/install-ctl.sh`` (which runs with ``cwd=src_dir``) observe
     identical ``pkg-config`` settings. When ``optimize_tcg=False``, those
