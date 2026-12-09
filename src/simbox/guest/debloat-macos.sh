@@ -289,8 +289,15 @@ elif [[ -n "${HOME:-}" ]]; then
 else
   STATE_DIR=""
 fi
-while [[ "$STATE_DIR" != "/" && "$STATE_DIR" == */ ]]; do
-  STATE_DIR="${STATE_DIR%/}"
+while [[ "$STATE_DIR" != "/" && ( "$STATE_DIR" == */ || "$STATE_DIR" == */. ) ]]; do
+  if [[ "$STATE_DIR" == */ ]]; then
+    STATE_DIR="${STATE_DIR%/}"
+  else
+    STATE_DIR="${STATE_DIR%/.}"
+    if [[ -z "$STATE_DIR" ]]; then
+      STATE_DIR="/"
+    fi
+  fi
 done
 if [[ -n "$STATE_DIR" ]]; then
   if [[ "$STATE_DIR" == "/" ]]; then
@@ -500,12 +507,26 @@ ensure_ui_state_dir() {
     return 1
   fi
   if [[ ! -d "$STATE_DIR" ]]; then
-    if ! mkdir -p -- "$STATE_DIR" </dev/null >/dev/null 2>&1; then
+    case "$STATE_DIR" in
+      ..|*/..)
+        SKIPPED+=("${label} (refusing to create ${STATE_DIR})")
+        return 1
+        ;;
+    esac
+    local state_parent=""
+    if ! state_parent="$(dirname -- "$STATE_DIR" </dev/null 2>/dev/null)" || [[ -z "$state_parent" ]]; then
       SKIPPED+=("${label} (failed to create ${STATE_DIR})")
       return 1
     fi
-    if [[ ! -L "$STATE_DIR" && -d "$STATE_DIR" ]]; then
-      chmod -- 700 "$STATE_DIR" </dev/null >/dev/null 2>&1 || true
+    if ! mkdir -p -- "$state_parent" </dev/null >/dev/null 2>&1; then
+      SKIPPED+=("${label} (failed to create ${STATE_DIR})")
+      return 1
+    fi
+    if ! mkdir -m 700 -- "$STATE_DIR" </dev/null >/dev/null 2>&1; then
+      if [[ -L "$STATE_DIR" || ! -d "$STATE_DIR" ]]; then
+        SKIPPED+=("${label} (failed to create ${STATE_DIR})")
+        return 1
+      fi
     fi
   fi
   if [[ -L "$STATE_DIR" || ! -d "$STATE_DIR" ]]; then
@@ -764,13 +785,27 @@ if [[ "$SIM_TUNE" -eq 1 ]]; then
     else
       booted_raw="$(xcrun simctl list devices booted </dev/null 2>/dev/null || true)"
       if [[ -n "$booted_raw" ]]; then
-        parsed_udids="$(printf '%s\n' "$booted_raw" | LC_ALL=C sed -n 's/.*(\([0-9A-Fa-f]\{8\}-[0-9A-Fa-f]\{4\}-[0-9A-Fa-f]\{4\}-[0-9A-Fa-f]\{4\}-[0-9A-Fa-f]\{12\}\))[[:space:]]*(Booted)[[:space:]]*$/\1/p')"
-        while IFS= read -r discovered_udid; do
-          if [[ -n "$discovered_udid" ]]; then
-            TARGET_SIM_UDIDS+=("$discovered_udid")
+        in_ios_section=0
+        while IFS= read -r sim_line; do
+          trimmed_sim="$(printf '%s\n' "$sim_line" | LC_ALL=C sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+          case "$trimmed_sim" in
+            "-- iOS "*" --")
+              in_ios_section=1
+              continue
+              ;;
+            "-- "*" --"|"=="*"==")
+              in_ios_section=0
+              continue
+              ;;
+          esac
+          if [[ "$in_ios_section" -eq 1 ]]; then
+            discovered_udid="$(printf '%s\n' "$sim_line" | LC_ALL=C sed -n 's/.*(\([0-9A-Fa-f]\{8\}-[0-9A-Fa-f]\{4\}-[0-9A-Fa-f]\{4\}-[0-9A-Fa-f]\{4\}-[0-9A-Fa-f]\{12\}\))[[:space:]]*(Booted)[[:space:]]*$/\1/p')"
+            if [[ -n "$discovered_udid" ]]; then
+              TARGET_SIM_UDIDS+=("$discovered_udid")
+            fi
           fi
         done <<EOF
-$parsed_udids
+$booted_raw
 EOF
       fi
     fi

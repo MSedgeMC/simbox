@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import functools
 import importlib.resources
 import io
 import json
@@ -54,6 +55,26 @@ SAMPLE_UDID_2 = "ABCDEFAB-1234-5678-90AB-CDEFABCDEF12"
 
 def _bash_executable() -> str:
     return shutil.which("bash") or "/bin/bash"
+
+
+@functools.lru_cache(maxsize=4)
+def _bash_supports_compat32(bash_exe: str) -> bool:
+    proc = subprocess.run(
+        [bash_exe, "-O", "compat32", "-c", "true"],
+        capture_output=True,
+        env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+        timeout=15,
+        check=False,
+    )
+    return proc.returncode == 0
+
+
+def _bash_compat32_argv(*args: str) -> list[str]:
+    """Build a Bash argv enabling compat32 only on Bash versions that define it."""
+    bash_exe = _bash_executable()
+    if _bash_supports_compat32(bash_exe):
+        return [bash_exe, "-O", "compat32", *args]
+    return [bash_exe, *args]
 
 
 def _controlled_bash_env(bin_dir: Path | None = None) -> dict[str, str]:
@@ -1055,13 +1076,12 @@ class TestSshConfigRenderAndGuestScripts:
         env = _controlled_bash_env(bin_dir)
         with importlib.resources.as_file(resource) as script_path:
             proc = subprocess.run(
-                [
-                    _bash_executable(),
+                _bash_compat32_argv(
                     "-c",
-                    'script="$1" && shift && shopt -s compat32 && source "$script"',
+                    'script="$1" && shift && source "$script"',
                     "_",
                     str(script_path),
-                ],
+                ),
                 capture_output=True,
                 text=True,
                 env=env,
@@ -2941,7 +2961,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
         (bin_dir / "xcrun").chmod(0o755)
 
         proc = subprocess.run(
-            [_bash_executable(), "-O", "compat32", "-c", _ENV_PROBE_CMD],
+            _bash_compat32_argv("-c", _ENV_PROBE_CMD),
             capture_output=True,
             text=True,
             env=_controlled_bash_env(bin_dir),
@@ -2957,7 +2977,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
         (bin_dir / "defaults").write_text('#!/bin/sh\necho "com.apple.other"\n', encoding="utf-8")
         (bin_dir / "defaults").chmod(0o755)
         proc2 = subprocess.run(
-            [_bash_executable(), "-O", "compat32", "-c", _ENV_PROBE_CMD],
+            _bash_compat32_argv("-c", _ENV_PROBE_CMD),
             capture_output=True,
             text=True,
             env=_controlled_bash_env(bin_dir),
@@ -3006,7 +3026,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
         (bin_dir / "xcrun").chmod(0o755)
 
         proc_space = subprocess.run(
-            [_bash_executable(), "-O", "compat32", "-c", _ENV_PROBE_CMD],
+            _bash_compat32_argv("-c", _ENV_PROBE_CMD),
             capture_output=True,
             text=True,
             env=_controlled_bash_env(bin_dir),
@@ -3025,7 +3045,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
         resource = importlib.resources.files("simbox.guest").joinpath("bootstrap-simulator.sh")
         with importlib.resources.as_file(resource) as script_path:
             proc_bs_fast = subprocess.run(
-                [_bash_executable(), "-O", "compat32", "-s", "--"],
+                _bash_compat32_argv("-s", "--"),
                 input=script_path.read_text(encoding="utf-8"),
                 capture_output=True,
                 text=True,
@@ -3054,7 +3074,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
         (bin_dir / "defaults").chmod(0o755)
 
         proc_clt = subprocess.run(
-            [_bash_executable(), "-O", "compat32", "-c", _ENV_PROBE_CMD],
+            _bash_compat32_argv("-c", _ENV_PROBE_CMD),
             capture_output=True,
             text=True,
             env=_controlled_bash_env(bin_dir),
@@ -3069,7 +3089,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
         xb_called.unlink()
         with importlib.resources.as_file(resource) as script_path:
             proc_bs_clt = subprocess.run(
-                [_bash_executable(), "-O", "compat32", "-s", "--"],
+                _bash_compat32_argv("-s", "--"),
                 input=script_path.read_text(encoding="utf-8"),
                 capture_output=True,
                 text=True,
@@ -3128,7 +3148,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
         debloat_res = importlib.resources.files("simbox.guest").joinpath("debloat-macos.sh")
         with importlib.resources.as_file(debloat_res) as script_path:
             proc_debloat = subprocess.run(
-                [_bash_executable(), "-O", "compat32", "-s", "--", "--minimal-ui"],
+                _bash_compat32_argv("-s", "--", "--minimal-ui"),
                 input=script_path.read_text(encoding="utf-8"),
                 capture_output=True,
                 text=True,
@@ -3171,7 +3191,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
         with importlib.resources.as_file(bs_res) as script_path:
             bs_text = script_path.read_text(encoding="utf-8")
             proc_bs_fallback = subprocess.run(
-                [_bash_executable(), "-O", "compat32", "-s", "--"],
+                _bash_compat32_argv("-s", "--"),
                 input=bs_text,
                 capture_output=True,
                 text=True,
@@ -3187,7 +3207,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
 
             _write_python3_wrapper(bin_dir)
             proc_bs_py = subprocess.run(
-                [_bash_executable(), "-O", "compat32", "-s", "--"],
+                _bash_compat32_argv("-s", "--"),
                 input=bs_text,
                 capture_output=True,
                 text=True,
@@ -3248,7 +3268,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
         with importlib.resources.as_file(resource) as script_path:
             # 1. Bash 3.2 syntax check
             syn = subprocess.run(
-                [_bash_executable(), "-O", "compat32", "-n", str(script_path)],
+                _bash_compat32_argv("-n", str(script_path)),
                 capture_output=True,
                 text=True,
                 env=isolated_env,
@@ -3260,13 +3280,12 @@ class TestCompoundProbeFastXcodeAndDebloat:
             # 2. Default lossless run with NO state file leaves user UI accessibility prefs
             #    100% untouched (never clobbers user-enabled Reduce Motion!).
             proc_default = subprocess.run(
-                [
-                    _bash_executable(),
+                _bash_compat32_argv(
                     "-c",
-                    'script="$1" && shift && shopt -s compat32 && source "$script"',
+                    'script="$1" && shift && source "$script"',
                     "_",
                     str(script_path),
-                ],
+                ),
                 capture_output=True,
                 text=True,
                 env=isolated_env,
@@ -3287,14 +3306,13 @@ class TestCompoundProbeFastXcodeAndDebloat:
             #    and applies minimal UI overrides.
             defaults_log.unlink()
             proc_min = subprocess.run(
-                [
-                    _bash_executable(),
+                _bash_compat32_argv(
                     "-c",
-                    'script="$1" && shift && shopt -s compat32 && source "$script" "$@"',
+                    'script="$1" && shift && source "$script" "$@"',
                     "_",
                     str(script_path),
                     "--minimal-ui",
-                ],
+                ),
                 capture_output=True,
                 text=True,
                 env=isolated_env,
@@ -3347,7 +3365,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
             )
             (bin_dir / "defaults").chmod(0o755)
             proc_min_2 = subprocess.run(
-                [_bash_executable(), "-O", "compat32", str(script_path), "--minimal-ui"],
+                _bash_compat32_argv(str(script_path), "--minimal-ui"),
                 capture_output=True,
                 text=True,
                 env=isolated_env,
@@ -3362,7 +3380,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
             #    and removes minimal-ui.state on success.
             defaults_log.unlink()
             proc_restore_from_state = subprocess.run(
-                [_bash_executable(), "-O", "compat32", str(script_path)],
+                _bash_compat32_argv(str(script_path)),
                 capture_output=True,
                 text=True,
                 env=isolated_env,
@@ -3384,7 +3402,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
             # 5. Explicit --restore-ui resets legacy VM defaults even without a state file.
             defaults_log.unlink()
             proc_explicit_restore = subprocess.run(
-                [_bash_executable(), "-O", "compat32", str(script_path), "--restore-ui"],
+                _bash_compat32_argv(str(script_path), "--restore-ui"),
                 capture_output=True,
                 text=True,
                 env=isolated_env,
@@ -3404,14 +3422,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
 
             # 6. Combining --minimal-ui and --restore-ui exits 2.
             conflict_proc = subprocess.run(
-                [
-                    _bash_executable(),
-                    "-O",
-                    "compat32",
-                    str(script_path),
-                    "--minimal-ui",
-                    "--restore-ui",
-                ],
+                _bash_compat32_argv(str(script_path), "--minimal-ui", "--restore-ui"),
                 capture_output=True,
                 text=True,
                 env=isolated_env,
@@ -3480,7 +3491,13 @@ class TestCompoundProbeFastXcodeAndDebloat:
             f"#!/bin/sh\ncat >/dev/null\n"
             f'echo "xcrun $*" >> {shlex.quote(str(call_log))}\n'
             f'if [ "$1" = "simctl" ] && [ "$2" = "list" ]; then\n'
+            f'  echo "== Devices =="\n'
+            f'  echo "-- iOS 26.5 --"\n'
             f'  echo "    iPhone 16 Pro (A1B2C3D4-1111-2222-3333-444455556666) (Booted)"\n'
+            f'  echo "-- watchOS 26.5 --"\n'
+            f'  echo "    Apple Watch Ultra (99999999-AAAA-BBBB-CCCC-DDDDDDDDDDDD) (Booted)"\n'
+            f'  echo "-- tvOS 26.5 --"\n'
+            f'  echo "    Apple TV 4K (88888888-AAAA-BBBB-CCCC-DDDDDDDDDDDD) (Booted)"\n'
             f"fi\n",
             encoding="utf-8",
         )
@@ -3520,7 +3537,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
 
             # 1. Full piped execution under compat32
             proc = subprocess.run(
-                [_bash_executable(), "-O", "compat32", "-s", "--"],
+                _bash_compat32_argv("-s", "--"),
                 input=script_text,
                 capture_output=True,
                 text=True,
@@ -3538,6 +3555,9 @@ class TestCompoundProbeFastXcodeAndDebloat:
                 "xcrun simctl spawn A1B2C3D4-1111-2222-3333-444455556666 "
                 "launchctl remove com.apple.siriknowledged"
             ) in calls
+            # Non-iOS (watchOS / tvOS) booted simulators must NOT be touched automatically
+            assert "99999999-AAAA-BBBB-CCCC-DDDDDDDDDDDD" not in calls
+            assert "88888888-AAAA-BBBB-CCCC-DDDDDDDDDDDD" not in calls
             assert "launchctl disable system/com.apple.SubmitDiagInfo" in calls
             # hw.ncpu=8 must be clamped to 4 for 8 GiB RAM VMs
             assert (
@@ -3564,7 +3584,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
             legacy_managed = "# Managed by simbox\nUseDNS no\nMaxSessions 16\n"
             conf_file.write_text(legacy_managed, encoding="utf-8")
             proc_upgrade = subprocess.run(
-                [_bash_executable(), "-O", "compat32", "-s", "--", "--no-sim-tune"],
+                _bash_compat32_argv("-s", "--", "--no-sim-tune"),
                 input=script_text,
                 capture_output=True,
                 text=True,
@@ -3585,7 +3605,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
             ):
                 conf_file.write_text(admin_content, encoding="utf-8")
                 proc_admin = subprocess.run(
-                    [_bash_executable(), "-O", "compat32", "-s", "--", "--no-sim-tune"],
+                    _bash_compat32_argv("-s", "--", "--no-sim-tune"),
                     input=script_text,
                     capture_output=True,
                     text=True,
@@ -3602,14 +3622,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
             sshd_mode.write_text("fail", encoding="utf-8")
             call_log.unlink()
             proc_rb = subprocess.run(
-                [
-                    _bash_executable(),
-                    "-O",
-                    "compat32",
-                    "-s",
-                    "--",
-                    "--no-sim-tune",
-                ],
+                _bash_compat32_argv("-s", "--", "--no-sim-tune"),
                 input=script_text,
                 capture_output=True,
                 text=True,
@@ -3625,15 +3638,9 @@ class TestCompoundProbeFastXcodeAndDebloat:
             # 3. Explicit --sim-udid targets only that UDID; invalid --sim-udid exits 2
             call_log.unlink()
             proc_udid = subprocess.run(
-                [
-                    _bash_executable(),
-                    "-O",
-                    "compat32",
-                    "-s",
-                    "--",
-                    "--sim-udid",
-                    "DEADBEEF-0000-1111-2222-333344445555",
-                ],
+                _bash_compat32_argv(
+                    "-s", "--", "--sim-udid", "DEADBEEF-0000-1111-2222-333344445555"
+                ),
                 input=script_text,
                 capture_output=True,
                 text=True,
@@ -3645,7 +3652,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
             assert "DEADBEEF-0000-1111-2222-333344445555" in call_log.read_text(encoding="utf-8")
 
             bad_udid = subprocess.run(
-                [_bash_executable(), "-O", "compat32", "-s", "--", "--sim-udid", "-evil"],
+                _bash_compat32_argv("-s", "--", "--sim-udid", "-evil"),
                 input=script_text,
                 capture_output=True,
                 text=True,
@@ -3686,6 +3693,10 @@ class TestCompoundProbeFastXcodeAndDebloat:
             f"#!/bin/sh\ncat >/dev/null\n"
             f'echo "xcrun $*" >> {shlex.quote(str(call_log))}\n'
             f'if [ "$1" = "simctl" ] && [ "$2" = "list" ]; then\n'
+            f'  echo "== Devices =="\n'
+            f'  echo "-- watchOS 26.5 --"\n'
+            f'  echo "    Apple Watch (99999999-AAAA-BBBB-CCCC-DDDDDDDDDDDD) (Booted)"\n'
+            f'  echo "-- iOS 26.5 --"\n'
             f'  echo "    iPhone 17 Pro (Test) (A1B2C3D4-1111-2222-3333-444455556666) (Booted)"\n'
             f'  echo "    Bogus (NOT-A-UUID) (Booted)"\n'
             f"fi\n",
@@ -3718,7 +3729,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
             conf_file = sshd_conf_d / "99-simbox.conf"
             assert not conf_file.exists()
             proc_new_fail = subprocess.run(
-                [_bash_executable(), "-O", "compat32", "-s", "--"],
+                _bash_compat32_argv("-s", "--"),
                 input=script_text,
                 capture_output=True,
                 text=True,
@@ -3732,6 +3743,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
             assert "rolled back" in proc_new_fail.stdout
             calls = call_log.read_text(encoding="utf-8")
             assert "A1B2C3D4-1111-2222-3333-444455556666" in calls
+            assert "99999999-AAAA-BBBB-CCCC-DDDDDDDDDDDD" not in calls
             assert "NOT-A-UUID" not in calls
             assert "IDEBuildOperationMaxNumberOfConcurrentCompileTasks -int 4" in calls
 
@@ -3740,7 +3752,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
             conf_file.write_text(managed_prev, encoding="utf-8")
             conf_file.chmod(0o600)
             proc_keep_mode = subprocess.run(
-                [_bash_executable(), "-O", "compat32", "-s", "--", "--no-sim-tune"],
+                _bash_compat32_argv("-s", "--", "--no-sim-tune"),
                 input=script_text,
                 capture_output=True,
                 text=True,
@@ -3760,7 +3772,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
             conf_file.unlink()
             conf_file.symlink_to(outside_target)
             proc_sym = subprocess.run(
-                [_bash_executable(), "-O", "compat32", "-s", "--", "--no-sim-tune"],
+                _bash_compat32_argv("-s", "--", "--no-sim-tune"),
                 input=script_text,
                 capture_output=True,
                 text=True,
@@ -3775,7 +3787,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
             conf_file.unlink()
             conf_file.mkdir()
             proc_dir = subprocess.run(
-                [_bash_executable(), "-O", "compat32", "-s", "--", "--no-sim-tune"],
+                _bash_compat32_argv("-s", "--", "--no-sim-tune"),
                 input=script_text,
                 capture_output=True,
                 text=True,
@@ -3808,7 +3820,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
             )
             (bin_dir / "mv").chmod(0o755)
             proc_rb_fail = subprocess.run(
-                [_bash_executable(), "-O", "compat32", "-s", "--", "--no-sim-tune"],
+                _bash_compat32_argv("-s", "--", "--no-sim-tune"),
                 input=script_text,
                 capture_output=True,
                 text=True,
@@ -3833,7 +3845,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
             (etc_ssh / "sshd_config").unlink()
             (etc_ssh / "sshd_config").symlink_to(real_sshd_conf)
             proc_sym_conf = subprocess.run(
-                [_bash_executable(), "-O", "compat32", "-s", "--", "--no-sim-tune"],
+                _bash_compat32_argv("-s", "--", "--no-sim-tune"),
                 input=script_text,
                 capture_output=True,
                 text=True,
@@ -3847,7 +3859,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
             # 6. Strict 8-4-4-4-12 UUID validation rejects non-UUID hex strings
             for bad_uuid in ("DEADBEEF", "12345678-1234-1234-1234-1234567890A", "1234-5678"):
                 proc_bad = subprocess.run(
-                    [_bash_executable(), "-O", "compat32", "-s", "--", "--sim-udid", bad_uuid],
+                    _bash_compat32_argv("-s", "--", "--sim-udid", bad_uuid),
                     input=script_text,
                     capture_output=True,
                     text=True,
@@ -3905,7 +3917,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
             # 1. Newly-created 99-simbox.conf rm failure reports rollback failure (not rolled back)
             assert not conf_file.exists()
             proc_rm_fail = subprocess.run(
-                [_bash_executable(), "-O", "compat32", "-s", "--", "--no-sim-tune"],
+                _bash_compat32_argv("-s", "--", "--no-sim-tune"),
                 input=script_text,
                 capture_output=True,
                 text=True,
@@ -3937,7 +3949,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
             (bin_dir / "sshd").chmod(0o755)
 
             proc_sig = subprocess.Popen(
-                [_bash_executable(), "-O", "compat32", "-s", "--", "--no-sim-tune"],
+                _bash_compat32_argv("-s", "--", "--no-sim-tune"),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -3975,7 +3987,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
             conf_file.unlink()
             ready_file.unlink()
             proc_sig_new = subprocess.Popen(
-                [_bash_executable(), "-O", "compat32", "-s", "--", "--no-sim-tune"],
+                _bash_compat32_argv("-s", "--", "--no-sim-tune"),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -4026,7 +4038,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
             empty_env = _controlled_bash_env(empty_bin)
             empty_env["SIMBOX_SSHD_ETC_DIR"] = str(tmp_path / "missing_etc_ssh")
             proc_empty = subprocess.run(
-                [_bash_executable(), "-O", "compat32", "-s", "--", "--no-sim-tune"],
+                _bash_compat32_argv("-s", "--", "--no-sim-tune"),
                 input=script_text,
                 capture_output=True,
                 text=True,
@@ -4088,7 +4100,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
             env_partial["SIMBOX_GUEST_STATE_DIR"] = str(state_dir)
 
             proc_partial = subprocess.run(
-                [_bash_executable(), "-O", "compat32", "-s", "--", "--no-sim-tune"],
+                _bash_compat32_argv("-s", "--", "--no-sim-tune"),
                 input=script_text,
                 capture_output=True,
                 text=True,
@@ -4117,7 +4129,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
 
             defaults_log.unlink(missing_ok=True)
             proc_sym_min = subprocess.run(
-                [_bash_executable(), "-O", "compat32", "-s", "--", "--minimal-ui", "--no-sim-tune"],
+                _bash_compat32_argv("-s", "--", "--minimal-ui", "--no-sim-tune"),
                 input=script_text,
                 capture_output=True,
                 text=True,
@@ -4136,7 +4148,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
 
             defaults_log.unlink(missing_ok=True)
             proc_sym_def = subprocess.run(
-                [_bash_executable(), "-O", "compat32", "-s", "--", "--no-sim-tune"],
+                _bash_compat32_argv("-s", "--", "--no-sim-tune"),
                 input=script_text,
                 capture_output=True,
                 text=True,
@@ -4153,7 +4165,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
 
             defaults_log.unlink(missing_ok=True)
             proc_sym_restore = subprocess.run(
-                [_bash_executable(), "-O", "compat32", "-s", "--", "--restore-ui", "--no-sim-tune"],
+                _bash_compat32_argv("-s", "--", "--restore-ui", "--no-sim-tune"),
                 input=script_text,
                 capture_output=True,
                 text=True,
@@ -4180,7 +4192,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
                 unreadable_file.chmod(0o000)
                 try:
                     proc_unread = subprocess.run(
-                        [_bash_executable(), "-O", "compat32", "-s", "--", "--no-sim-tune"],
+                        _bash_compat32_argv("-s", "--", "--no-sim-tune"),
                         input=script_text,
                         capture_output=True,
                         text=True,
@@ -4244,7 +4256,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
             sshd_conf_d.chmod(0o000)
             try:
                 proc_priv = subprocess.run(
-                    [_bash_executable(), "-O", "compat32", "-s", "--", "--no-sim-tune"],
+                    _bash_compat32_argv("-s", "--", "--no-sim-tune"),
                     input=script_text,
                     capture_output=True,
                     text=True,
@@ -4271,7 +4283,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
             env_no_home["SIMBOX_SSHD_ETC_DIR"] = str(tmp_path / "missing_etc_ssh")
 
             proc_no_home_def = subprocess.run(
-                [_bash_executable(), "-O", "compat32", "-s", "--", "--no-sim-tune"],
+                _bash_compat32_argv("-s", "--", "--no-sim-tune"),
                 input=script_text,
                 capture_output=True,
                 text=True,
@@ -4284,7 +4296,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
 
             defaults_log.unlink(missing_ok=True)
             proc_no_home_min = subprocess.run(
-                [_bash_executable(), "-O", "compat32", "-s", "--", "--minimal-ui", "--no-sim-tune"],
+                _bash_compat32_argv("-s", "--", "--minimal-ui", "--no-sim-tune"),
                 input=script_text,
                 capture_output=True,
                 text=True,
@@ -4373,15 +4385,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
                 env_bad["SIMBOX_SSHD_ETC_DIR"] = str(tmp_path / "missing_etc_ssh")
                 env_bad["SIMBOX_GUEST_STATE_DIR"] = str(st_dir)
                 proc_bad = subprocess.run(
-                    [
-                        _bash_executable(),
-                        "-O",
-                        "compat32",
-                        "-s",
-                        "--",
-                        "--minimal-ui",
-                        "--no-sim-tune",
-                    ],
+                    _bash_compat32_argv("-s", "--", "--minimal-ui", "--no-sim-tune"),
                     input=script_text,
                     capture_output=True,
                     text=True,
@@ -4423,15 +4427,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
                 env_exist["SIMBOX_SSHD_ETC_DIR"] = str(tmp_path / "missing_etc_ssh")
                 env_exist["SIMBOX_GUEST_STATE_DIR"] = str(st_dir)
                 proc_exist = subprocess.run(
-                    [
-                        _bash_executable(),
-                        "-O",
-                        "compat32",
-                        "-s",
-                        "--",
-                        "--minimal-ui",
-                        "--no-sim-tune",
-                    ],
+                    _bash_compat32_argv("-s", "--", "--minimal-ui", "--no-sim-tune"),
                     input=script_text,
                     capture_output=True,
                     text=True,
@@ -4474,7 +4470,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
             env_ln_ok["SIMBOX_SSHD_ETC_DIR"] = str(tmp_path / "missing_etc_ssh")
             env_ln_ok["SIMBOX_GUEST_STATE_DIR"] = str(ln_ok_dir)
             proc_ln_ok = subprocess.run(
-                [_bash_executable(), "-O", "compat32", "-s", "--", "--minimal-ui", "--no-sim-tune"],
+                _bash_compat32_argv("-s", "--", "--minimal-ui", "--no-sim-tune"),
                 input=script_text,
                 capture_output=True,
                 text=True,
@@ -4494,7 +4490,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
             env_ln_race["SIMBOX_SSHD_ETC_DIR"] = str(tmp_path / "missing_etc_ssh")
             env_ln_race["SIMBOX_GUEST_STATE_DIR"] = str(ln_race_dir)
             proc_ln_race = subprocess.run(
-                [_bash_executable(), "-O", "compat32", "-s", "--", "--minimal-ui", "--no-sim-tune"],
+                _bash_compat32_argv("-s", "--", "--minimal-ui", "--no-sim-tune"),
                 input=script_text,
                 capture_output=True,
                 text=True,
@@ -4529,7 +4525,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
                 env_del["SIMBOX_SSHD_ETC_DIR"] = str(tmp_path / "missing_etc_ssh")
                 env_del["SIMBOX_GUEST_STATE_DIR"] = str(st_dir)
                 proc_del = subprocess.run(
-                    [_bash_executable(), "-O", "compat32", "-s", "--", "--no-sim-tune"],
+                    _bash_compat32_argv("-s", "--", "--no-sim-tune"),
                     input=script_text,
                     capture_output=True,
                     text=True,
@@ -4552,7 +4548,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
                 env_del_ok["SIMBOX_SSHD_ETC_DIR"] = str(tmp_path / "missing_etc_ssh")
                 env_del_ok["SIMBOX_GUEST_STATE_DIR"] = str(st_dir)
                 proc_del_ok = subprocess.run(
-                    [_bash_executable(), "-O", "compat32", "-s", "--", "--no-sim-tune"],
+                    _bash_compat32_argv("-s", "--", "--no-sim-tune"),
                     input=script_text,
                     capture_output=True,
                     text=True,
@@ -4591,7 +4587,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
 
             defaults_log.unlink(missing_ok=True)
             proc_rmfail_1 = subprocess.run(
-                [_bash_executable(), "-O", "compat32", "-s", "--", "--no-sim-tune"],
+                _bash_compat32_argv("-s", "--", "--no-sim-tune"),
                 input=script_text,
                 capture_output=True,
                 text=True,
@@ -4606,7 +4602,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
             # Second plain run MUST recognize `# simbox: restored` and NOT replay defaults!
             defaults_log.unlink(missing_ok=True)
             proc_rmfail_2 = subprocess.run(
-                [_bash_executable(), "-O", "compat32", "-s", "--", "--no-sim-tune"],
+                _bash_compat32_argv("-s", "--", "--no-sim-tune"),
                 input=script_text,
                 capture_output=True,
                 text=True,
@@ -4624,7 +4620,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
             # Also verify --restore-ui marks `# simbox: restored` on rm failure
             rmfail_file.write_text(valid_state, encoding="utf-8")
             proc_restore_ui_rmfail = subprocess.run(
-                [_bash_executable(), "-O", "compat32", "-s", "--", "--restore-ui", "--no-sim-tune"],
+                _bash_compat32_argv("-s", "--", "--restore-ui", "--no-sim-tune"),
                 input=script_text,
                 capture_output=True,
                 text=True,
@@ -4639,7 +4635,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
             # Once rm works again, --minimal-ui replaces `# simbox: restored` with a new snapshot
             (bin_dir / "rm").unlink()
             proc_resnapshot = subprocess.run(
-                [_bash_executable(), "-O", "compat32", "-s", "--", "--minimal-ui", "--no-sim-tune"],
+                _bash_compat32_argv("-s", "--", "--minimal-ui", "--no-sim-tune"),
                 input=script_text,
                 capture_output=True,
                 text=True,
@@ -4727,7 +4723,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
             #     even when sudo fails on rm (or would fail on test -e), it reports failure
             if os.geteuid() != 0:
                 proc_no_gate = subprocess.run(
-                    [_bash_executable(), "-O", "compat32", "-s", "--", "--no-sim-tune"],
+                    _bash_compat32_argv("-s", "--", "--no-sim-tune"),
                     input=script_text,
                     capture_output=True,
                     text=True,
@@ -4756,7 +4752,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
             lock_dir = sshd_conf_d / ".99-simbox.lock.d"
             lock_dir.mkdir()
             proc_locked = subprocess.run(
-                [_bash_executable(), "-O", "compat32", "-s", "--", "--no-sim-tune"],
+                _bash_compat32_argv("-s", "--", "--no-sim-tune"),
                 input=script_text,
                 capture_output=True,
                 text=True,
@@ -4773,7 +4769,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
             # 6c. sshd -T reporting effective MaxSessions < 32 marks SKIPPED overridden (Item 9)
             sshd_behavior.write_text("override_low", encoding="utf-8")
             proc_overridden = subprocess.run(
-                [_bash_executable(), "-O", "compat32", "-s", "--", "--no-sim-tune"],
+                _bash_compat32_argv("-s", "--", "--no-sim-tune"),
                 input=script_text,
                 capture_output=True,
                 text=True,
@@ -4793,7 +4789,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
             # 6d. sshd -T reporting effective MaxSessions >= 32 marks APPLIED cleanly
             sshd_behavior.write_text("effective_32", encoding="utf-8")
             proc_eff_ok = subprocess.run(
-                [_bash_executable(), "-O", "compat32", "-s", "--", "--no-sim-tune"],
+                _bash_compat32_argv("-s", "--", "--no-sim-tune"),
                 input=script_text,
                 capture_output=True,
                 text=True,
@@ -4890,7 +4886,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
             env_r3["SIMBOX_GUEST_STATE_DIR"] = str(unrelated_state_dir)
             env_r3["USER"] = "alice,host=evil"
             proc_r3 = subprocess.run(
-                [_bash_executable(), "-O", "compat32", "-s", "--", "--minimal-ui", "--no-sim-tune"],
+                _bash_compat32_argv("-s", "--", "--minimal-ui", "--no-sim-tune"),
                 input=script_text,
                 capture_output=True,
                 text=True,
@@ -4940,7 +4936,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
                 (["--restore-ui", "--no-sim-tune"], "is a symlink or non-directory"),
             ):
                 proc_slash = subprocess.run(
-                    [_bash_executable(), "-O", "compat32", "-s", "--", *extra_args],
+                    _bash_compat32_argv("-s", "--", *extra_args),
                     input=script_text,
                     capture_output=True,
                     text=True,
@@ -4969,7 +4965,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
 
             defaults_log.unlink(missing_ok=True)
             proc_lock_min = subprocess.run(
-                [_bash_executable(), "-O", "compat32", "-s", "--", "--minimal-ui", "--no-sim-tune"],
+                _bash_compat32_argv("-s", "--", "--minimal-ui", "--no-sim-tune"),
                 input=script_text,
                 capture_output=True,
                 text=True,
@@ -4987,7 +4983,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
             locked_state_file.write_text(sentinel_body, encoding="utf-8")
             defaults_log.unlink(missing_ok=True)
             proc_lock_def = subprocess.run(
-                [_bash_executable(), "-O", "compat32", "-s", "--", "--no-sim-tune"],
+                _bash_compat32_argv("-s", "--", "--no-sim-tune"),
                 input=script_text,
                 capture_output=True,
                 text=True,
@@ -5005,7 +5001,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
 
             defaults_log.unlink(missing_ok=True)
             proc_lock_restore = subprocess.run(
-                [_bash_executable(), "-O", "compat32", "-s", "--", "--restore-ui", "--no-sim-tune"],
+                _bash_compat32_argv("-s", "--", "--restore-ui", "--no-sim-tune"),
                 input=script_text,
                 capture_output=True,
                 text=True,
@@ -5030,7 +5026,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
             env_ui_sig["SIMBOX_SSHD_ETC_DIR"] = str(tmp_path / "missing_etc_ssh")
             env_ui_sig["SIMBOX_GUEST_STATE_DIR"] = str(sig_state_dir)
             proc_ui_sig = subprocess.Popen(
-                [_bash_executable(), "-O", "compat32", "-s", "--", "--minimal-ui", "--no-sim-tune"],
+                _bash_compat32_argv("-s", "--", "--minimal-ui", "--no-sim-tune"),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -5081,7 +5077,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
             )
             (bin_dir / "rmdir").chmod(0o755)
             proc_rmdir_warn = subprocess.run(
-                [_bash_executable(), "-O", "compat32", "-s", "--", "--no-sim-tune"],
+                _bash_compat32_argv("-s", "--", "--no-sim-tune"),
                 input=script_text,
                 capture_output=True,
                 text=True,
@@ -5120,15 +5116,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
             env_lock_held["SIMBOX_GUEST_STATE_DIR"] = str(lock_check_dir)
             for _ in range(2):
                 proc_lh = subprocess.run(
-                    [
-                        _bash_executable(),
-                        "-O",
-                        "compat32",
-                        "-s",
-                        "--",
-                        "--minimal-ui",
-                        "--no-sim-tune",
-                    ],
+                    _bash_compat32_argv("-s", "--", "--minimal-ui", "--no-sim-tune"),
                     input=script_text,
                     capture_output=True,
                     text=True,
@@ -5221,7 +5209,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
             env_perm["SIMBOX_GUEST_STATE_DIR"] = str(existing_state_dir)
 
             proc_exist_0755 = subprocess.run(
-                [_bash_executable(), "-O", "compat32", "-s", "--", "--minimal-ui", "--no-sim-tune"],
+                _bash_compat32_argv("-s", "--", "--minimal-ui", "--no-sim-tune"),
                 input=script_text,
                 capture_output=True,
                 text=True,
@@ -5236,7 +5224,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
             # Existing 0755 dir also stays 0755 when lock acquisition fails
             (existing_state_dir / ".minimal-ui.lock.d").mkdir()
             proc_exist_locked = subprocess.run(
-                [_bash_executable(), "-O", "compat32", "-s", "--", "--minimal-ui", "--no-sim-tune"],
+                _bash_compat32_argv("-s", "--", "--minimal-ui", "--no-sim-tune"),
                 input=script_text,
                 capture_output=True,
                 text=True,
@@ -5254,7 +5242,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
             env_new["SIMBOX_SSHD_ETC_DIR"] = str(tmp_path / "missing_etc_ssh")
             env_new["SIMBOX_GUEST_STATE_DIR"] = str(new_state_dir)
             proc_new_0700 = subprocess.run(
-                [_bash_executable(), "-O", "compat32", "-s", "--", "--minimal-ui", "--no-sim-tune"],
+                _bash_compat32_argv("-s", "--", "--minimal-ui", "--no-sim-tune"),
                 input=script_text,
                 capture_output=True,
                 text=True,
@@ -5278,7 +5266,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
             env_ra["SIMBOX_SSHD_ETC_DIR"] = str(tmp_path / "missing_etc_ssh")
             env_ra["SIMBOX_GUEST_STATE_DIR"] = str(restore_absent_dir)
             proc_ra = subprocess.run(
-                [_bash_executable(), "-O", "compat32", "-s", "--", "--restore-ui", "--no-sim-tune"],
+                _bash_compat32_argv("-s", "--", "--restore-ui", "--no-sim-tune"),
                 input=script_text,
                 capture_output=True,
                 text=True,
@@ -5305,7 +5293,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
             existing_lock.mkdir()
             defaults_log.unlink(missing_ok=True)
             proc_ra_locked = subprocess.run(
-                [_bash_executable(), "-O", "compat32", "-s", "--", "--restore-ui", "--no-sim-tune"],
+                _bash_compat32_argv("-s", "--", "--restore-ui", "--no-sim-tune"),
                 input=script_text,
                 capture_output=True,
                 text=True,
@@ -5333,15 +5321,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
                 defaults_log.unlink(missing_ok=True)
                 try:
                     proc_ro = subprocess.run(
-                        [
-                            _bash_executable(),
-                            "-O",
-                            "compat32",
-                            "-s",
-                            "--",
-                            "--restore-ui",
-                            "--no-sim-tune",
-                        ],
+                        _bash_compat32_argv("-s", "--", "--restore-ui", "--no-sim-tune"),
                         input=script_text,
                         capture_output=True,
                         text=True,
@@ -5365,7 +5345,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
             env_unset["SIMBOX_SSHD_ETC_DIR"] = str(tmp_path / "missing_etc_ssh")
             defaults_log.unlink(missing_ok=True)
             proc_unset_restore = subprocess.run(
-                [_bash_executable(), "-O", "compat32", "-s", "--", "--restore-ui", "--no-sim-tune"],
+                _bash_compat32_argv("-s", "--", "--restore-ui", "--no-sim-tune"),
                 input=script_text,
                 capture_output=True,
                 text=True,
@@ -5400,7 +5380,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
                 conf_file.unlink(missing_ok=True)
                 sshd_mode_file.write_text(bad_t_mode, encoding="utf-8")
                 proc_unverified = subprocess.run(
-                    [_bash_executable(), "-O", "compat32", "-s", "--", "--no-sim-tune"],
+                    _bash_compat32_argv("-s", "--", "--no-sim-tune"),
                     input=script_text,
                     capture_output=True,
                     text=True,
@@ -5459,7 +5439,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
                 mkdir_ready.unlink(missing_ok=True)
                 mkdir_go.unlink(missing_ok=True)
                 proc = subprocess.Popen(
-                    [_bash_executable(), "-O", "compat32", "-s", "--", *extra_args],
+                    _bash_compat32_argv("-s", "--", *extra_args),
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
@@ -5533,3 +5513,182 @@ class TestCompoundProbeFastXcodeAndDebloat:
             assert sshd_lock.is_dir()
             sshd_lock.rmdir()
             (bin_dir / "mkdir").unlink()
+
+            # 5. Nested absent STATE_DIR is created with mode 0700 via mkdir -m 700 (not chmod)
+            #    even under umask 022 when chmod fails.
+            chmod_stub = bin_dir / "chmod"
+            chmod_stub.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            chmod_stub.chmod(0o755)
+            try:
+                nested_state_dir = tmp_path / "r4_nested_parent" / "simbox_state"
+                env_nested = _controlled_bash_env(bin_dir)
+                env_nested["SIMBOX_SSHD_ETC_DIR"] = str(tmp_path / "missing_etc_ssh")
+                env_nested["SIMBOX_GUEST_STATE_DIR"] = str(nested_state_dir)
+                proc_nested = subprocess.run(
+                    _bash_compat32_argv("-s", "--", "--restore-ui", "--no-sim-tune"),
+                    input=f"umask 022\n{script_text}",
+                    capture_output=True,
+                    text=True,
+                    env=env_nested,
+                    timeout=15,
+                    check=False,
+                )
+            finally:
+                chmod_stub.unlink(missing_ok=True)
+            assert proc_nested.returncode == 0, proc_nested.stderr
+            assert nested_state_dir.is_dir()
+            assert (nested_state_dir.stat().st_mode & 0o777) == 0o700
+
+            # 5b. Trailing "/." is normalized (so new dirs still get 0700 and symlinks are caught),
+            #     and nonexistent trailing "/.." is rejected without creating spurious subdirs.
+            dot_state_dir = tmp_path / "r4_trailing_dot_0700"
+            env_dot = _controlled_bash_env(bin_dir)
+            env_dot["SIMBOX_SSHD_ETC_DIR"] = str(tmp_path / "missing_etc_ssh")
+            env_dot["SIMBOX_GUEST_STATE_DIR"] = f"{dot_state_dir}/./"
+            proc_dot = subprocess.run(
+                _bash_compat32_argv("-s", "--", "--restore-ui", "--no-sim-tune"),
+                input=f"umask 022\n{script_text}",
+                capture_output=True,
+                text=True,
+                env=env_dot,
+                timeout=15,
+                check=False,
+            )
+            assert proc_dot.returncode == 0, proc_dot.stderr
+            assert dot_state_dir.is_dir()
+            assert (dot_state_dir.stat().st_mode & 0o777) == 0o700
+
+            sym_target = tmp_path / "r4_sym_target"
+            sym_target.mkdir()
+            sym_state = tmp_path / "r4_sym_state"
+            sym_state.symlink_to(sym_target)
+            env_sym_dot = _controlled_bash_env(bin_dir)
+            env_sym_dot["SIMBOX_SSHD_ETC_DIR"] = str(tmp_path / "missing_etc_ssh")
+            env_sym_dot["SIMBOX_GUEST_STATE_DIR"] = f"{sym_state}/."
+            proc_sym_dot = subprocess.run(
+                _bash_compat32_argv("-s", "--", "--restore-ui", "--no-sim-tune"),
+                input=script_text,
+                capture_output=True,
+                text=True,
+                env=env_sym_dot,
+                timeout=15,
+                check=False,
+            )
+            assert proc_sym_dot.returncode == 0, proc_sym_dot.stderr
+            assert "is a symlink or non-directory" in proc_sym_dot.stdout
+
+            dotdot_root = tmp_path / "r4_absent_dotdot"
+            env_dotdot = _controlled_bash_env(bin_dir)
+            env_dotdot["SIMBOX_SSHD_ETC_DIR"] = str(tmp_path / "missing_etc_ssh")
+            env_dotdot["SIMBOX_GUEST_STATE_DIR"] = f"{dotdot_root}/sub/.."
+            proc_dotdot = subprocess.run(
+                _bash_compat32_argv("-s", "--", "--restore-ui", "--no-sim-tune"),
+                input=script_text,
+                capture_output=True,
+                text=True,
+                env=env_dotdot,
+                timeout=15,
+                check=False,
+            )
+            assert proc_dotdot.returncode == 0, proc_dotdot.stderr
+            assert "refusing to create" in proc_dotdot.stdout
+            assert not dotdot_root.exists()
+
+            # 6. Auto simulator discovery skips watchOS-only booted devices, while explicit
+            #    --sim-udid still targets the requested UDID.
+            watch_udid = "11111111-2222-3333-4444-555555555555"
+            xcrun_log = tmp_path / "r4_xcrun.log"
+            (bin_dir / "xcrun").write_text(
+                "#!/bin/sh\n"
+                f'echo "xcrun $*" >> {shlex.quote(str(xcrun_log))}\n'
+                'if [ "$1" = "simctl" ] && [ "$2" = "list" ]; then\n'
+                '  echo "== Devices =="\n'
+                '  echo "-- watchOS 26.5 --"\n'
+                f'  echo "    Apple Watch Ultra ({watch_udid}) (Booted)"\n'
+                "fi\n",
+                encoding="utf-8",
+            )
+            (bin_dir / "xcrun").chmod(0o755)
+            env_watch = _controlled_bash_env(bin_dir)
+            env_watch["SIMBOX_SSHD_ETC_DIR"] = str(tmp_path / "missing_etc_ssh")
+            env_watch["SIMBOX_GUEST_STATE_DIR"] = str(tmp_path / "r4_watch_state")
+            proc_watch_auto = subprocess.run(
+                _bash_compat32_argv("-s", "--"),
+                input=script_text,
+                capture_output=True,
+                text=True,
+                env=env_watch,
+                timeout=15,
+                check=False,
+            )
+            assert proc_watch_auto.returncode == 0, proc_watch_auto.stderr
+            assert "sim:daemons (no booted iOS Simulator" in proc_watch_auto.stdout
+            assert watch_udid not in xcrun_log.read_text(encoding="utf-8")
+
+            xcrun_log.unlink()
+            proc_watch_explicit = subprocess.run(
+                _bash_compat32_argv("-s", "--", "--sim-udid", watch_udid),
+                input=script_text,
+                capture_output=True,
+                text=True,
+                env=env_watch,
+                timeout=15,
+                check=False,
+            )
+            assert proc_watch_explicit.returncode == 0, proc_watch_explicit.stderr
+            assert f"xcrun simctl spawn {watch_udid} launchctl disable" in xcrun_log.read_text(
+                encoding="utf-8"
+            )
+
+    def test_bash_compat32_argv_omits_flag_on_stock_bash32(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # _bash_supports_compat32 must isolate from host BASH_ENV and return False on Bash 3.2.
+        leaked_marker = tmp_path / "bash_env_leaked"
+        poison_env_script = tmp_path / "poison_bash_env.sh"
+        poison_env_script.write_text(
+            f"echo leaked > {shlex.quote(str(leaked_marker))}\nexit 1\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("BASH_ENV", str(poison_env_script))
+
+        real_bash_wrapper = tmp_path / "real_bash_wrapper.sh"
+        real_bash_wrapper.write_text(
+            f'#!/bin/sh\nexec {shlex.quote(_bash_executable())} "$@"\n',
+            encoding="utf-8",
+        )
+        real_bash_wrapper.chmod(0o755)
+        fake_bash32 = tmp_path / "fake_bash32.sh"
+        fake_bash32.write_text(
+            '#!/bin/sh\nif [ "$1" = "-O" ] && [ "$2" = "compat32" ]; then exit 2; fi\nexit 0\n',
+            encoding="utf-8",
+        )
+        fake_bash32.chmod(0o755)
+
+        try:
+            assert _bash_supports_compat32(str(real_bash_wrapper)) == _bash_supports_compat32(
+                _bash_executable()
+            )
+            assert not leaked_marker.exists()
+            assert _bash_supports_compat32(str(fake_bash32)) is False
+        finally:
+            _bash_supports_compat32.cache_clear()
+
+        monkeypatch.setattr(sys.modules[__name__], "_bash_executable", lambda: "/bin/bash")
+        monkeypatch.setattr(sys.modules[__name__], "_bash_supports_compat32", lambda _exe: False)
+        assert _bash_compat32_argv("-s", "--", "--restore-ui") == [
+            "/bin/bash",
+            "-s",
+            "--",
+            "--restore-ui",
+        ]
+
+        monkeypatch.setattr(sys.modules[__name__], "_bash_supports_compat32", lambda _exe: True)
+        assert _bash_compat32_argv("-s", "--", "--restore-ui") == [
+            "/bin/bash",
+            "-O",
+            "compat32",
+            "-s",
+            "--",
+            "--restore-ui",
+        ]
