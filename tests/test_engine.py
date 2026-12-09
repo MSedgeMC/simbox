@@ -18,12 +18,18 @@ from simbox.engine import (
     _ALLOWED_API_HOSTS,
     _ALLOWED_DOWNLOAD_HOSTS,
     _AllowlistedRedirectHandler,
+    _append_native_encoded_rustflags,
+    _append_native_rustflags,
     _atomic_update_symlink,
+    _detect_host_ram_bytes,
     _download_to_file,
     _fetch_releases,
     _normalize_extracted_release,
     _parse_ldconfig_spice_path,
     _patch_install_ctl_disable_spice,
+    _patch_install_ctl_perf_flags,
+    _patch_reims_ctl_tcg_tb_size,
+    _pkg_config_exists,
     _validate_git_ref,
     _validate_https_url,
     check_engine_libs,
@@ -1388,3 +1394,652 @@ esac
             install_engine_from_source(paths, ref="master")
 
         assert script_path.read_text(encoding="utf-8") == install_script_text
+
+
+class TestWave3SourceBuildOptimizations:
+    def test_detect_host_ram_bytes_and_pkg_config_exists(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        meminfo = tmp_path / "meminfo"
+        meminfo.write_text("MemTotal:       16777216 kB\nMemFree: 1000 kB\n", encoding="utf-8")
+        monkeypatch.setattr("simbox.engine._PROC_MEMINFO", meminfo)
+        assert _detect_host_ram_bytes() == 16 * 1024**3
+
+        meminfo.write_text("MemFree: 1000 kB\n", encoding="utf-8")
+        assert _detect_host_ram_bytes() is None
+
+        monkeypatch.setattr("simbox.engine._PROC_MEMINFO", tmp_path / "missing")
+        assert _detect_host_ram_bytes() is None
+
+        # _pkg_config_exists validates package name and runs pkg-config with -- and timeout=10
+        assert _pkg_config_exists("--version") is False
+        assert _pkg_config_exists("bad pkg") is False
+
+        monkeypatch.setattr(
+            "simbox.engine.shutil.which",
+            lambda name: "/usr/bin/pkg-config" if name == "pkg-config" else None,
+        )
+
+        def fake_pkg_ok(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            assert cmd == ["/usr/bin/pkg-config", "--exists", "--", "liburing"]
+            assert kwargs.get("timeout") == 10
+            env = kwargs.get("env")
+            assert isinstance(env, dict) and env.get("LC_ALL") == "C"
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        with patch("simbox.engine.subprocess.run", side_effect=fake_pkg_ok):
+            assert _pkg_config_exists("liburing") is True
+
+        with patch(
+            "simbox.engine.subprocess.run",
+            side_effect=subprocess.TimeoutExpired(cmd=["pkg-config"], timeout=10),
+        ):
+            assert _pkg_config_exists("liburing") is False
+
+    def test_patch_install_ctl_perf_flags_idempotent_and_never_adds_o3_lto(self) -> None:
+        script = """\
+case "$OS/$ARCH" in
+  Linux/x86_64)
+    QEMU_CONFIGURE=(
+      --enable-kvm
+      --enable-spice
+    )
+    ;;
+  Darwin/arm64)
+    QEMU_CONFIGURE=(--enable-hvf)
+    ;;
+esac
+"""
+        patched, changed = _patch_install_ctl_perf_flags(
+            script,
+            disable_qom_cast_debug=True,
+            enable_io_uring=True,
+            native_march=True,
+        )
+        assert changed is True
+        assert "--disable-qom-cast-debug" in patched
+        assert "--enable-linux-io-uring" in patched
+        assert "'--extra-cflags=-march=native'" in patched
+        assert "-O3" not in patched
+        assert "--enable-lto" not in patched
+        # Darwin block must stay untouched
+        assert "QEMU_CONFIGURE=(--enable-hvf)" in patched
+
+        # Idempotent on second call
+        patched2, changed2 = _patch_install_ctl_perf_flags(
+            patched,
+            disable_qom_cast_debug=True,
+            enable_io_uring=True,
+            native_march=True,
+        )
+        assert changed2 is False
+        assert patched2 == patched
+
+        # Single-line array also works cleanly
+        single = (
+            'case "$OS/$ARCH" in\n'
+            "  Linux/x86_64)\n"
+            "    QEMU_CONFIGURE=(--enable-kvm)\n"
+            "    ;;\n"
+            "esac\n"
+        )
+        p_single, c_single = _patch_install_ctl_perf_flags(single, disable_qom_cast_debug=True)
+        assert c_single is True
+        assert "QEMU_CONFIGURE=(--enable-kvm --disable-qom-cast-debug)" in p_single
+
+        # Missing block returns (text, False) without crashing
+        assert _patch_install_ctl_perf_flags("#!/bin/bash\nexit 0\n") == (
+            "#!/bin/bash\nexit 0\n",
+            False,
+        )
+
+        # Rejects non-bool args
+        with pytest.raises(EngineInstallError, match="disable_qom_cast_debug"):
+            _patch_install_ctl_perf_flags(script, disable_qom_cast_debug=1)  # type: ignore[arg-type]
+
+    def test_patch_reims_ctl_tcg_tb_size_and_rustflags(self) -> None:
+        host_rs = (
+            "fn accel(p: Profile, a: &str) -> &'static str {\n"
+            "    match (p, a) {\n"
+            '        (Profile::VmappleArm64, "tcg") => "tcg,thread=multi",\n'
+            '        _ => "kvm",\n'
+            "    }\n"
+            "}\n"
+        )
+        patched, changed = _patch_reims_ctl_tcg_tb_size(host_rs)
+        assert changed is True
+        assert '(Profile::VmappleArm64, "tcg") => "tcg,thread=multi,tb-size=2048",' in patched
+
+        # Idempotent
+        patched2, changed2 = _patch_reims_ctl_tcg_tb_size(patched)
+        assert changed2 is False
+        assert patched2 == patched
+
+        # Upstream drift returns cleanly without raising
+        assert _patch_reims_ctl_tcg_tb_size("fn other() {}\n") == ("fn other() {}\n", False)
+
+        # Invalid tb_size_mb rejected
+        with pytest.raises(EngineInstallError, match="tb_size_mb"):
+            _patch_reims_ctl_tcg_tb_size(host_rs, tb_size_mb=True)  # type: ignore[arg-type]
+        with pytest.raises(EngineInstallError, match="tb_size_mb"):
+            _patch_reims_ctl_tcg_tb_size(host_rs, tb_size_mb=16)
+
+        # RUSTFLAGS helper appends cleanly and avoids duplicating target-cpu
+        assert _append_native_rustflags(None) == "-C target-cpu=native"
+        assert _append_native_rustflags("-C opt-level=2") == "-C opt-level=2 -C target-cpu=native"
+        assert _append_native_rustflags("-C target-cpu=znver3") == "-C target-cpu=znver3"
+        assert _append_native_rustflags("-Ctarget-cpu=native") == "-Ctarget-cpu=native"
+
+    def test_install_from_source_optimizations_ram_threshold_restore_and_backcompat(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fake_home = tmp_path / "home"
+        monkeypatch.setenv("HOME", str(fake_home))
+        paths = SimboxPaths(home=tmp_path / "simbox")
+
+        with pytest.raises(EngineInstallError, match="optimize_tcg"):
+            install_engine_from_source(paths, optimize_tcg=1)  # type: ignore[arg-type]
+        with pytest.raises(EngineInstallError, match="native_cpu"):
+            install_engine_from_source(paths, native_cpu="yes")  # type: ignore[arg-type]
+
+        install_script_text = (
+            '#!/bin/bash\ncase "$OS/$ARCH" in\n'
+            "  Linux/x86_64)\n"
+            "    QEMU_CONFIGURE=(--enable-kvm --enable-spice)\n"
+            "    ;;\n"
+            "esac\n"
+        )
+        host_rs_text = '    (Profile::VmappleArm64, "tcg") => "tcg,thread=multi",\n'
+
+        # 1. 16 GiB RAM + liburing + native_cpu=True patches both files and restores both
+        meminfo = tmp_path / "meminfo"
+        meminfo.write_text("MemTotal:       16777216 kB\n", encoding="utf-8")
+        monkeypatch.setattr("simbox.engine._PROC_MEMINFO", meminfo)
+        monkeypatch.delenv("RUSTFLAGS", raising=False)
+
+        observed_script: list[str] = []
+        observed_host_rs: list[str] = []
+        observed_env: list[dict[str, str]] = []
+
+        def fake_run(
+            cmd: list[str],
+            *,
+            cwd: Path | None = None,
+            env: dict[str, str] | None = None,
+            timeout: float = 300.0,
+        ) -> subprocess.CompletedProcess[str]:
+            if len(cmd) > 1 and cmd[1] == "clone":
+                script = paths.engine_source_dir / "scripts" / "install-ctl.sh"
+                script.parent.mkdir(parents=True, exist_ok=True)
+                script.write_text(install_script_text, encoding="utf-8")
+                host_rs = paths.engine_source_dir / "crates" / "reims-ctl" / "src" / "host.rs"
+                host_rs.parent.mkdir(parents=True, exist_ok=True)
+                host_rs.write_text(host_rs_text, encoding="utf-8")
+                (paths.engine_source_dir / ".git").mkdir(exist_ok=True)
+            elif cmd[0].endswith("bash"):
+                observed_script.append(Path(cmd[1]).read_text(encoding="utf-8"))
+                host_rs = paths.engine_source_dir / "crates" / "reims-ctl" / "src" / "host.rs"
+                observed_host_rs.append(host_rs.read_text(encoding="utf-8"))
+                assert env is not None
+                observed_env.append(dict(env))
+                _make_exec(fake_home / ".cargo" / "bin" / "reims-ctl")
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        with (
+            patch("simbox.engine._ensure_free_disk_space"),
+            patch(
+                "simbox.engine.shutil.which",
+                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
+            ),
+            patch("simbox.engine._pkg_config_exists", return_value=True),
+            patch("simbox.engine._run_checked", side_effect=fake_run),
+        ):
+            status = install_engine_from_source(
+                paths, ref="master", optimize_tcg=True, native_cpu=True
+            )
+
+        assert "--disable-qom-cast-debug" in observed_script[0]
+        assert "--enable-linux-io-uring" in observed_script[0]
+        assert "'--extra-cflags=-march=native'" in observed_script[0]
+        assert "-O3" not in observed_script[0]
+        assert "--enable-lto" not in observed_script[0]
+        assert "tb-size=2048" in observed_host_rs[0]
+        assert observed_env[0]["RUSTFLAGS"] == "-C target-cpu=native"
+
+        # Both files restored cleanly after build
+        script_path = paths.engine_source_dir / "scripts" / "install-ctl.sh"
+        host_rs_path = paths.engine_source_dir / "crates" / "reims-ctl" / "src" / "host.rs"
+        assert script_path.read_text(encoding="utf-8") == install_script_text
+        assert host_rs_path.read_text(encoding="utf-8") == host_rs_text
+
+        # Source manifest & EngineStatus carry Wave 3 metadata
+        assert status.tcg_tb_size_mb == 2048
+        assert status.native_cpu is True
+        assert status.qom_cast_debug_disabled is True
+        assert status.io_uring_enabled is True
+        status_dict = status.to_dict()
+        assert status_dict["tcg_tb_size_mb"] == 2048
+        assert status_dict["native_cpu"] is True
+
+        # 2. 8 GiB RAM host skips tb-size=2048 patch (keeps QEMU 1 GiB default)
+        meminfo.write_text("MemTotal:        8388608 kB\n", encoding="utf-8")
+        observed_host_rs.clear()
+        with (
+            patch("simbox.engine._ensure_free_disk_space"),
+            patch(
+                "simbox.engine.shutil.which",
+                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
+            ),
+            patch("simbox.engine._pkg_config_exists", return_value=False),
+            patch("simbox.engine._run_checked", side_effect=fake_run),
+        ):
+            status_8g = install_engine_from_source(paths, ref="master", optimize_tcg=True)
+        assert "tb-size=2048" not in observed_host_rs[0]
+        assert status_8g.tcg_tb_size_mb is None
+        assert status_8g.io_uring_enabled is False
+        assert status_8g.qom_cast_debug_disabled is True
+
+        # 3. Failure restoring scripts/install-ctl.sh STILL restores host.rs independently
+        meminfo.write_text("MemTotal:       16777216 kB\n", encoding="utf-8")
+        real_atomic_write = atomic_write_text
+        script_write_count = 0
+
+        def flaky_atomic_write(path: Path, content: str, *, mode: int | None = None) -> None:
+            nonlocal script_write_count
+            if path == script_path:
+                script_write_count += 1
+                if script_write_count == 2:
+                    raise OSError("simulated restore failure on install-ctl.sh")
+            real_atomic_write(path, content, mode=mode)
+
+        def failing_build(
+            cmd: list[str],
+            *,
+            cwd: Path | None = None,
+            env: dict[str, str] | None = None,
+            timeout: float = 300.0,
+        ) -> subprocess.CompletedProcess[str]:
+            if cmd[0].endswith("bash"):
+                assert "tb-size=2048" in host_rs_path.read_text(encoding="utf-8")
+                raise SubprocessError("compile failed", cmd=cmd, returncode=1)
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        with (
+            patch("simbox.engine._ensure_free_disk_space"),
+            patch(
+                "simbox.engine.shutil.which",
+                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
+            ),
+            patch("simbox.engine._pkg_config_exists", return_value=False),
+            patch("simbox.engine.atomic_write_text", side_effect=flaky_atomic_write),
+            patch("simbox.engine._run_checked", side_effect=failing_build),
+            pytest.raises(SubprocessError, match="compile failed"),
+        ):
+            install_engine_from_source(paths, ref="master", optimize_tcg=True)
+
+        # host.rs MUST be restored even though install-ctl.sh restore threw OSError
+        assert host_rs_path.read_text(encoding="utf-8") == host_rs_text
+
+        # 4. Backwards compatibility: old source-manifest.json without Wave 3 keys loads cleanly
+        atomic_write_json(
+            paths.engine_dir / "source-manifest.json",
+            {"source": "source", "tag": "master", "version": None, "spice_disabled": False},
+        )
+        legacy_status = get_engine_status(paths)
+        assert legacy_status.source == "source"
+        assert legacy_status.tcg_tb_size_mb is None
+        assert legacy_status.native_cpu is None
+        assert legacy_status.qom_cast_debug_disabled is None
+        assert legacy_status.io_uring_enabled is None
+
+    def test_rustflags_codegen_and_cargo_encoded_rustflags(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # 1. _append_native_rustflags recognizes --codegen target-cpu= and --codegen=target-cpu=
+        assert (
+            _append_native_rustflags("--codegen target-cpu=znver3") == "--codegen target-cpu=znver3"
+        )
+        assert (
+            _append_native_rustflags("--codegen=target-cpu=native") == "--codegen=target-cpu=native"
+        )
+        assert (
+            _append_native_rustflags("-C opt-level=2 --codegen target-cpu=x86-64-v3")
+            == "-C opt-level=2 --codegen target-cpu=x86-64-v3"
+        )
+        assert (
+            _append_native_rustflags("--codegen=opt-level=2")
+            == "--codegen=opt-level=2 -C target-cpu=native"
+        )
+
+        # 2. _append_native_encoded_rustflags parses \x1f-delimited tokens cleanly
+        assert _append_native_encoded_rustflags("") == "-C\x1ftarget-cpu=native"
+        assert (
+            _append_native_encoded_rustflags("-C\x1fopt-level=2")
+            == "-C\x1fopt-level=2\x1f-C\x1ftarget-cpu=native"
+        )
+        for existing in (
+            "-C\x1ftarget-cpu=znver3",
+            "-Ctarget-cpu=znver3",
+            "--codegen\x1ftarget-cpu=znver3",
+            "--codegen=target-cpu=znver3",
+        ):
+            assert _append_native_encoded_rustflags(existing) == existing
+
+        # 3. install_engine_from_source updates CARGO_ENCODED_RUSTFLAGS when present in env
+        fake_home = tmp_path / "home_enc"
+        monkeypatch.setenv("HOME", str(fake_home))
+        monkeypatch.setenv("CARGO_ENCODED_RUSTFLAGS", "-C\x1fopt-level=2")
+        monkeypatch.delenv("RUSTFLAGS", raising=False)
+        paths = SimboxPaths(home=tmp_path / "simbox_enc")
+
+        observed_env: list[dict[str, str]] = []
+        script_text = (
+            '#!/bin/bash\ncase "$OS/$ARCH" in\n'
+            "  Linux/x86_64)\n"
+            "    QEMU_CONFIGURE=(--enable-kvm)\n"
+            "    ;;\n"
+            "esac\n"
+        )
+
+        def fake_run(
+            cmd: list[str],
+            *,
+            cwd: Path | None = None,
+            env: dict[str, str] | None = None,
+            timeout: float = 300.0,
+        ) -> subprocess.CompletedProcess[str]:
+            if len(cmd) > 1 and cmd[1] == "clone":
+                script = paths.engine_source_dir / "scripts" / "install-ctl.sh"
+                script.parent.mkdir(parents=True, exist_ok=True)
+                script.write_text(script_text, encoding="utf-8")
+                (paths.engine_source_dir / ".git").mkdir(exist_ok=True)
+            elif cmd[0].endswith("bash"):
+                assert env is not None
+                observed_env.append(dict(env))
+                _make_exec(fake_home / ".cargo" / "bin" / "reims-ctl")
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        with (
+            patch("simbox.engine._ensure_free_disk_space"),
+            patch(
+                "simbox.engine.shutil.which",
+                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
+            ),
+            patch("simbox.engine._pkg_config_exists", return_value=False),
+            patch("simbox.engine._detect_host_ram_bytes", return_value=None),
+            patch("simbox.engine._run_checked", side_effect=fake_run),
+        ):
+            install_engine_from_source(paths, ref="master", optimize_tcg=False, native_cpu=True)
+
+        assert observed_env[0]["CARGO_ENCODED_RUSTFLAGS"] == (
+            "-C\x1fopt-level=2\x1f-C\x1ftarget-cpu=native"
+        )
+        assert "RUSTFLAGS" not in observed_env[0]
+
+    def test_patch_install_ctl_perf_flags_quoted_spaced_comments_and_missing_block_manifest(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # 1. Quoted flags and spaced --extra-cflags with -march=native / -march=znver3 do not dup
+        quoted_script = (
+            'case "$OS/$ARCH" in\n'
+            "  Linux/x86_64)\n"
+            "    QEMU_CONFIGURE=(\n"
+            "      '--disable-qom-cast-debug'\n"
+            '      "--enable-linux-io-uring"\n'
+            "      '--extra-cflags=-O2 -march=native'\n"
+            "    )\n"
+            "    ;;\n"
+            "esac\n"
+        )
+        patched_q, changed_q = _patch_install_ctl_perf_flags(
+            quoted_script,
+            disable_qom_cast_debug=True,
+            enable_io_uring=True,
+            native_march=True,
+        )
+        assert changed_q is False
+        assert patched_q == quoted_script
+
+        znver3_script = (
+            'case "$OS/$ARCH" in\n'
+            "  Linux/x86_64)\n"
+            "    QEMU_CONFIGURE=(\n"
+            '      "--extra-cflags=-O2 -march=znver3"\n'
+            "    )\n"
+            "    ;;\n"
+            "esac\n"
+        )
+        patched_z, changed_z = _patch_install_ctl_perf_flags(
+            znver3_script,
+            disable_qom_cast_debug=False,
+            enable_io_uring=False,
+            native_march=True,
+        )
+        assert changed_z is False
+        assert patched_z == znver3_script
+
+        # 2. #-commented flags are ignored (not treated as already present)
+        commented_script = (
+            'case "$OS/$ARCH" in\n'
+            "  Linux/x86_64)\n"
+            "    QEMU_CONFIGURE=(\n"
+            "      --enable-kvm\n"
+            "      # --disable-qom-cast-debug\n"
+            "      # --enable-linux-io-uring\n"
+            "      # '--extra-cflags=-march=native'\n"
+            "    )\n"
+            "    ;;\n"
+            "esac\n"
+        )
+        patched_c, changed_c = _patch_install_ctl_perf_flags(
+            commented_script,
+            disable_qom_cast_debug=True,
+            enable_io_uring=True,
+            native_march=True,
+        )
+        assert changed_c is True
+        active_lines = [
+            line.strip() for line in patched_c.splitlines() if not line.strip().startswith("#")
+        ]
+        assert "--disable-qom-cast-debug" in active_lines
+        assert "--enable-linux-io-uring" in active_lines
+        assert "'--extra-cflags=-march=native'" in active_lines
+
+        # 3. Missing QEMU_CONFIGURE block with native_cpu=True logs warning and records truthful
+        #    manifest metadata (qemu_native_march=False, native_cpu=False)
+        fake_home = tmp_path / "home_noblock"
+        monkeypatch.setenv("HOME", str(fake_home))
+        paths = SimboxPaths(home=tmp_path / "simbox_noblock")
+
+        def fake_run_noblock(
+            cmd: list[str],
+            *,
+            cwd: Path | None = None,
+            env: dict[str, str] | None = None,
+            timeout: float = 300.0,
+        ) -> subprocess.CompletedProcess[str]:
+            if len(cmd) > 1 and cmd[1] == "clone":
+                script = paths.engine_source_dir / "scripts" / "install-ctl.sh"
+                script.parent.mkdir(parents=True, exist_ok=True)
+                script.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+                (paths.engine_source_dir / ".git").mkdir(exist_ok=True)
+            elif cmd[0].endswith("bash"):
+                _make_exec(fake_home / ".cargo" / "bin" / "reims-ctl")
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        with (
+            caplog.at_level("WARNING", logger="simbox.engine"),
+            patch("simbox.engine._ensure_free_disk_space"),
+            patch(
+                "simbox.engine.shutil.which",
+                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
+            ),
+            patch("simbox.engine._pkg_config_exists", return_value=False),
+            patch("simbox.engine._detect_host_ram_bytes", return_value=None),
+            patch("simbox.engine._run_checked", side_effect=fake_run_noblock),
+        ):
+            st = install_engine_from_source(
+                paths, ref="master", optimize_tcg=False, native_cpu=True
+            )
+
+        assert any("QEMU_CONFIGURE" in rec.message for rec in caplog.records)
+        assert st.native_cpu is False
+        assert st.qemu_native_march is False
+        manifest = json.loads((paths.engine_dir / "source-manifest.json").read_text("utf-8"))
+        assert manifest["qemu_native_march"] is False
+        assert manifest["native_cpu"] is False
+
+    def test_install_from_source_keyboard_interrupt_preserves_modes_and_rejects_symlinks(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fake_home = tmp_path / "home_kb"
+        monkeypatch.setenv("HOME", str(fake_home))
+        paths = SimboxPaths(home=tmp_path / "simbox_kb")
+        src_dir = paths.engine_source_dir
+        (src_dir / ".git").mkdir(parents=True)
+
+        install_script_text = (
+            '#!/bin/bash\ncase "$OS/$ARCH" in\n'
+            "  Linux/x86_64)\n"
+            "    QEMU_CONFIGURE=(--enable-kvm)\n"
+            "    ;;\n"
+            "esac\n"
+        )
+        host_rs_text = '    (Profile::VmappleArm64, "tcg") => "tcg,thread=multi",\n'
+
+        script_path = src_dir / "scripts" / "install-ctl.sh"
+        script_path.parent.mkdir(parents=True, exist_ok=True)
+        script_path.write_text(install_script_text, encoding="utf-8")
+        script_path.chmod(0o750)
+
+        host_rs_path = src_dir / "crates" / "reims-ctl" / "src" / "host.rs"
+        host_rs_path.parent.mkdir(parents=True, exist_ok=True)
+        host_rs_path.write_text(host_rs_text, encoding="utf-8")
+        host_rs_path.chmod(0o640)
+
+        meminfo = tmp_path / "meminfo_16g"
+        meminfo.write_text("MemTotal:       16777216 kB\n", encoding="utf-8")
+        monkeypatch.setattr("simbox.engine._PROC_MEMINFO", meminfo)
+
+        # 1. KeyboardInterrupt inside atomic_write_text after patching host.rs restores BOTH
+        #    files with their exact original modes (0o750 and 0o640)
+        real_atomic_write = atomic_write_text
+        interrupt_once = True
+
+        def interrupt_after_host_write(
+            path: Path, content: str, *, mode: int | None = None
+        ) -> None:
+            nonlocal interrupt_once
+            real_atomic_write(path, content, mode=mode)
+            if path == host_rs_path and interrupt_once:
+                interrupt_once = False
+                raise KeyboardInterrupt("simulated Ctrl-C right after os.replace")
+
+        def noop_git(
+            cmd: list[str],
+            *,
+            cwd: Path | None = None,
+            env: dict[str, str] | None = None,
+            timeout: float = 300.0,
+        ) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        with (
+            patch("simbox.engine._ensure_free_disk_space"),
+            patch(
+                "simbox.engine.shutil.which",
+                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
+            ),
+            patch("simbox.engine._pkg_config_exists", return_value=False),
+            patch("simbox.engine.atomic_write_text", side_effect=interrupt_after_host_write),
+            patch("simbox.engine._run_checked", side_effect=noop_git),
+            pytest.raises(KeyboardInterrupt),
+        ):
+            install_engine_from_source(paths, ref="master", optimize_tcg=True)
+
+        assert script_path.read_text(encoding="utf-8") == install_script_text
+        assert stat.S_IMODE(script_path.stat().st_mode) == 0o750
+        assert host_rs_path.read_text(encoding="utf-8") == host_rs_text
+        assert stat.S_IMODE(host_rs_path.stat().st_mode) == 0o640
+
+        # 2. Symlinked scripts/install-ctl.sh rejected
+        outside_script = tmp_path / "outside.sh"
+        outside_script.write_text(install_script_text, encoding="utf-8")
+        script_path.unlink()
+        script_path.symlink_to(outside_script)
+        with (
+            patch("simbox.engine._ensure_free_disk_space"),
+            patch(
+                "simbox.engine.shutil.which",
+                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
+            ),
+            patch("simbox.engine._run_checked", side_effect=noop_git),
+            pytest.raises(EngineInstallError, match="symlinked source file"),
+        ):
+            install_engine_from_source(paths, ref="master", optimize_tcg=True)
+        script_path.unlink()
+
+        # 3. Symlinked parent directory (scripts/) rejected
+        outside_scripts_dir = tmp_path / "outside_scripts"
+        outside_scripts_dir.mkdir()
+        (outside_scripts_dir / "install-ctl.sh").write_text(install_script_text, encoding="utf-8")
+        (src_dir / "scripts").rmdir()
+        (src_dir / "scripts").symlink_to(outside_scripts_dir)
+        with (
+            patch("simbox.engine._ensure_free_disk_space"),
+            patch(
+                "simbox.engine.shutil.which",
+                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
+            ),
+            patch("simbox.engine._run_checked", side_effect=noop_git),
+            pytest.raises(EngineInstallError, match="symlinked directory"),
+        ):
+            install_engine_from_source(paths, ref="master", optimize_tcg=True)
+
+        # Restore regular scripts/ dir, then test symlinked crates/reims-ctl/src/ dir
+        (src_dir / "scripts").unlink()
+        (src_dir / "scripts").mkdir()
+        script_path.write_text(install_script_text, encoding="utf-8")
+
+        outside_src = tmp_path / "outside_rust_src"
+        outside_src.mkdir()
+        (outside_src / "host.rs").write_text(host_rs_text, encoding="utf-8")
+        host_rs_path.unlink()
+        (src_dir / "crates" / "reims-ctl" / "src").rmdir()
+        (src_dir / "crates" / "reims-ctl" / "src").symlink_to(outside_src)
+        with (
+            patch("simbox.engine._ensure_free_disk_space"),
+            patch(
+                "simbox.engine.shutil.which",
+                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
+            ),
+            patch("simbox.engine._pkg_config_exists", return_value=False),
+            patch("simbox.engine._run_checked", side_effect=noop_git),
+            pytest.raises(EngineInstallError, match="symlinked directory"),
+        ):
+            install_engine_from_source(paths, ref="master", optimize_tcg=True)
+
+    def test_minor9_huge_tb_size_nonpositive_manifest_tb_and_huge_meminfo(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # 1. Huge tb_size_mb raises EngineInstallError without triggering int-to-str ValueError
+        with pytest.raises(EngineInstallError, match="bits"):
+            _patch_reims_ctl_tcg_tb_size("fn a() {}", tb_size_mb=10**5000)
+
+        # 2. Non-positive tcg_tb_size_mb in source-manifest.json is normalized to None
+        fake_home = tmp_path / "home_tb"
+        monkeypatch.setenv("HOME", str(fake_home))
+        _make_exec(fake_home / ".cargo" / "bin" / "reims-ctl")
+        paths = SimboxPaths(home=tmp_path / "simbox_tb")
+        for bad_tb in (0, -2048):
+            atomic_write_json(
+                paths.engine_dir / "source-manifest.json",
+                {"source": "source", "tag": "master", "tcg_tb_size_mb": bad_tb},
+            )
+            assert get_engine_status(paths).tcg_tb_size_mb is None
+
+        # 3. Huge >4300-digit MemTotal in /proc/meminfo returns None instead of ValueError
+        meminfo = tmp_path / "huge_meminfo"
+        meminfo.write_text(f"MemTotal: {'9' * 5000} kB\n", encoding="utf-8")
+        monkeypatch.setattr("simbox.engine._PROC_MEMINFO", meminfo)
+        assert _detect_host_ram_bytes() is None

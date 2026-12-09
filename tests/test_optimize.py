@@ -1128,3 +1128,209 @@ class TestOptimizeVm:
         # 4. Lock mode is 0600 on creation
         with vm_lifecycle_lock(vm_dir, action="test"):
             assert (lock_file.stat().st_mode & 0o777) == 0o600
+
+
+class TestWave3Arm64Optimize:
+    def test_vmapple_optimizes_aux_and_trimmed_on_btrfs_and_warns_high_cpus(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path / "simbox")
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(tmp_path / "reims"))
+        mgr = VmManager(paths)
+        vm_dir = mgr.vm_dir("macos27")
+        vm_dir.mkdir(parents=True)
+
+        disk = vm_dir / "disk.img"
+        aux = vm_dir / "aux.img"
+        aux_trimmed = vm_dir / "aux.img.trimmed"
+        disk.write_bytes(b"disk")
+        aux.write_bytes(b"aux")
+        aux_trimmed.write_bytes(b"aux-trimmed")
+        (vm_dir / "vm.toml").write_text(
+            'name = "macos27"\nprofile = "vmapple-arm64"\ncpus = 8\nmemory_mib = 8192\n'
+            'disk = "disk.img"\n'
+            f'[logs]\nlevel = "{OPTIMAL_REIMS_VGPU_LOG_LEVEL}"\n'
+            "[extra_env]\n"
+            f'MESA_SHADER_CACHE_MAX_SIZE = "{RECOMMENDED_MESA_SHADER_CACHE_MAX_SIZE}"\n'
+            '[vmapple]\naux = "aux.img"\n',
+            encoding="utf-8",
+        )
+        mounts = tmp_path / "mounts"
+        mounts.write_text(f"/dev/nvme0n1p2 {tmp_path.resolve()} btrfs rw 0 0\n", encoding="utf-8")
+
+        nocomp_calls: list[Path] = []
+
+        def fake_set_nocomp(p: Path) -> bool:
+            nocomp_calls.append(p)
+            return True
+
+        with (
+            patch("simbox.optimize.platform.machine", return_value="x86_64"),
+            patch("simbox.optimize.detect_btrfs_nocomp", return_value=False),
+            patch("simbox.optimize.set_btrfs_compression_none", side_effect=fake_set_nocomp),
+        ):
+            report = optimize_vm(mgr, "macos27", mounts_path=mounts, proc_root=tmp_path / "p")
+
+        assert report.ok is True
+        assert nocomp_calls == [disk, aux, aux_trimmed]
+        step_map = {s.name: s for s in report.steps}
+        assert step_map["btrfs_aux_compression"].status == "applied"
+        assert "aux.img" in step_map["btrfs_aux_compression"].detail
+        assert "aux.img.trimmed" in step_map["btrfs_aux_compression"].detail
+        assert any(
+            "simbox vm optimize macos27 --cpus 4" in note and "MTTCG" in note
+            for note in report.notes
+        )
+
+        # When --cpus 4 is passed, effective_cpus == 4 -> no >4 vCPUs warning note
+        with (
+            patch("simbox.optimize.platform.machine", return_value="x86_64"),
+            patch("simbox.optimize.detect_btrfs_nocomp", return_value=True),
+            patch.object(VmManager, "set_vm_options", return_value="ok"),
+        ):
+            report_4 = optimize_vm(
+                mgr, "macos27", cpus=4, mounts_path=mounts, proc_root=tmp_path / "p"
+            )
+        assert not any("MTTCG" in note for note in report_4.notes)
+        step_map_4 = {s.name: s for s in report_4.steps}
+        assert step_map_4["btrfs_aux_compression"].status == "already_optimal"
+
+        # On native aarch64 host, >4 vCPUs warning is not emitted
+        with (
+            patch("simbox.optimize.platform.machine", return_value="aarch64"),
+            patch("simbox.optimize.detect_btrfs_nocomp", return_value=True),
+        ):
+            report_arm = optimize_vm(mgr, "macos27", mounts_path=mounts, proc_root=tmp_path / "p")
+        assert not any("MTTCG" in note for note in report_arm.notes)
+
+    def test_vmapple_aux_path_containment_and_symlink_guards(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path / "simbox")
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(tmp_path / "reims"))
+        mgr = VmManager(paths)
+        vm_dir = mgr.vm_dir("secarm")
+        vm_dir.mkdir(parents=True)
+        (vm_dir / "disk.img").write_bytes(b"disk")
+        mounts = tmp_path / "mounts"
+        mounts.write_text(f"/dev/nvme0n1p2 {tmp_path.resolve()} btrfs rw 0 0\n", encoding="utf-8")
+
+        # 1. Control chars in [vmapple].aux rejected
+        (vm_dir / "vm.toml").write_text(
+            'name = "secarm"\nprofile = "vmapple-arm64"\ndisk = "disk.img"\n'
+            '[vmapple]\naux = "aux\\n.img"\n',
+            encoding="utf-8",
+        )
+        with pytest.raises(VmError, match="Invalid aux path"):
+            optimize_vm(mgr, "secarm", mounts_path=mounts, proc_root=tmp_path / "p")
+
+        # 2. Parent traversal '..' in [vmapple].aux rejected
+        (vm_dir / "vm.toml").write_text(
+            'name = "secarm"\nprofile = "vmapple-arm64"\ndisk = "disk.img"\n'
+            '[vmapple]\naux = "../outside.img"\n',
+            encoding="utf-8",
+        )
+        with pytest.raises(VmError, match=r"containing '\.\.'"):
+            optimize_vm(mgr, "secarm", mounts_path=mounts, proc_root=tmp_path / "p")
+
+        # 3. Symlink at aux.img escaping VM directory rejected
+        outside = tmp_path / "outside-aux.img"
+        outside.write_bytes(b"secret")
+        (vm_dir / "aux.img").symlink_to(outside)
+        (vm_dir / "vm.toml").write_text(
+            'name = "secarm"\nprofile = "vmapple-arm64"\ndisk = "disk.img"\n'
+            '[vmapple]\naux = "aux.img"\n',
+            encoding="utf-8",
+        )
+        with pytest.raises(VmError, match="escaping VM directory"):
+            optimize_vm(mgr, "secarm", mounts_path=mounts, proc_root=tmp_path / "p")
+        (vm_dir / "aux.img").unlink()
+
+        # 4. Symlink at aux.img.trimmed escaping VM directory rejected
+        (vm_dir / "aux.img").write_bytes(b"aux")
+        (vm_dir / "aux.img.trimmed").symlink_to(outside)
+        with pytest.raises(VmError, match="escaping VM directory"):
+            optimize_vm(mgr, "secarm", mounts_path=mounts, proc_root=tmp_path / "p")
+        (vm_dir / "aux.img.trimmed").unlink()
+
+        # 5. In-dir symlink at aux.img.trimmed is skipped (not passed to set_btrfs_compression_none)
+        (vm_dir / "aux.img.trimmed").symlink_to(vm_dir / "aux.img")
+        set_targets: list[Path] = []
+        with (
+            patch("simbox.optimize.detect_btrfs_nocomp", return_value=False),
+            patch(
+                "simbox.optimize.set_btrfs_compression_none",
+                side_effect=lambda p: set_targets.append(p) or True,
+            ),
+            patch.object(VmManager, "set_vm_options", return_value="ok"),
+        ):
+            optimize_vm(mgr, "secarm", mounts_path=mounts, proc_root=tmp_path / "p")
+        assert set_targets == [vm_dir / "disk.img", vm_dir / "aux.img"]
+
+    def test_vmapple_empty_leaf_paths_bool_cpus_and_live_only_warning(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path / "simbox")
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(tmp_path / "reims"))
+        mgr = VmManager(paths)
+        vm_dir = mgr.vm_dir("edgearm")
+        vm_dir.mkdir(parents=True)
+        (vm_dir / "disk.img").write_bytes(b"disk")
+        mounts = tmp_path / "mounts"
+        mounts.write_text(f"/dev/nvme0n1p2 {tmp_path.resolve()} ext4 rw 0 0\n", encoding="utf-8")
+
+        # 1. Empty leaf names ("/", "///", ".", "./") in [vmapple].aux and disk are rejected cleanly
+        for bad_aux in ("/", "///", ".", "./"):
+            (vm_dir / "vm.toml").write_text(
+                'name = "edgearm"\nprofile = "vmapple-arm64"\ndisk = "disk.img"\n'
+                f'[vmapple]\naux = "{bad_aux}"\n',
+                encoding="utf-8",
+            )
+            with pytest.raises(VmError, match="Invalid aux path"):
+                optimize_vm(mgr, "edgearm", mounts_path=mounts, proc_root=tmp_path / "p")
+
+        for bad_disk in ("/", "."):
+            (vm_dir / "vm.toml").write_text(
+                f'name = "edgearm"\nprofile = "vmapple-arm64"\ndisk = "{bad_disk}"\n',
+                encoding="utf-8",
+            )
+            with pytest.raises(VmError, match="Invalid disk path"):
+                optimize_vm(mgr, "edgearm", mounts_path=mounts, proc_root=tmp_path / "p")
+
+        # Relative symlink resolving to vm_dir itself is rejected
+        (vm_dir / "selflink").symlink_to(vm_dir)
+        (vm_dir / "vm.toml").write_text(
+            'name = "edgearm"\nprofile = "vmapple-arm64"\ndisk = "disk.img"\n'
+            '[vmapple]\naux = "selflink"\n',
+            encoding="utf-8",
+        )
+        with pytest.raises(VmError, match="resolves to the VM directory"):
+            optimize_vm(mgr, "edgearm", mounts_path=mounts, proc_root=tmp_path / "p")
+        (vm_dir / "selflink").unlink()
+
+        # 2. cpus = true (bool) in vm.toml does not crash or emit false >4 vCPUs warning
+        (vm_dir / "vm.toml").write_text(
+            'name = "edgearm"\nprofile = "vmapple-arm64"\ncpus = true\ndisk = "disk.img"\n'
+            f'[logs]\nlevel = "{OPTIMAL_REIMS_VGPU_LOG_LEVEL}"\n'
+            "[extra_env]\n"
+            f'MESA_SHADER_CACHE_MAX_SIZE = "{RECOMMENDED_MESA_SHADER_CACHE_MAX_SIZE}"\n',
+            encoding="utf-8",
+        )
+        with patch("simbox.optimize.platform.machine", return_value="x86_64"):
+            rep_bool = optimize_vm(mgr, "edgearm", mounts_path=mounts, proc_root=tmp_path / "p")
+        assert rep_bool.ok is True
+        assert not any("MTTCG" in note for note in rep_bool.notes)
+
+        # 3. live_only=True with cpus = 8 skips offline settings and still emits >4 vCPUs note
+        (vm_dir / "vm.toml").write_text(
+            'name = "edgearm"\nprofile = "vmapple-arm64"\ncpus = 8\ndisk = "disk.img"\n',
+            encoding="utf-8",
+        )
+        with patch("simbox.optimize.platform.machine", return_value="x86_64"):
+            rep_live = optimize_vm(
+                mgr, "edgearm", live_only=True, mounts_path=mounts, proc_root=tmp_path / "p"
+            )
+        assert rep_live.ok is True
+        step_map = {s.name: s for s in rep_live.steps}
+        assert step_map["vm_settings"].status == "skipped"
+        assert any("8 vCPUs" in note and "MTTCG" in note for note in rep_live.notes)

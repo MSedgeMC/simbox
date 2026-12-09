@@ -193,11 +193,30 @@ class TestCliCommands:
             _, kwargs = mock_src.call_args
             assert kwargs == {"ref": "master"}
 
+        with patch("simbox.cli.install_engine_from_source", return_value=fake_status) as mock_src:
+            assert (
+                main(
+                    [
+                        "engine",
+                        "install",
+                        "--from-source",
+                        "--native",
+                        "--no-optimize-tcg",
+                    ]
+                )
+                == 0
+            )
+            mock_src.assert_called_once()
+            _, kwargs = mock_src.call_args
+            assert kwargs == {"ref": "master", "native_cpu": True, "optimize_tcg": False}
+
     @pytest.mark.parametrize(
         "argv",
         [
             ["engine", "install", "--ref", "main", "--json"],
             ["engine", "install", "--disable-spice", "--json"],
+            ["engine", "install", "--native", "--json"],
+            ["engine", "install", "--no-optimize-tcg", "--json"],
             ["engine", "install", "--from-source", "--tag", "v1.0.0", "--json"],
             ["engine", "install", "--from-source", "--force", "--json"],
             ["engine", "install", "--from-source", "--prerelease", "--json"],
@@ -1019,3 +1038,163 @@ class TestMilestone3CliCommands:
 
         assert main(["iphone", "ssh-config", "offline-reg", "--port", "2266"]) == 0
         assert "Port 2266" in capsys.readouterr().out
+
+
+class TestWave3CliCommands:
+    def test_vm_jit_stats_text_and_json_for_tcg_and_kvm(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        import contextlib
+
+        tcg_stats = {
+            "tcg_active": True,
+            "gen_code_bytes": 536870912,
+            "tb_capacity_bytes": 2147483648,
+            "utilization_pct": 25.0,
+            "tb_count": 123456,
+            "tb_flush_count": 1,
+            "tb_invalidate_count": 789,
+            "tlb_full_flushes": 100,
+            "tlb_partial_flushes": 200,
+            "tlb_elided_flushes": 300,
+            "message": None,
+        }
+        kvm_stats = {
+            "tcg_active": False,
+            "gen_code_bytes": None,
+            "tb_capacity_bytes": None,
+            "utilization_pct": None,
+            "tb_count": None,
+            "tb_flush_count": None,
+            "tb_invalidate_count": None,
+            "tlb_full_flushes": None,
+            "tlb_partial_flushes": None,
+            "tlb_elided_flushes": None,
+            "message": "JIT information is only available with accel=tcg",
+        }
+
+        class _FakeQmp:
+            def __init__(self, payload: dict[str, object]) -> None:
+                self._payload = payload
+
+            def query_jit_stats(self) -> dict[str, object]:
+                return dict(self._payload)
+
+        @contextlib.contextmanager
+        def fake_tcg_session(_self: object, _name: str, **_kwargs: object) -> object:
+            yield _FakeQmp(tcg_stats)
+
+        @contextlib.contextmanager
+        def fake_kvm_session(_self: object, _name: str, **_kwargs: object) -> object:
+            yield _FakeQmp(kvm_stats)
+
+        with patch("simbox.cli.VmManager.qmp_session", fake_tcg_session):
+            assert main(["vm", "jit-stats", "macos27"]) == 0
+            text_out = capsys.readouterr().out
+            assert "TCG JIT Stats for VM 'macos27' (active)" in text_out
+            assert "512.0 / 2048.0 MiB" in text_out
+            assert "25.00%" in text_out
+            assert "123,456" in text_out
+
+            assert main(["vm", "jit-stats", "macos27", "--json"]) == 0
+            json_out = json.loads(capsys.readouterr().out)
+            assert json_out["ok"] is True
+            assert json_out["vm_name"] == "macos27"
+            assert json_out["tcg_active"] is True
+            assert json_out["tb_capacity_bytes"] == 2147483648
+
+        with patch("simbox.cli.VmManager.qmp_session", fake_kvm_session):
+            assert main(["vm", "jit-stats", "macos26"]) == 0
+            kvm_out = capsys.readouterr().out
+            assert "inactive" in kvm_out
+            assert "accel=tcg" in kvm_out
+
+            assert main(["vm", "jit-stats", "macos26", "--json"]) == 0
+            kvm_json = json.loads(capsys.readouterr().out)
+            assert kvm_json["ok"] is True
+            assert kvm_json["vm_name"] == "macos26"
+            assert kvm_json["tcg_active"] is False
+            assert kvm_json["gen_code_bytes"] is None
+
+        # Error exit returns exit code 1 and structured {"ok": False, ...} under --json
+        from simbox.errors import QmpError
+
+        @contextlib.contextmanager
+        def fake_err_session(_self: object, _name: str, **_kwargs: object) -> object:
+            raise QmpError("QMP socket not found", hint="Start the VM first.")
+            yield  # pragma: no cover
+
+        with patch("simbox.cli.VmManager.qmp_session", fake_err_session):
+            assert main(["vm", "jit-stats", "macos27", "--json"]) == 1
+            err_json = json.loads(capsys.readouterr().out)
+            assert err_json["ok"] is False
+            assert err_json["type"] == "QmpError"
+            assert "QMP socket not found" in err_json["error"]
+
+            assert main(["vm", "jit-stats", "macos27"]) == 1
+            err_text = capsys.readouterr().err
+            assert "QMP socket not found" in err_text
+
+        # _format_jit_stats rejects bools and non-finite utilization_pct cleanly
+        from simbox.cli import _format_jit_stats
+
+        bool_out = _format_jit_stats(
+            "macos27",
+            {
+                "tcg_active": True,
+                "gen_code_bytes": True,
+                "tb_capacity_bytes": True,
+                "utilization_pct": True,
+            },
+        )
+        assert "TB Cache:       -" in bool_out
+
+        nan_out = _format_jit_stats(
+            "macos27",
+            {
+                "tcg_active": True,
+                "gen_code_bytes": 1024 * 1024,
+                "tb_capacity_bytes": 2 * 1024 * 1024,
+                "utilization_pct": float("nan"),
+            },
+        )
+        assert "1.0 / 2.0 MiB" in nan_out
+        assert "nan" not in nan_out.lower()
+
+        inf_out = _format_jit_stats(
+            "macos27",
+            {
+                "tcg_active": True,
+                "gen_code_bytes": 1024 * 1024,
+                "tb_capacity_bytes": 2 * 1024 * 1024,
+                "utilization_pct": float("inf"),
+            },
+        )
+        assert "inf" not in inf_out.lower()
+
+    def test_engine_status_displays_wave3_build_metadata(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        status = EngineStatus(
+            installed=True,
+            version=None,
+            tag="master",
+            source="source",
+            engine_root=Path("/tmp/src"),
+            reims_ctl=Path("/tmp/bin/reims-ctl"),
+            qemu_x86_64=Path("/tmp/qemu/qemu-system-x86_64"),
+            qemu_aarch64=Path("/tmp/qemu/qemu-system-aarch64"),
+            tools={},
+            manifest_path=Path("/tmp/source-manifest.json"),
+            tcg_tb_size_mb=2048,
+            native_cpu=True,
+            qom_cast_debug_disabled=True,
+            io_uring_enabled=True,
+        )
+        with patch("simbox.cli.get_engine_status", return_value=status):
+            assert main(["engine", "status"]) == 0
+            out = capsys.readouterr().out
+            assert "2048 MiB" in out
+            assert "Native CPU:" in out
+            assert "QOM Cast Debug:" in out
+            assert "Linux io_uring:" in out

@@ -42,6 +42,7 @@ def _isolate_host_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iter
         monkeypatch.setattr("simbox.paths.shutil.which", lambda _name: None)
         monkeypatch.setattr("simbox.engine._SPICE_LIB_CANDIDATES", ())
         monkeypatch.setattr("simbox.engine._LDCONFIG_FALLBACK_PATHS", ())
+        monkeypatch.setattr("simbox.engine._PROC_MEMINFO", tmp_path / "_isolated_proc_meminfo")
         fake_sys = tmp_path / "_isolated_sys"
         monkeypatch.setattr("simbox.doctor._SYS_MGLRU_MIN_TTL_MS", fake_sys / "mglru_min_ttl_ms")
         monkeypatch.setattr("simbox.doctor._SYS_THP_ENABLED", fake_sys / "thp_enabled")

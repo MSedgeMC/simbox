@@ -4,6 +4,7 @@ import argparse
 import contextlib
 import importlib.resources
 import json
+import math
 import re
 import sys
 from collections.abc import Iterator, Sequence
@@ -125,6 +126,14 @@ def _format_engine_status(status: EngineStatus) -> str:
         rows.append(("SHA-256", status.sha256))
     if status.installed_at:
         rows.append(("Installed At", status.installed_at))
+    if status.tcg_tb_size_mb is not None:
+        rows.append(("TCG TB Cache", f"{status.tcg_tb_size_mb} MiB"))
+    if status.native_cpu is not None:
+        rows.append(("Native CPU", "yes" if status.native_cpu else "no"))
+    if status.qom_cast_debug_disabled is not None:
+        rows.append(("QOM Cast Debug", "disabled" if status.qom_cast_debug_disabled else "enabled"))
+    if status.io_uring_enabled is not None:
+        rows.append(("Linux io_uring", "enabled" if status.io_uring_enabled else "disabled"))
 
     width = max(len(label) for label, _ in rows) + 1
     lines = [f"reims-vgpu engine: {state}"]
@@ -342,6 +351,61 @@ def _format_optimize_report(report: OptimizeReport) -> str:
         for note in report.notes:
             lines.append(f"    - {note}")
     return "\n".join(lines)
+
+
+def _format_jit_stats(vm_name: str, stats: dict[str, Any]) -> str:
+    if not stats.get("tcg_active"):
+        detail = stats.get("message") or "JIT information is only available with accel=tcg"
+        return f"TCG JIT Stats for VM '{vm_name}': inactive ({detail})"
+
+    gen_bytes = stats.get("gen_code_bytes")
+    cap_bytes = stats.get("tb_capacity_bytes")
+    util = stats.get("utilization_pct")
+    if (
+        isinstance(gen_bytes, int)
+        and not isinstance(gen_bytes, bool)
+        and isinstance(cap_bytes, int)
+        and not isinstance(cap_bytes, bool)
+    ):
+        try:
+            gen_mib = gen_bytes / (1024 * 1024)
+            cap_mib = cap_bytes / (1024 * 1024)
+        except OverflowError:
+            code_line = "-"
+        else:
+            if math.isfinite(gen_mib) and math.isfinite(cap_mib):
+                util_str = ""
+                if isinstance(util, (int, float)) and not isinstance(util, bool):
+                    try:
+                        if math.isfinite(util):
+                            util_str = f" ({util:.2f}%)"
+                    except OverflowError:
+                        util_str = ""
+                code_line = (
+                    f"{gen_mib:.1f} / {cap_mib:.1f} MiB ({gen_bytes}/{cap_bytes} bytes){util_str}"
+                )
+            else:
+                code_line = "-"
+    else:
+        code_line = "-"
+
+    def _fmt_int(val: Any) -> str:
+        return f"{val:,}" if isinstance(val, int) and not isinstance(val, bool) else "-"
+
+    return "\n".join(
+        [
+            f"TCG JIT Stats for VM '{vm_name}' (active)",
+            f"  TB Cache:       {code_line}",
+            f"  TB Count:       {_fmt_int(stats.get('tb_count'))}",
+            f"  TB Flushes:     {_fmt_int(stats.get('tb_flush_count'))}",
+            f"  TB Invalidates: {_fmt_int(stats.get('tb_invalidate_count'))}",
+            (
+                f"  TLB Flushes:    full={_fmt_int(stats.get('tlb_full_flushes'))}, "
+                f"partial={_fmt_int(stats.get('tlb_partial_flushes'))}, "
+                f"elided={_fmt_int(stats.get('tlb_elided_flushes'))}"
+            ),
+        ]
+    )
 
 
 def _add_ssh_options(parser: argparse.ArgumentParser) -> None:
@@ -616,6 +680,13 @@ def _register_vm_parsers(subparsers: argparse._SubParsersAction[argparse.Argumen
         help="Image format (default: png).",
     )
     vm_screendump.add_argument("--json", action="store_true", help="Output JSON.")
+
+    vm_jit_stats = vm_sub.add_parser(
+        "jit-stats",
+        help="Query QEMU TCG JIT cache utilization and TLB flush statistics via QMP.",
+    )
+    vm_jit_stats.add_argument("name", help="VM name.")
+    vm_jit_stats.add_argument("--json", action="store_true", help="Output JSON.")
 
     vm_delete = vm_sub.add_parser("delete", help="Delete a VM and unregister it from simbox.")
     vm_delete.add_argument("name", help="VM name.")
@@ -949,6 +1020,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="Patch scripts/install-ctl.sh to disable SPICE server (for Arch/OpenSSL-3 hosts).",
     )
     engine_install.add_argument(
+        "--native",
+        action="store_true",
+        help=(
+            "Build QEMU and reims-ctl with host-native CPU targeting (-march=native / "
+            "-C target-cpu=native; requires --from-source)."
+        ),
+    )
+    engine_install.add_argument(
+        "--no-optimize-tcg",
+        action="store_true",
+        help=(
+            "Disable automatic TCG/QEMU source build optimizations "
+            "(--disable-qom-cast-debug, liburing, 2 GiB TB cache; requires --from-source)."
+        ),
+    )
+    engine_install.add_argument(
         "--force",
         action="store_true",
         help="Reinstall even if the target release is already present.",
@@ -1144,6 +1231,16 @@ def _handle_vm_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
             _print_json({"ok": True, "path": str(saved), "format": args.format})
         else:
             print(f"Saved screendump to {saved}")
+        return 0
+
+    if args.vm_cmd == "jit-stats":
+        clean_name = validate_vm_name(args.name)
+        with mgr.qmp_session(clean_name) as qmp:
+            stats = qmp.query_jit_stats()
+        if args.json:
+            _print_json({"ok": True, "vm_name": clean_name, **stats})
+        else:
+            print(_format_jit_stats(clean_name, stats))
         return 0
 
     if args.vm_cmd == "delete":
@@ -1425,6 +1522,10 @@ def _handle_command(args: argparse.Namespace) -> int:
                 src_kwargs: dict[str, Any] = {"ref": "master" if args.ref is None else args.ref}
                 if args.disable_spice:
                     src_kwargs["disable_spice"] = True
+                if args.native:
+                    src_kwargs["native_cpu"] = True
+                if args.no_optimize_tcg:
+                    src_kwargs["optimize_tcg"] = False
                 status = install_engine_from_source(paths, **src_kwargs)
             else:
                 src_only: list[str] = []
@@ -1432,12 +1533,16 @@ def _handle_command(args: argparse.Namespace) -> int:
                     src_only.append("--ref")
                 if args.disable_spice:
                     src_only.append("--disable-spice")
+                if args.native:
+                    src_only.append("--native")
+                if args.no_optimize_tcg:
+                    src_only.append("--no-optimize-tcg")
                 if src_only:
                     raise SimboxError(
                         f"{', '.join(src_only)} can only be used with --from-source",
                         hint=(
-                            "Pass --from-source with --ref / --disable-spice, or use --tag <TAG> "
-                            "for a prebuilt release."
+                            "Pass --from-source with --ref / --disable-spice / --native / "
+                            "--no-optimize-tcg, or use --tag <TAG> for a prebuilt release."
                         ),
                     )
                 status = install_prebuilt_engine(

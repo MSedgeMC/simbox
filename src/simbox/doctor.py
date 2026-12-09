@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import platform
 import re
@@ -1062,6 +1063,113 @@ def _check_vm_storage() -> CheckResult:
     )
 
 
+def _read_source_manifest_tb_size(paths: SimboxPaths) -> int | None:
+    if paths.engine_current_link.exists():
+        return None
+    manifest_path = paths.engine_dir / "source-manifest.json"
+    try:
+        raw = _read_bounded_regular_bytes(manifest_path, _MAX_TOML_BYTES)
+        data = json.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    tb_size = data.get("tcg_tb_size_mb")
+    if isinstance(tb_size, int) and not isinstance(tb_size, bool) and tb_size > 0:
+        return tb_size
+    return None
+
+
+def _check_arm64_tcg(paths: SimboxPaths) -> CheckResult:
+    vm_dirs = _collect_reims_vm_dirs()
+    arm64_vms: list[tuple[str, dict[str, Any]]] = []
+    for entry, reg_name in vm_dirs:
+        vm_toml = entry / "vm.toml"
+        try:
+            raw_toml = _read_bounded_regular_bytes(vm_toml, _MAX_TOML_BYTES)
+            doc = tomllib.loads(raw_toml.decode("utf-8"))
+        except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError, ValueError):
+            continue
+        if doc.get("profile") != "vmapple-arm64":
+            continue
+        vm_name = doc.get("name")
+        if isinstance(vm_name, str) and vm_name.strip():
+            vm_label = vm_name.strip()
+        elif reg_name:
+            vm_label = reg_name
+        else:
+            vm_label = entry.name
+        arm64_vms.append((vm_label, doc))
+
+    if not arm64_vms:
+        return CheckResult(
+            name="arm64_tcg",
+            severity=Severity.OK,
+            summary="No arm64 vmapple VMs configured",
+        )
+
+    tb_size_mb = _read_source_manifest_tb_size(paths)
+    is_arm64 = platform.machine().lower() in {"aarch64", "arm64"}
+
+    if not is_arm64:
+        net_disabled_vms: list[str] = []
+        high_cpu_vms: list[tuple[str, int]] = []
+        for vm_label, doc in arm64_vms:
+            net_tbl = doc.get("network")
+            if isinstance(net_tbl, dict) and net_tbl.get("enabled") is False:
+                net_disabled_vms.append(vm_label)
+            raw_cpus = doc.get("cpus")
+            if isinstance(raw_cpus, int) and not isinstance(raw_cpus, bool) and raw_cpus > 4:
+                high_cpu_vms.append((vm_label, raw_cpus))
+
+        if net_disabled_vms or high_cpu_vms:
+            summary_parts: list[str] = []
+            detail_parts: list[str] = []
+            hint_parts: list[str] = []
+            if net_disabled_vms:
+                summary_parts.append(f"network.enabled=false on {', '.join(net_disabled_vms)}")
+                detail_parts.append(
+                    "Disabling networking on vmapple-arm64 shifts reims-graphics-pci from "
+                    "PCI slot 00:05.0 to 00:04.0 and can hang macOS 27 boot at 50%."
+                )
+                hint_parts.append(
+                    f"reims-ctl set {shlex.quote(net_disabled_vms[0])} --network true"
+                )
+            if high_cpu_vms:
+                cpu_desc = ", ".join(f"{name} ({cnt} vCPUs)" for name, cnt in high_cpu_vms)
+                summary_parts.append(f"cpus > 4 on {cpu_desc}")
+                detail_parts.append(
+                    ">4 vCPUs under ARM64 TCG causes >2x slower boot due to host APU "
+                    "all-core downclocking and MTTCG contention."
+                )
+                hint_parts.append(f"simbox vm optimize {shlex.quote(high_cpu_vms[0][0])} --cpus 4")
+            if tb_size_mb is not None:
+                detail_parts.append(f"Source build configured with tb-size={tb_size_mb}.")
+            return CheckResult(
+                name="arm64_tcg",
+                severity=Severity.WARN,
+                summary=f"ARM64 TCG issue(s): {'; '.join(summary_parts)}",
+                detail=" ".join(detail_parts),
+                fix_hint="; ".join(hint_parts),
+            )
+
+    tb_suffix = f", source build tb-size={tb_size_mb}" if tb_size_mb is not None else ""
+    if not is_arm64:
+        return CheckResult(
+            name="arm64_tcg",
+            severity=Severity.OK,
+            summary=(
+                f"{len(arm64_vms)} arm64 vmapple VM(s) healthy "
+                f"(<=4 vCPUs, network enabled{tb_suffix})"
+            ),
+        )
+    return CheckResult(
+        name="arm64_tcg",
+        severity=Severity.OK,
+        summary=f"{len(arm64_vms)} arm64 vmapple VM(s) configured (native host{tb_suffix})",
+    )
+
+
 def run_doctor(paths: SimboxPaths, profile_name: str | None = None) -> DoctorReport:
     """Run all host readiness checks and return a structured DoctorReport."""
     profile: VmProfile | None = None
@@ -1113,6 +1221,7 @@ def run_doctor(paths: SimboxPaths, profile_name: str | None = None) -> DoctorRep
     mglru_check = _check_mglru()
     kvm_tuning_check = _check_kvm_tuning()
     vm_storage_check = _check_vm_storage()
+    arm64_tcg_check = _check_arm64_tcg(paths)
 
     host_info = HostInfo(
         kernel_release=kernel_release,
@@ -1138,6 +1247,7 @@ def run_doctor(paths: SimboxPaths, profile_name: str | None = None) -> DoctorRep
         mglru_check,
         kvm_tuning_check,
         vm_storage_check,
+        arm64_tcg_check,
     )
     return DoctorReport(host=host_info, checks=checks, profile_name=profile_name)
 

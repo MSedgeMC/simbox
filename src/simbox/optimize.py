@@ -8,6 +8,7 @@ import importlib.resources
 import json
 import math
 import os
+import platform
 import re
 import shutil
 import stat
@@ -918,6 +919,43 @@ class OptimizeReport:
         }
 
 
+def _resolve_vm_toml_file_path(
+    raw_value: Any,
+    vm_dir: Path,
+    resolved_vm_dir: Path,
+    toml_path: Path,
+    label: str,
+) -> tuple[Path | None, bool]:
+    """Validate and resolve a file path configured in vm.toml, returning (path, is_relative)."""
+    if not isinstance(raw_value, str) or not raw_value.strip():
+        return None, False
+    if _has_control_chars(raw_value):
+        raise VmError(f"Invalid {label} path in {toml_path}: {raw_value!r}")
+    raw_p = Path(raw_value)
+    if not raw_p.name:
+        raise VmError(f"Invalid {label} path in {toml_path}: {raw_value!r} must refer to a file")
+    if raw_p.is_absolute():
+        return raw_p, False
+    if ".." in raw_p.parts:
+        raise VmError(
+            f"Refusing relative {label} path containing '..' in {toml_path}: {raw_value!r}"
+        )
+    candidate = vm_dir / raw_p
+    try:
+        resolved_candidate = candidate.resolve()
+    except OSError as exc:
+        raise VmError(f"Cannot resolve {label} path {candidate}: {exc}") from exc
+    if not resolved_candidate.is_relative_to(resolved_vm_dir):
+        raise VmError(
+            f"Refusing relative {label} path escaping VM directory {resolved_vm_dir}: {raw_value!r}"
+        )
+    if resolved_candidate == resolved_vm_dir:
+        raise VmError(
+            f"Invalid {label} path in {toml_path}: {raw_value!r} resolves to the VM directory"
+        )
+    return candidate, True
+
+
 def _detect_path_fstype(target_path: Path, mounts_path: Path) -> str | None:
     from simbox.doctor import parse_mount_fstype
 
@@ -1108,30 +1146,36 @@ def optimize_vm(
         resolved_vm_dir = vm_dir.resolve()
     except OSError as exc:
         raise VmError(f"Cannot resolve VM directory {vm_dir}: {exc}") from exc
-    disk_raw = doc.get("disk")
-    disk_path: Path | None = None
-    if isinstance(disk_raw, str) and disk_raw.strip():
-        if _has_control_chars(disk_raw):
-            raise VmError(f"Invalid disk path in {toml_path}: {disk_raw!r}")
-        raw_disk_p = Path(disk_raw)
-        if raw_disk_p.is_absolute():
-            disk_path = raw_disk_p
-        else:
-            if ".." in raw_disk_p.parts:
-                raise VmError(
-                    f"Refusing relative disk path containing '..' in {toml_path}: {disk_raw!r}"
-                )
-            candidate = vm_dir / raw_disk_p
-            try:
-                resolved_candidate = candidate.resolve()
-            except OSError as exc:
-                raise VmError(f"Cannot resolve disk path {candidate}: {exc}") from exc
-            if not resolved_candidate.is_relative_to(resolved_vm_dir):
-                raise VmError(
-                    f"Refusing relative disk path escaping VM directory {resolved_vm_dir}: "
-                    f"{disk_raw!r}"
-                )
-            disk_path = candidate
+    disk_path, _ = _resolve_vm_toml_file_path(
+        doc.get("disk"), vm_dir, resolved_vm_dir, toml_path, "disk"
+    )
+
+    aux_candidates: list[Path] = []
+    if profile == "vmapple-arm64":
+        vmapple_tbl = doc.get("vmapple") if isinstance(doc.get("vmapple"), dict) else {}
+        aux_path, aux_is_relative = _resolve_vm_toml_file_path(
+            vmapple_tbl.get("aux"), vm_dir, resolved_vm_dir, toml_path, "aux"
+        )
+        if aux_path is not None:
+            aux_candidates.append(aux_path)
+            trimmed_candidate = aux_path.with_name(f"{aux_path.name}.trimmed")
+            if os.path.lexists(trimmed_candidate):
+                if aux_is_relative:
+                    try:
+                        resolved_trimmed = trimmed_candidate.resolve()
+                    except OSError as exc:
+                        raise VmError(
+                            f"Cannot resolve trimmed aux path {trimmed_candidate}: {exc}"
+                        ) from exc
+                    if (
+                        not resolved_trimmed.is_relative_to(resolved_vm_dir)
+                        or resolved_trimmed == resolved_vm_dir
+                    ):
+                        raise VmError(
+                            f"Refusing relative trimmed aux path escaping VM directory "
+                            f"{resolved_vm_dir}: {trimmed_candidate.name!r}"
+                        )
+                aux_candidates.append(trimmed_candidate)
 
     logs_tbl = doc.get("logs") if isinstance(doc.get("logs"), dict) else {}
     cur_log_level = logs_tbl.get("level")
@@ -1233,6 +1277,66 @@ def optimize_vm(
                         detail=f"Could not query btrfs inode flags on {disk_path.name}",
                     )
                 )
+
+    # Step 1b: vmapple-arm64 auxiliary image(s) (aux.img / aux.img.trimmed) btrfs compression=none.
+    if profile == "vmapple-arm64" and aux_candidates:
+        aux_applied: list[str] = []
+        aux_optimal: list[str] = []
+        aux_unverified: list[str] = []
+        for aux_file in aux_candidates:
+            try:
+                aux_st = os.lstat(aux_file)
+            except OSError:
+                continue
+            if stat.S_ISLNK(aux_st.st_mode) or not stat.S_ISREG(aux_st.st_mode):
+                continue
+            if _detect_path_fstype(aux_file, mounts_path) != "btrfs":
+                continue
+            aux_nocomp = detect_btrfs_nocomp(aux_file)
+            if aux_nocomp is True:
+                aux_optimal.append(aux_file.name)
+            elif aux_nocomp is False:
+                set_btrfs_compression_none(aux_file)
+                aux_applied.append(aux_file.name)
+            else:
+                aux_unverified.append(aux_file.name)
+
+        if aux_applied:
+            detail_parts = [f"Set btrfs compression=none on {', '.join(aux_applied)}"]
+            if aux_optimal:
+                detail_parts.append(f"already optimal: {', '.join(aux_optimal)}")
+            if aux_unverified:
+                detail_parts.append(f"unverified: {', '.join(aux_unverified)}")
+            steps.append(
+                OptimizeStep(
+                    name="btrfs_aux_compression",
+                    status="applied",
+                    detail="; ".join(detail_parts),
+                )
+            )
+        elif aux_optimal and not aux_unverified:
+            steps.append(
+                OptimizeStep(
+                    name="btrfs_aux_compression",
+                    status="already_optimal",
+                    detail=f"{', '.join(aux_optimal)} already has btrfs compression=none",
+                )
+            )
+        elif aux_optimal or aux_unverified:
+            detail_parts = []
+            if aux_optimal:
+                detail_parts.append(f"{', '.join(aux_optimal)} already has btrfs compression=none")
+            if aux_unverified:
+                detail_parts.append(
+                    f"could not query btrfs inode flags on {', '.join(aux_unverified)}"
+                )
+            steps.append(
+                OptimizeStep(
+                    name="btrfs_aux_compression",
+                    status="skipped",
+                    detail="; ".join(detail_parts),
+                )
+            )
 
     # Step 2: Optional btrfs defragmentation (stopped only).
     if defrag:
@@ -1461,6 +1565,24 @@ def optimize_vm(
                 detail=summary_line,
             )
         )
+
+    # Advisory note for ARM64 TCG vCPU over-allocation on non-ARM64 hosts.
+    host_arch = platform.machine().lower()
+    if profile == "vmapple-arm64" and host_arch not in {"aarch64", "arm64"}:
+        if cpus is not None:
+            effective_cpus: int | None = cpus
+        else:
+            raw_cpus = doc.get("cpus")
+            effective_cpus = (
+                raw_cpus if (isinstance(raw_cpus, int) and not isinstance(raw_cpus, bool)) else None
+            )
+        if effective_cpus is not None and effective_cpus > 4:
+            arch_label = host_arch or "non-arm64"
+            notes.append(
+                f"ARM64 TCG on {arch_label} is configured with {effective_cpus} vCPUs; >4 vCPUs "
+                "causes host APU all-core downclocking and MTTCG contention "
+                f"(run 'simbox vm optimize {clean_name} --cpus 4' while stopped)."
+            )
 
     return OptimizeReport(
         vm_name=clean_name,
