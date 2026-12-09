@@ -6609,7 +6609,8 @@ Port:
         assert not marker_should_not_exist.exists()
 
         # 7. screenshot_all keeps staging, validation, publication, and cleanup anchored to the
-        #    opened directory fd even if the output directory path is swapped for a symlink mid-run.
+        #    opened directory fd even if the output directory path is swapped for a symlink mid-run,
+        #    and reports the directory move rather than returning stale paths.
         anchor_root = tmp_path / "anchor_r2"
         anchor_root.mkdir()
         shots_orig = anchor_root / "shots"
@@ -6617,7 +6618,14 @@ Port:
         shots_moved = anchor_root / "shots_moved"
         evil_dir = anchor_root / "evil_target"
         evil_dir.mkdir()
-        real_ssh = GuestSshClient(SshConfig(port=2222, user="simbox"))
+        real_ssh = GuestSshClient(
+            SshConfig(
+                port=2222,
+                user="simbox",
+                known_hosts_file=tmp_path / "known_hosts_r2",
+                multiplex=False,
+            )
+        )
         py_emit_png = (
             "import base64, sys; "
             f"sys.stdout.buffer.write(base64.b64decode({base64.b64encode(valid_png).decode()!r}))"
@@ -6635,10 +6643,10 @@ Port:
         with (
             patch.object(real_ssh, "run", return_value=_completed(self.SAMPLE_DUO_ENUMERATE)),
             patch.object(real_ssh, "build_ssh_argv", side_effect=fake_build_argv),
+            pytest.raises(IphoneBridgeError, match="moved or was replaced during capture"),
         ):
             bridge_anchor = IphoneBridge(real_ssh)
-            anchored_results = bridge_anchor.screenshot_all(SAMPLE_UDID, shots_orig / "duo.png")
-        assert len(anchored_results) == 2
+            bridge_anchor.screenshot_all(SAMPLE_UDID, shots_orig / "duo.png")
         assert (shots_moved / "duo-cover.png").read_bytes() == valid_png
         assert (shots_moved / "duo-inner.png").read_bytes() == valid_png
         assert list(shots_moved.glob(".simbox-*")) == []
@@ -6775,7 +6783,7 @@ Port:
         assert list(copy_dir.glob(".simbox-*")) == []
 
         # 12. screenshot() (single display) stays anchored to dir_fd across mid-run directory
-        #     swap and rejects symlink, directory, and FIFO targets upfront.
+        #     swap, reports the directory move, and rejects symlink, directory, and FIFO targets.
         single_root = tmp_path / "single_anchor_r2"
         single_root.mkdir()
         single_orig = single_root / "shots"
@@ -6783,7 +6791,14 @@ Port:
         single_moved = single_root / "shots_moved"
         single_evil = single_root / "evil"
         single_evil.mkdir()
-        real_ssh_single = GuestSshClient(SshConfig(port=2222, user="simbox"))
+        real_ssh_single = GuestSshClient(
+            SshConfig(
+                port=2222,
+                user="simbox",
+                known_hosts_file=tmp_path / "known_hosts_single_r2",
+                multiplex=False,
+            )
+        )
 
         def swap_on_single_argv(cmd: str, _control_path: Path | None = None) -> list[str]:
             if single_orig.exists() and not single_orig.is_symlink():
@@ -6791,11 +6806,14 @@ Port:
                 single_orig.symlink_to(single_evil)
             return [sys.executable, "-c", py_emit_png]
 
-        with patch.object(real_ssh_single, "build_ssh_argv", side_effect=swap_on_single_argv):
+        with (
+            patch.object(real_ssh_single, "build_ssh_argv", side_effect=swap_on_single_argv),
+            pytest.raises(IphoneBridgeError, match="moved or was replaced during capture"),
+        ):
             bridge_single = IphoneBridge(real_ssh_single)
-            saved_single = bridge_single.screenshot(SAMPLE_UDID, single_orig / "one.png")
-        assert saved_single == single_orig / "one.png"
+            bridge_single.screenshot(SAMPLE_UDID, single_orig / "one.png")
         assert (single_moved / "one.png").read_bytes() == valid_png
+        assert list(single_moved.glob(".simbox-*")) == []
         assert list(single_evil.iterdir()) == []
 
         bad_targets_dir = tmp_path / "single_bad_targets_r2"
@@ -6923,3 +6941,417 @@ Port:
         assert len(eio_baks) == 1
         assert eio_baks[0].read_bytes() == b"EIO-INNER"
         assert eio_cover.read_bytes() == b"EIO-COVER"
+
+        # 15. fchmod failure during copy-fallback backup propagates before publication starts,
+        #     cleaning up the incomplete backup and leaving destinations untouched.
+        fchmod_dir = tmp_path / "fchmod_fail_r3"
+        fchmod_dir.mkdir()
+        fchmod_cover = fchmod_dir / "duo-cover.png"
+        fchmod_cover.write_bytes(b"FCHMOD-COVER")
+        fchmod_cover.chmod(0o640)
+        with (
+            patch("simbox.iphone.os.link", side_effect=fail_link_eperm),
+            patch("simbox.iphone.os.fchmod", side_effect=PermissionError(errno.EPERM, "no chmod")),
+            pytest.raises(IphoneBridgeError, match="Failed to save screenshot to"),
+        ):
+            bridge_rb.screenshot_all(SAMPLE_UDID, fchmod_dir / "duo.png")
+        assert fchmod_cover.read_bytes() == b"FCHMOD-COVER"
+        assert stat.S_IMODE(fchmod_cover.stat().st_mode) == 0o640
+        assert list(fchmod_dir.glob(".simbox-*")) == []
+
+        # 16. A GuestSshClient subclass inheriting native streaming uses run_stdout_to_dir_fd
+        #     (never run_stdout_to_file) across multi-display screenshot_all() even after display 1
+        #     swaps the output directory to a symlink; non-subclass doubles & input validation also
+        #     hold strictly.
+        from types import SimpleNamespace
+
+        dir_fd_calls: list[str] = []
+        file_calls: list[str] = []
+
+        class _SubclassSsh(GuestSshClient):
+            def run_stdout_to_dir_fd(
+                self,
+                remote_cmd: str,
+                dir_fd: int,
+                dest_name: str,
+                *,
+                display_path: Path,
+                max_bytes: int,
+                timeout: float = 60.0,
+            ) -> int:
+                dir_fd_calls.append(dest_name)
+                return super().run_stdout_to_dir_fd(
+                    remote_cmd,
+                    dir_fd,
+                    dest_name,
+                    display_path=display_path,
+                    max_bytes=max_bytes,
+                    timeout=timeout,
+                )
+
+        sub_root = tmp_path / "subclass_anchor_r3"
+        sub_root.mkdir()
+        sub_orig = sub_root / "shots"
+        sub_orig.mkdir()
+        sub_moved = sub_root / "shots_moved"
+        sub_evil = sub_root / "evil"
+        sub_evil.mkdir()
+        sub_ssh = _SubclassSsh(
+            SshConfig(
+                port=2222,
+                user="simbox",
+                known_hosts_file=tmp_path / "known_hosts_sub_r3",
+                multiplex=False,
+            )
+        )
+
+        # Also test a plain subclass that overrides NEITHER streaming method.
+        class _PureSubclassSsh(GuestSshClient):
+            pass
+
+        pure_sub = _PureSubclassSsh(
+            SshConfig(
+                port=2222,
+                user="simbox",
+                known_hosts_file=tmp_path / "known_hosts_pure_r3",
+                multiplex=False,
+            )
+        )
+        pure_orig = sub_root / "pure_shots"
+        pure_orig.mkdir()
+        pure_moved = sub_root / "pure_moved"
+        pure_evil = sub_root / "pure_evil"
+        pure_evil.mkdir()
+
+        def swap_on_pure_argv(cmd: str, _control_path: Path | None = None) -> list[str]:
+            if pure_orig.exists() and not pure_orig.is_symlink():
+                pure_orig.rename(pure_moved)
+                pure_orig.symlink_to(pure_evil)
+            return [sys.executable, "-c", py_emit_png]
+
+        with (
+            patch.object(pure_sub, "run", return_value=_completed(self.SAMPLE_DUO_ENUMERATE)),
+            patch.object(pure_sub, "build_ssh_argv", side_effect=swap_on_pure_argv),
+            pytest.raises(IphoneBridgeError, match="moved or was replaced during capture"),
+        ):
+            IphoneBridge(pure_sub).screenshot_all(SAMPLE_UDID, pure_orig / "duo.png")
+        assert (pure_moved / "duo-cover.png").read_bytes() == valid_png
+        assert (pure_moved / "duo-inner.png").read_bytes() == valid_png
+        assert list(pure_moved.glob(".simbox-*")) == []
+        assert list(pure_evil.iterdir()) == []
+
+        def swap_on_sub_argv(cmd: str, _control_path: Path | None = None) -> list[str]:
+            if sub_orig.exists() and not sub_orig.is_symlink():
+                sub_orig.rename(sub_moved)
+                sub_orig.symlink_to(sub_evil)
+            return [sys.executable, "-c", py_emit_png]
+
+        with (
+            patch.object(sub_ssh, "run", return_value=_completed(self.SAMPLE_DUO_ENUMERATE)),
+            patch.object(sub_ssh, "build_ssh_argv", side_effect=swap_on_sub_argv),
+            patch.object(
+                _SubclassSsh,
+                "run_stdout_to_file",
+                side_effect=lambda *a, **kw: file_calls.append("called"),
+            ),
+            pytest.raises(IphoneBridgeError, match="moved or was replaced during capture"),
+        ):
+            IphoneBridge(sub_ssh).screenshot_all(SAMPLE_UDID, sub_orig / "duo.png")
+        assert len(dir_fd_calls) == 2
+        assert file_calls == []
+        assert (sub_moved / "duo-cover.png").read_bytes() == valid_png
+        assert (sub_moved / "duo-inner.png").read_bytes() == valid_png
+        assert list(sub_moved.glob(".simbox-*")) == []
+        assert list(sub_evil.iterdir()) == []
+
+        # Non-subclass SimpleNamespace test double implementing both prefers run_stdout_to_dir_fd.
+        ns_dir = tmp_path / "ns_double_r3"
+        ns_dir.mkdir()
+        ns_dir_fd_used = False
+
+        def ns_dir_fd(
+            cmd: str,
+            dir_fd: int,
+            dest_name: str,
+            *,
+            display_path: Path,
+            max_bytes: int,
+            timeout: float,
+        ) -> int:
+            nonlocal ns_dir_fd_used
+            ns_dir_fd_used = True
+            fd = os.open(dest_name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600, dir_fd=dir_fd)
+            try:
+                os.write(fd, valid_png)
+            finally:
+                os.close(fd)
+            return len(valid_png)
+
+        ns_client = SimpleNamespace(
+            run=lambda *_a, **_kw: _completed(""),
+            run_stdout_to_dir_fd=ns_dir_fd,
+            run_stdout_to_file=lambda *_a, **_kw: (_ for _ in ()).throw(
+                AssertionError("should use run_stdout_to_dir_fd")
+            ),
+        )
+        ns_saved = IphoneBridge(ns_client).screenshot(SAMPLE_UDID, ns_dir / "ns.png")  # type: ignore[arg-type]
+        assert ns_dir_fd_used is True
+        assert ns_saved.read_bytes() == valid_png
+
+        # Public run_stdout_to_dir_fd validates dir_fd and dest_name strictly.
+        for bad_fd in (None, True, -1):
+            with pytest.raises(SshError, match="dir_fd must be a non-negative integer"):
+                sub_ssh.run_stdout_to_dir_fd(
+                    "echo hi",
+                    bad_fd,  # type: ignore[arg-type]
+                    "out.png",
+                    display_path=ns_dir / "out.png",
+                    max_bytes=1024,
+                )
+        with pytest.raises(SshError, match="Invalid output filename"):
+            sub_ssh.run_stdout_to_dir_fd(
+                "echo hi",
+                0,
+                "bad\x00name.png",
+                display_path=ns_dir / "out.png",
+                max_bytes=1024,
+            )
+
+        # 17. Pre-registered staging cleanup removes validated temp PNG if KeyboardInterrupt
+        #     arrives right after _capture_screenshot_to_temp() returns.
+        pre_reg_dir = tmp_path / "prereg_stage_r3"
+        pre_reg_dir.mkdir()
+        orig_capture = bridge_rb._capture_screenshot_to_temp
+
+        def capture_then_interrupt(*args: object, **kwargs: object) -> str:
+            orig_capture(*args, **kwargs)  # type: ignore[arg-type]
+            raise KeyboardInterrupt("interrupt right after capture returns")
+
+        with (
+            patch.object(
+                bridge_rb, "_capture_screenshot_to_temp", side_effect=capture_then_interrupt
+            ),
+            pytest.raises(KeyboardInterrupt),
+        ):
+            bridge_rb.screenshot_all(SAMPLE_UDID, pre_reg_dir / "duo.png")
+        assert list(pre_reg_dir.glob(".simbox-*")) == []
+
+        # 18. Rollback never overwrites or deletes a newer screenshot published by another writer
+        #     after batch A's cover rename succeeded, and preserves batch A's original cover backup.
+        newer_dir = tmp_path / "newer_writer_r3"
+        newer_dir.mkdir()
+        newer_cover = newer_dir / "duo-cover.png"
+        newer_cover.write_bytes(b"BATCH-A-ORIG-COVER")
+        newer_inner = newer_dir / "duo-inner.png"
+        newer_inner.write_bytes(b"BATCH-A-ORIG-INNER")
+
+        def external_replace_then_fail_inner(
+            src: str | os.PathLike[str],
+            dst: str | os.PathLike[str],
+            **kwargs: object,
+        ) -> None:
+            if Path(dst).name == newer_inner.name and Path(src).name.startswith(".simbox-shot-"):
+                # Simulate another writer atomically publishing a newer cover screenshot.
+                newer_tmp = newer_dir / ".other-writer.tmp"
+                newer_tmp.write_bytes(b"NEWER-WRITER-COVER")
+                real_replace(newer_tmp, newer_cover)
+                raise OSError("simulated batch A inner failure")
+            real_replace(src, dst, **kwargs)  # type: ignore[arg-type]
+
+        with (
+            patch("simbox.iphone.os.replace", side_effect=external_replace_then_fail_inner),
+            pytest.raises(IphoneBridgeError, match="rollback preserved backup\\(s\\) at:"),
+        ):
+            bridge_rb.screenshot_all(SAMPLE_UDID, newer_dir / "duo.png")
+        assert newer_cover.read_bytes() == b"NEWER-WRITER-COVER"
+        assert newer_inner.read_bytes() == b"BATCH-A-ORIG-INNER"
+        newer_baks = list(newer_dir.glob(".simbox-bak-*"))
+        assert len(newer_baks) == 1
+        assert newer_baks[0].read_bytes() == b"BATCH-A-ORIG-COVER"
+
+        # Same when batch A's cover was fresh: rollback must NOT unlink the newer writer's file.
+        fresh_newer_dir = tmp_path / "fresh_newer_writer_r3"
+        fresh_newer_dir.mkdir()
+        fresh_newer_cover = fresh_newer_dir / "duo-cover.png"
+        fresh_newer_inner = fresh_newer_dir / "duo-inner.png"
+
+        def external_replace_fresh_then_fail(
+            src: str | os.PathLike[str],
+            dst: str | os.PathLike[str],
+            **kwargs: object,
+        ) -> None:
+            if Path(dst).name == fresh_newer_inner.name and Path(src).name.startswith(
+                ".simbox-shot-"
+            ):
+                newer_tmp = fresh_newer_dir / ".other-writer.tmp"
+                newer_tmp.write_bytes(b"NEWER-FRESH-COVER")
+                real_replace(newer_tmp, fresh_newer_cover)
+                raise OSError("simulated batch A inner failure")
+            real_replace(src, dst, **kwargs)  # type: ignore[arg-type]
+
+        with (
+            patch("simbox.iphone.os.replace", side_effect=external_replace_fresh_then_fail),
+            pytest.raises(IphoneBridgeError, match="Failed to save screenshot to"),
+        ):
+            bridge_rb.screenshot_all(SAMPLE_UDID, fresh_newer_dir / "duo.png")
+        assert fresh_newer_cover.read_bytes() == b"NEWER-FRESH-COVER"
+        assert list(fresh_newer_dir.glob(".simbox-*")) == []
+
+        # 19. If output is moved away after an interrupted rename (FileNotFoundError on rollback
+        #     lstat), rollback preserves the original backup instead of deleting the only copy.
+        moved_dir = tmp_path / "moved_away_r3"
+        moved_dir.mkdir()
+        moved_cover = moved_dir / "duo-cover.png"
+        moved_cover.write_bytes(b"MOVED-ORIG-COVER")
+        moved_inner = moved_dir / "duo-inner.png"
+        moved_inner.write_bytes(b"MOVED-ORIG-INNER")
+
+        def replace_move_away_and_interrupt(
+            src: str | os.PathLike[str],
+            dst: str | os.PathLike[str],
+            **kwargs: object,
+        ) -> None:
+            real_replace(src, dst, **kwargs)  # type: ignore[arg-type]
+            if Path(dst).name == moved_inner.name and Path(src).name.startswith(".simbox-shot-"):
+                moved_inner.rename(moved_dir / "taken-by-other.png")
+                raise KeyboardInterrupt("interrupt after rename + external move")
+
+        with (
+            patch("simbox.iphone.os.replace", side_effect=replace_move_away_and_interrupt),
+            pytest.raises(KeyboardInterrupt),
+        ):
+            bridge_rb.screenshot_all(SAMPLE_UDID, moved_dir / "duo.png")
+        assert moved_cover.read_bytes() == b"MOVED-ORIG-COVER"
+        assert (moved_dir / "taken-by-other.png").read_bytes() == valid_png
+        moved_baks = list(moved_dir.glob(".simbox-bak-*"))
+        assert len(moved_baks) == 1
+        assert moved_baks[0].read_bytes() == b"MOVED-ORIG-INNER"
+
+        # 20. _screenshot_dir_lock serializes concurrent writers and _open_private_lock_dir
+        #     rejects symlink / wrong-mode lock dirs and handles missing tempdir gracefully.
+        from simbox.iphone import _open_private_lock_dir, _screenshot_dir_lock
+
+        lock_target = tmp_path / "lock_target_r3"
+        lock_target.mkdir()
+        lock_target_fd = _open_dir_anchored(lock_target, create=False, resolve=False)
+        try:
+            active_in_lock = 0
+            overlap_seen = False
+            lock_events: list[str] = []
+            entered = threading.Event()
+
+            def _lock_worker(label: str, hold_s: float) -> None:
+                nonlocal active_in_lock, overlap_seen
+                with _screenshot_dir_lock(lock_target_fd):
+                    active_in_lock += 1
+                    if active_in_lock > 1:
+                        overlap_seen = True
+                    lock_events.append(f"enter:{label}")
+                    if label == "w1":
+                        entered.set()
+                    time.sleep(hold_s)
+                    lock_events.append(f"exit:{label}")
+                    active_in_lock -= 1
+
+            t1 = threading.Thread(target=_lock_worker, args=("w1", 0.08))
+            t2 = threading.Thread(target=_lock_worker, args=("w2", 0.01))
+            t1.start()
+            assert entered.wait(timeout=5.0)
+            t2.start()
+            t1.join(timeout=5.0)
+            t2.join(timeout=5.0)
+            assert overlap_seen is False
+            assert lock_events == ["enter:w1", "exit:w1", "enter:w2", "exit:w2"]
+        finally:
+            os.close(lock_target_fd)
+
+        # Bad mode (0o500 / 0o755) or symlink in XDG_RUNTIME_DIR is rejected; fallback succeeds
+        # and missing tempfile.gettempdir() does not crash when XDG_RUNTIME_DIR is valid.
+        xdg_bad = tmp_path / "xdg_bad_r3"
+        xdg_bad.mkdir(mode=0o700)
+        bad_lock_sub = xdg_bad / "simbox-shot-locks"
+        bad_lock_sub.mkdir(mode=0o755)
+        bad_lock_sub.chmod(0o755)
+        fallback_tmp = tmp_path / "fallback_tmp_r3"
+        fallback_tmp.mkdir(mode=0o700)
+        with (
+            patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(xdg_bad)}),
+            patch("simbox.iphone.tempfile.gettempdir", return_value=str(fallback_tmp)),
+        ):
+            ld_fd = _open_private_lock_dir()
+            assert ld_fd is not None
+            try:
+                assert (
+                    os.fstat(ld_fd).st_ino
+                    == (fallback_tmp / f"simbox-shot-locks-{os.geteuid()}").stat().st_ino
+                )
+            finally:
+                os.close(ld_fd)
+
+        bad_lock_sub.chmod(0o500)
+        try:
+            with (
+                patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(xdg_bad)}),
+                patch(
+                    "simbox.iphone.tempfile.gettempdir",
+                    side_effect=FileNotFoundError("no tempdir"),
+                ),
+            ):
+                assert _open_private_lock_dir() is None
+        finally:
+            bad_lock_sub.chmod(0o700)
+
+        xdg_good = tmp_path / "xdg_good_r3"
+        xdg_good.mkdir(mode=0o700)
+        with (
+            patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(xdg_good)}),
+            patch(
+                "simbox.iphone.tempfile.gettempdir",
+                side_effect=FileNotFoundError("no tempdir"),
+            ),
+        ):
+            good_fd = _open_private_lock_dir()
+            assert good_fd is not None
+            os.close(good_fd)
+
+        # 21. _verify_published_paths() rejects an output replaced after os.replace() by a
+        #     different regular file OR a symlink.
+        verify_dir = tmp_path / "verify_inode_r3"
+        verify_dir.mkdir()
+        verify_target = verify_dir / "one.png"
+        verify_other = verify_dir / "other.png"
+        verify_other.write_bytes(b"EXTERNAL-FILE")
+
+        def hijack_after_replace_with_file(
+            src: str | os.PathLike[str],
+            dst: str | os.PathLike[str],
+            **kwargs: object,
+        ) -> None:
+            real_replace(src, dst, **kwargs)  # type: ignore[arg-type]
+            if Path(dst).name == verify_target.name:
+                hijack_tmp = verify_dir / ".hijack.tmp"
+                hijack_tmp.write_bytes(b"FOREIGN-INODE")
+                real_replace(hijack_tmp, verify_target)
+
+        with (
+            patch("simbox.iphone.os.replace", side_effect=hijack_after_replace_with_file),
+            pytest.raises(IphoneBridgeError, match="no longer identifies the saved PNG"),
+        ):
+            bridge_rb.screenshot(SAMPLE_UDID, verify_target)
+
+        def hijack_after_replace_with_symlink(
+            src: str | os.PathLike[str],
+            dst: str | os.PathLike[str],
+            **kwargs: object,
+        ) -> None:
+            real_replace(src, dst, **kwargs)  # type: ignore[arg-type]
+            if Path(dst).name == verify_target.name:
+                verify_target.unlink()
+                verify_target.symlink_to(verify_other)
+
+        verify_target.unlink()
+        with (
+            patch("simbox.iphone.os.replace", side_effect=hijack_after_replace_with_symlink),
+            pytest.raises(IphoneBridgeError, match="no longer identifies the saved PNG"),
+        ):
+            bridge_rb.screenshot(SAMPLE_UDID, verify_target)
