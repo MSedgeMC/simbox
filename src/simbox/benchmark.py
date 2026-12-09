@@ -74,6 +74,7 @@ _QEMU_ACCEL_KVM_RE = re.compile(r"(?:-accel(?:=|\s+)['\"]?kvm\b|accel=kvm\b)")
 _QEMU_LOG_HEAD_BYTES = 64 * 1024  # 64 KiB startup header cap
 _MAX_QEMU_LOG_BYTES = 8 * 1024 * 1024  # 8 MiB tail read cap
 _MAX_BENCHMARK_SAMPLES = 100
+_BENCHMARK_SIMCTL_TIMEOUT = 60.0  # Allow cold-boot simdiskimaged runtime mount
 
 
 @dataclass(frozen=True)
@@ -612,7 +613,9 @@ def run_vm_benchmark(
                 t_sim = time.perf_counter()
                 try:
                     ssh_client.run(
-                        "xcrun simctl list devices --json", timeout=30.0, retry_on_stale_mux=True
+                        "xcrun simctl list devices --json",
+                        timeout=_BENCHMARK_SIMCTL_TIMEOUT,
+                        retry_on_stale_mux=True,
                     )
                     simctl_list_ms = round((time.perf_counter() - t_sim) * 1000.0, 2)
                 except SshError as exc:

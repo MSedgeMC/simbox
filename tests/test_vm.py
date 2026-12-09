@@ -746,3 +746,503 @@ class TestVmManager:
         ):
             assert mgr.stop_vm("reims-only") == "ok\n"
             assert mgr.delete_vm("reims-only") == "ok\n"
+
+
+class TestWave2VmLifecycle:
+    def test_set_vm_options_builds_atomic_command_and_validates(self, tmp_path: Path) -> None:
+        paths = SimboxPaths(home=tmp_path / "simbox")
+        _install_fake_engine(paths)
+        mgr = VmManager(paths)
+
+        with patch("simbox.vm.subprocess.run", return_value=_completed("updated\n")) as mock_run:
+            out = mgr.set_vm_options(
+                "macos26",
+                cpus=4,
+                memory_gb=8,
+                disk_controller="virtio",
+                log_level="warn,reims_vgpu_vulkan::rt_platform=info",
+                env_vars={"MESA_SHADER_CACHE_MAX_SIZE": "4G", "CLEAR_VAR": ""},
+            )
+        assert out == "updated\n"
+        argv = mock_run.call_args.args[0]
+        assert argv[1:3] == ["set", "macos26"]
+        assert "--cpus" in argv and argv[argv.index("--cpus") + 1] == "4"
+        assert "--memory" in argv and argv[argv.index("--memory") + 1] == "8G"
+        assert "--disk-controller" in argv and argv[argv.index("--disk-controller") + 1] == "virtio"
+        assert "--log-level" in argv
+        assert "--env" in argv
+        assert "MESA_SHADER_CACHE_MAX_SIZE=4G" in argv
+        assert "CLEAR_VAR=" in argv
+
+        with pytest.raises(VmError, match="At least one VM option"):
+            mgr.set_vm_options("macos26")
+        with pytest.raises(VmError, match="cpus"):
+            mgr.set_vm_options("macos26", cpus=True)  # type: ignore[arg-type]
+        with pytest.raises(VmError, match="memory_gb"):
+            mgr.set_vm_options("macos26", memory_gb=0)
+        with pytest.raises(VmError, match="disk_controller"):
+            mgr.set_vm_options("macos26", disk_controller="scsi")
+        with pytest.raises(VmError, match="log_level"):
+            mgr.set_vm_options("macos26", log_level="--evil")
+        with pytest.raises(VmError, match="environment variable name"):
+            mgr.set_vm_options("macos26", env_vars={"1BAD": "val"})
+        with pytest.raises(VmError, match="environment variable value"):
+            mgr.set_vm_options("macos26", env_vars={"GOOD": "bad\nval"})
+
+    def test_standby_and_wake_paused_running_stopped_and_pin_wait_ssh(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from simbox.errors import QmpError
+        from simbox.iphone import SshConfig
+        from simbox.optimize import PinResult
+
+        paths = SimboxPaths(home=tmp_path / "simbox")
+        _install_fake_engine(paths)
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(tmp_path / "reims"))
+        mgr = VmManager(paths)
+        mgr.vm_dir("macos26").mkdir(parents=True)
+
+        fake_qmp = MagicMock()
+        fake_qmp.__enter__.return_value = fake_qmp
+        fake_qmp.query_status.return_value = {"running": False, "status": "paused"}
+
+        # 1. standby_vm pauses via QMP and returns timing metadata
+        with patch.object(mgr, "qmp_session", return_value=fake_qmp):
+            sb = mgr.standby_vm("macos26")
+        assert sb["vm_name"] == "macos26"
+        assert sb["status"] == "paused"
+        assert sb["running"] is False
+        assert sb["elapsed_ms"] >= 0.0
+
+        # 2. wake_vm on paused VM resumes via QMP and pins when requested
+        fake_qmp_paused = MagicMock()
+        fake_qmp_paused.__enter__.return_value = fake_qmp_paused
+        fake_qmp_paused.query_status.side_effect = [
+            {"running": False, "status": "paused"},
+            {"running": True, "status": "running"},
+        ]
+        fake_pin = PinResult("macos26", 1234, {0: 0, 1: 1}, 2, (2, 3))
+        ssh_cfg = SshConfig(host="127.0.0.1", port=2223, user="simbox")
+
+        with (
+            patch("simbox.vm.resolve_live_vm_pid", return_value=1234),
+            patch.object(mgr, "qmp_session", return_value=fake_qmp_paused),
+            patch("simbox.vm.pin_vm_threads", return_value=fake_pin),
+            patch("simbox.iphone.GuestSshClient.wait_ready", return_value=True),
+        ):
+            res = mgr.wake_vm("macos26", wait_ssh=True, ssh_config=ssh_cfg, pin=True)
+        assert res.action == "resumed"
+        assert res.pinned is True
+        assert res.pin_result is not None and res.pin_result["pid"] == 1234
+        assert res.ssh_ready_ms is not None and res.ssh_ready_ms >= 0.0
+        fake_qmp_paused.resume.assert_called_once()
+
+        # 3. wake_vm on already running VM does not call resume or start
+        fake_qmp_running = MagicMock()
+        fake_qmp_running.__enter__.return_value = fake_qmp_running
+        fake_qmp_running.query_status.return_value = {"running": True, "status": "running"}
+        with (
+            patch("simbox.vm.resolve_live_vm_pid", return_value=1234),
+            patch.object(mgr, "qmp_session", return_value=fake_qmp_running),
+        ):
+            res_run = mgr.wake_vm("macos26")
+        assert res_run.action == "already_running"
+        fake_qmp_running.resume.assert_not_called()
+
+        # 4. wake_vm on stopped VM starts it (headless by default) with remaining timeout budget
+        with (
+            patch("simbox.vm.resolve_live_vm_pid", return_value=None),
+            patch.object(mgr, "qmp_session", side_effect=QmpError("no socket")),
+            patch.object(mgr, "start_vm", return_value="started\n") as mock_start,
+        ):
+            res_start = mgr.wake_vm("macos26", headless=True, timeout=45.0)
+        assert res_start.action == "started"
+        mock_start.assert_called_once()
+        assert mock_start.call_args.args == ("macos26",)
+        assert mock_start.call_args.kwargs["headless"] is True
+        assert 0.0 < mock_start.call_args.kwargs["timeout"] <= 45.0
+
+        # 5. wake_vm rejects huge int OverflowError, bool, NaN, Inf, <=0, and missing ssh_config
+        for bad_timeout in (True, False, 0, -5.0, float("nan"), float("inf"), 10**5000):
+            with pytest.raises(VmError):
+                mgr.wake_vm("macos26", timeout=bad_timeout)  # type: ignore[arg-type]
+        with pytest.raises(VmError, match="wait_ssh=True requires ssh_config"):
+            mgr.wake_vm("macos26", wait_ssh=True)
+
+        # 6. start_vm(..., pin=True) pins threads after starting
+        with (
+            patch("simbox.vm.subprocess.run", return_value=_completed("started\n")),
+            patch("simbox.vm.pin_vm_threads", return_value=fake_pin) as mock_pin,
+        ):
+            assert mgr.start_vm("macos26", headless=True, pin=True) == "started\n"
+        mock_pin.assert_called_once()
+
+    def test_wake_vm_strict_timeout_runstate_qmp_reuse_contention_ssh_timeout_and_pin_context(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from simbox.errors import QmpError
+        from simbox.iphone import SshConfig
+        from simbox.optimize import PinResult
+
+        paths = SimboxPaths(home=tmp_path / "simbox")
+        _install_fake_engine(paths)
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(tmp_path / "reims"))
+        mgr = VmManager(paths)
+        mgr.vm_dir("macos26").mkdir(parents=True)
+        fake_pin = PinResult("macos26", 1234, {0: 0, 1: 1}, 2, (2, 3))
+        ssh_cfg = SshConfig(host="127.0.0.1", port=2223, user="simbox")
+
+        # 1. Strict small timeout (0.05s) is NOT clamped upward to 0.5s
+        seen_qmp_timeouts: list[float] = []
+        fake_qmp_fast = MagicMock()
+        fake_qmp_fast.__enter__.return_value = fake_qmp_fast
+        fake_qmp_fast.query_status.return_value = {"running": True, "status": "running"}
+
+        def capture_qmp(name: str, *, timeout: float = 10.0) -> MagicMock:
+            seen_qmp_timeouts.append(timeout)
+            return fake_qmp_fast
+
+        with patch.object(mgr, "qmp_session", side_effect=capture_qmp):
+            mgr.wake_vm("macos26", timeout=0.05)
+        assert len(seen_qmp_timeouts) == 1
+        assert 0.0 < seen_qmp_timeouts[0] <= 0.05
+
+        # 2. Non-resumable RunStates raise descriptive VmError without calling resume()
+        for bad_state in ("shutdown", "guest-panicked", "internal-error", "io-error", "suspended"):
+            bad_qmp = MagicMock()
+            bad_qmp.__enter__.return_value = bad_qmp
+            bad_qmp.query_status.return_value = {"running": False, "status": bad_state}
+            with (
+                patch.object(mgr, "qmp_session", return_value=bad_qmp),
+                pytest.raises(VmError, match=f"non-resumable QMP state '{bad_state}'"),
+            ):
+                mgr.wake_vm("macos26")
+            bad_qmp.resume.assert_not_called()
+
+        # prelaunch IS resumable
+        prelaunch_qmp = MagicMock()
+        prelaunch_qmp.__enter__.return_value = prelaunch_qmp
+        prelaunch_qmp.query_status.side_effect = [
+            {"running": False, "status": "prelaunch"},
+            {"running": True, "status": "running"},
+        ]
+        with patch.object(mgr, "qmp_session", return_value=prelaunch_qmp):
+            res_pre = mgr.wake_vm("macos26")
+        assert res_pre.action == "resumed"
+        prelaunch_qmp.resume.assert_called_once()
+
+        # 3. QMP contention with live PID re-checked inside except QmpError re-raises QmpError
+        with (
+            patch.object(mgr, "qmp_session", side_effect=QmpError("QMP busy")),
+            patch("simbox.vm.resolve_live_vm_pid", return_value=4242),
+            patch.object(mgr, "start_vm") as mock_start,
+            pytest.raises(QmpError, match="QMP busy"),
+        ):
+            mgr.wake_vm("macos26")
+        mock_start.assert_not_called()
+
+        # 4. Reused QMP session on resume+pin (opens only ONE qmp_session and passes qmp=...)
+        reuse_qmp = MagicMock()
+        reuse_qmp.__enter__.return_value = reuse_qmp
+        reuse_qmp.query_status.side_effect = [
+            {"running": False, "status": "paused"},
+            {"running": True, "status": "running"},
+        ]
+        with (
+            patch.object(mgr, "qmp_session", return_value=reuse_qmp) as mock_qmp_sess,
+            patch("simbox.vm.pin_vm_threads", return_value=fake_pin) as mock_pin,
+        ):
+            res_reuse = mgr.wake_vm("macos26", pin=True, timeout=15.0)
+        assert res_reuse.action == "resumed"
+        assert res_reuse.pinned is True
+        mock_qmp_sess.assert_called_once()
+        mock_pin.assert_called_once()
+        assert mock_pin.call_args.kwargs["qmp"] is reuse_qmp
+        assert 0.0 < mock_pin.call_args.kwargs["qmp_timeout"] <= 15.0
+
+        # 5. wait_ssh timeout raises VmError
+        with (
+            patch.object(mgr, "qmp_session", return_value=fake_qmp_fast),
+            patch("simbox.iphone.GuestSshClient.wait_ready", return_value=False),
+            pytest.raises(VmError, match="Timed out waiting for SSH"),
+        ):
+            mgr.wake_vm("macos26", wait_ssh=True, ssh_config=ssh_cfg, timeout=5.0)
+
+        # 6. Post-start pin failures include clear context in both start_vm and wake_vm
+        with (
+            patch("simbox.vm.subprocess.run", return_value=_completed("started\n")),
+            patch.object(mgr, "_wait_and_pin_vm", side_effect=QmpError("qmp offline")),
+            pytest.raises(
+                VmError, match="VM 'macos26' started, but vCPU pinning failed: qmp offline"
+            ),
+        ):
+            mgr.start_vm("macos26", headless=True, pin=True)
+
+        with (
+            patch.object(mgr, "qmp_session", side_effect=QmpError("no socket")),
+            patch("simbox.vm.resolve_live_vm_pid", return_value=None),
+            patch.object(mgr, "start_vm", return_value="started\n"),
+            patch.object(mgr, "_wait_and_pin_vm", side_effect=VmError("affinity denied")),
+            pytest.raises(
+                VmError, match="VM 'macos26' started, but vCPU pinning failed: affinity denied"
+            ),
+        ):
+            mgr.wake_vm("macos26", pin=True)
+
+        # 7. Huge ints (10**5000) on cpus / memory_gb raise VmError without ValueError
+        for huge in (10**5000, 1025):
+            with pytest.raises(VmError, match="cpus must be an integer between 1 and"):
+                mgr.set_vm_options("macos26", cpus=huge)
+            with pytest.raises(VmError, match="cpus must be an integer between 1 and"):
+                build_create_argv(
+                    Path("/bin/reims-ctl"), "macos26", get_profile("macos26-x64"), cpus=huge
+                )
+        for huge_mem in (10**5000, 4097):
+            with pytest.raises(VmError, match="memory_gb must be an integer between 1 and"):
+                mgr.set_vm_options("macos26", memory_gb=huge_mem)
+            with pytest.raises(VmError, match="memory_gb must be an integer between 1 and"):
+                build_create_argv(
+                    Path("/bin/reims-ctl"),
+                    "macos26",
+                    get_profile("macos26-x64"),
+                    memory_gb=huge_mem,
+                )
+
+    def test_wake_vm_refreshes_qmp_timeout_per_rpc_against_deadline(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path / "simbox")
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(tmp_path / "reims"))
+        mgr = VmManager(paths)
+
+        clock = {"now": 100.0}
+
+        def fake_monotonic() -> float:
+            return clock["now"]
+
+        recorded_timeouts: list[tuple[str, float]] = []
+
+        class FakeQmp:
+            def __init__(self, timeout: float) -> None:
+                self.timeout = timeout
+                self._status_calls = 0
+
+            def __enter__(self) -> FakeQmp:
+                clock["now"] += 1.0  # connect/handshake took 1.0s
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def query_status(self) -> dict[str, object]:
+                self._status_calls += 1
+                recorded_timeouts.append((f"query_status_{self._status_calls}", self.timeout))
+                clock["now"] += 1.5
+                if self._status_calls == 1:
+                    return {"running": False, "status": "paused"}
+                return {"running": True, "status": "running"}
+
+            def resume(self) -> None:
+                recorded_timeouts.append(("resume", self.timeout))
+                clock["now"] += 1.25
+
+        with (
+            patch("simbox.vm.time.monotonic", side_effect=fake_monotonic),
+            patch.object(
+                mgr, "qmp_session", side_effect=lambda _name, *, timeout=10.0: FakeQmp(timeout)
+            ),
+        ):
+            res = mgr.wake_vm("macos26", timeout=5.0)
+
+        assert res.action == "resumed"
+        assert [name for name, _ in recorded_timeouts] == [
+            "query_status_1",
+            "resume",
+            "query_status_2",
+        ]
+        t1, t2, t3 = (val for _, val in recorded_timeouts)
+        assert t1 == pytest.approx(4.0)
+        assert t2 == pytest.approx(2.5)
+        assert t3 == pytest.approx(1.25)
+        assert t1 > t2 > t3 > 0.0
+
+        # Expired budget before resume() raises VmError without calling resume()
+        clock["now"] = 200.0
+        resume_called = False
+
+        class SlowStatusQmp:
+            def __init__(self, timeout: float) -> None:
+                self.timeout = timeout
+
+            def __enter__(self) -> SlowStatusQmp:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def query_status(self) -> dict[str, object]:
+                clock["now"] += 3.0  # exceeds 2.0s budget
+                return {"running": False, "status": "paused"}
+
+            def resume(self) -> None:
+                nonlocal resume_called
+                resume_called = True
+
+        with (
+            patch("simbox.vm.time.monotonic", side_effect=fake_monotonic),
+            patch.object(
+                mgr,
+                "qmp_session",
+                side_effect=lambda _name, *, timeout=10.0: SlowStatusQmp(timeout),
+            ),
+            pytest.raises(VmError, match="Timed out during QMP resume"),
+        ):
+            mgr.wake_vm("macos26", timeout=2.0)
+        assert resume_called is False
+
+    def test_start_vm_lifecycle_lock_network_disabled_ssh_and_wake_post_resume_verify(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from simbox.optimize import vm_lifecycle_lock
+        from simbox.vm import VmTomlSshResolution
+
+        paths = SimboxPaths(home=tmp_path / "simbox")
+        _install_fake_engine(paths)
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(tmp_path / "reims"))
+        mgr = VmManager(paths)
+        vm_dir = mgr.vm_dir("macos26")
+        vm_dir.mkdir(parents=True)
+
+        # 1. start_vm refuses to start while vm_lifecycle_lock is held (e.g., by --defrag)
+        with (
+            vm_lifecycle_lock(vm_dir, action="defragment VM 'macos26'"),
+            patch("simbox.vm.subprocess.run") as mock_sub,
+            pytest.raises(VmError, match="Cannot start VM 'macos26': another VM lifecycle"),
+        ):
+            mgr.start_vm("macos26", headless=True)
+        mock_sub.assert_not_called()
+
+        # Once released, start_vm succeeds cleanly; non-existent vm_dir also degrades cleanly
+        with patch("simbox.vm.subprocess.run", return_value=_completed("started\n")):
+            assert mgr.start_vm("macos26", headless=True) == "started\n"
+            assert mgr.start_vm("not-created-yet", headless=True) == "started\n"
+        assert not mgr.vm_dir("not-created-yet").exists()
+
+        # 2. _resolve_vm_toml_ssh_port distinguishes network.enabled = false, true, and malformed
+        register_vm(
+            paths,
+            VmRecord(
+                name="macos26",
+                profile="macos26-x64",
+                arch="x86_64",
+                ssh_port=2222,
+            ),
+        )
+        (vm_dir / "vm.toml").write_text(
+            "[network]\nenabled = false\nssh_port = 2299\n",
+            encoding="utf-8",
+        )
+        assert mgr._resolve_vm_toml_ssh_port("macos26") == VmTomlSshResolution(
+            port=None, network_disabled=True
+        )
+        assert mgr._resolve_vm_ssh_port("macos26", check_state=False) is None
+        # Registered VM with network.enabled = false MUST also return None (preventing
+        # closing another VM's SSH ControlMaster on a shared port!).
+        assert mgr._resolve_vm_ssh_port("macos26", check_state=True) is None
+
+        # Malformed non-bool network.enabled ("false", 0) returns port=None, network_disabled=False
+        for bad_enabled in ('"false"', "0"):
+            (vm_dir / "vm.toml").write_text(
+                f"[network]\nenabled = {bad_enabled}\nssh_port = 2299\n",
+                encoding="utf-8",
+            )
+            assert mgr._resolve_vm_toml_ssh_port("macos26") == VmTomlSshResolution(
+                port=None, network_disabled=False
+            )
+            assert mgr._resolve_vm_ssh_port("macos26", check_state=False) is None
+            assert mgr._resolve_vm_ssh_port("macos26", check_state=True) == 2222
+
+        (vm_dir / "vm.toml").write_text(
+            "[network]\nenabled = true\nssh_port = 2299\n",
+            encoding="utf-8",
+        )
+        assert mgr._resolve_vm_toml_ssh_port("macos26") == VmTomlSshResolution(
+            port=2299, network_disabled=False
+        )
+        assert mgr._resolve_vm_ssh_port("macos26", check_state=False) == 2299
+        assert mgr._resolve_vm_ssh_port("macos26", check_state=True) == 2222
+
+        # 2b. ~nonexistent_user in vms.toml translates RuntimeError -> VmError/QmpError,
+        #     and trailing spaces in vms.toml dir are preserved verbatim (not stripped).
+        from simbox.errors import QmpError
+        from simbox.qmp import discover_qmp_socket
+
+        reims_cfg = tmp_path / "reims_cfg"
+        reims_cfg.mkdir(parents=True)
+        monkeypatch.setenv("REIMS_CTL_CONFIG_DIR", str(reims_cfg))
+        spaced_dir = tmp_path / "spaced_vm "
+        (reims_cfg / "vms.toml").write_text(
+            '[[vm]]\nname = "ghost"\ndir = "~simbox_nonexistent_user_999999/vm"\n'
+            f'[[vm]]\nname = "spaced"\ndir = "{spaced_dir}"\n',
+            encoding="utf-8",
+        )
+        with pytest.raises(VmError, match="Failed to resolve VM directory for 'ghost'"):
+            mgr.vm_dir("ghost")
+        with pytest.raises(QmpError, match="Failed to resolve VM directory for 'ghost'"):
+            discover_qmp_socket("ghost")
+        assert mgr.vm_dir("spaced") == spaced_dir
+
+        # 3. wake_vm fails with VmError (no start_vm, no pin) if post-resume running != True
+        for post_state in ("io-error", "shutdown", "paused"):
+            fail_qmp = MagicMock()
+            fail_qmp.__enter__.return_value = fail_qmp
+            fail_qmp.query_status.side_effect = [
+                {"running": False, "status": "paused"},
+                {"running": False, "status": post_state},
+            ]
+            with (
+                patch.object(mgr, "qmp_session", return_value=fail_qmp),
+                patch.object(mgr, "start_vm") as mock_start,
+                patch("simbox.vm.pin_vm_threads") as mock_pin,
+                pytest.raises(
+                    VmError,
+                    match=(
+                        r"did not enter running state after QMP resume "
+                        rf"\(status='{post_state}', running=False\)"
+                    ),
+                ),
+            ):
+                mgr.wake_vm("macos26", pin=True)
+            fail_qmp.resume.assert_called_once()
+            mock_start.assert_not_called()
+            mock_pin.assert_not_called()
+
+    def test_start_vm_subtracts_setup_elapsed_time_from_run_cmd_timeout(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path / "simbox")
+        _install_fake_engine(paths)
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(tmp_path / "reims"))
+        mgr = VmManager(paths)
+        vm_dir = mgr.vm_dir("macos26")
+        vm_dir.mkdir(parents=True)
+
+        # 1. Partial budget spent during vm_dir/lock setup reduces timeout passed to _run_cmd
+        clock = iter([100.0, 103.5])
+        with (
+            patch("simbox.vm.time.monotonic", side_effect=lambda: next(clock)),
+            patch.object(mgr, "_run_cmd", return_value=_completed("started\n")) as mock_run,
+        ):
+            assert mgr.start_vm("macos26", headless=True, timeout=10.0) == "started\n"
+        mock_run.assert_called_once()
+        assert mock_run.call_args.kwargs["timeout"] == pytest.approx(6.5)
+
+        # 2. Expired budget before _run_cmd raises VmError without launching reims-ctl
+        expired_clock = iter([200.0, 210.5])
+        with (
+            patch("simbox.vm.time.monotonic", side_effect=lambda: next(expired_clock)),
+            patch.object(mgr, "_run_cmd") as mock_run_expired,
+            pytest.raises(VmError, match=r"Starting VM 'macos26' timed out after 10s"),
+        ):
+            mgr.start_vm("macos26", headless=True, timeout=10.0)
+        mock_run_expired.assert_not_called()

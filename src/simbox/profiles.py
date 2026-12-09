@@ -193,7 +193,7 @@ BUILTIN_PROFILES: dict[str, VmProfile] = {
         arch=Architecture.X86_64,
         accelerator=Accelerator.KVM,
         vgpu_driver="reims-vgpu + OpenCore",
-        cpus=8,
+        cpus=4,
         memory_gb=8,
         disk_gb=100,
         resolution="1280x800",
@@ -203,7 +203,10 @@ BUILTIN_PROFILES: dict[str, VmProfile] = {
         experimental=False,
         notes=(
             "Native AMD-V/Intel VT-x KVM x86-64 macOS 26 (Tahoe) with Vulkan Metal vGPU "
-            "and OpenCore for fast Xcode and iOS 26.5 Simulator execution."
+            "and OpenCore at the empirically verified 4-vCPU / 8 GiB RAM sweet spot "
+            "(eliminates SMT contention on 8-core hosts, improves cold boot and multi-threaded "
+            "throughput, and leaves dedicated physical cores for QEMU iothread, Vulkan GPU "
+            "workers, Metro, and backend servers)."
         ),
     ),
     "macos27-x64-hybrid": VmProfile(

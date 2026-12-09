@@ -591,3 +591,61 @@ class TestAutoPauseController:
             AutoPauseController(idle_seconds=-5.0)
         with pytest.raises(QmpError, match="idle_seconds"):
             AutoPauseController(idle_seconds=True)  # type: ignore[arg-type]
+
+
+class TestQueryCpus:
+    def test_query_cpus_returns_validated_entries(self) -> None:
+        def handler(req: dict[str, Any]) -> list[dict[str, Any]]:
+            if req.get("execute") == "query-cpus-fast":
+                return [
+                    {
+                        "return": [
+                            {"cpu-index": 0, "thread-id": 1001, "target": "x86_64"},
+                            {"cpu-index": 1, "thread-id": 1002, "target": "x86_64"},
+                        ]
+                    }
+                ]
+            return [{"return": {}}]
+
+        with _short_tmp_dir() as td:
+            sock_path = td / "qmp.sock"
+            with _MockQmpServer(sock_path, handler=handler), QmpClient(sock_path) as qmp:
+                cpus = qmp.query_cpus()
+        assert len(cpus) == 2
+        assert cpus[0]["cpu-index"] == 0
+        assert cpus[0]["thread-id"] == 1001
+        assert cpus[1]["cpu-index"] == 1
+        assert cpus[1]["thread-id"] == 1002
+
+    @pytest.mark.parametrize(
+        "bad_payload",
+        [
+            {"cpu-index": 0},  # not a list
+            ["not-a-dict"],
+            [{"thread-id": 1001}],  # missing cpu-index
+            [{"cpu-index": True, "thread-id": 1001}],  # bool cpu-index
+            [{"cpu-index": -1, "thread-id": 1001}],  # negative cpu-index
+            [{"cpu-index": 0, "thread-id": 0}],  # thread-id < 1
+            [{"cpu-index": 0, "thread-id": True}],  # bool thread-id
+            [{"cpu-index": 0, "thread-id": "1001"}],  # string thread-id
+            [{"cpu-index": 0, "thread-id": None}],  # None thread-id
+            [
+                {"cpu-index": 0, "thread-id": 1001},
+                {"cpu-index": 0, "thread-id": 1002},
+            ],  # duplicate cpu-index
+        ],
+    )
+    def test_query_cpus_rejects_malformed_responses(self, bad_payload: object) -> None:
+        def handler(req: dict[str, Any]) -> list[dict[str, Any]]:
+            if req.get("execute") == "query-cpus-fast":
+                return [{"return": bad_payload}]
+            return [{"return": {}}]
+
+        with _short_tmp_dir() as td:
+            sock_path = td / "qmp.sock"
+            with (
+                _MockQmpServer(sock_path, handler=handler),
+                QmpClient(sock_path) as qmp,
+                pytest.raises(QmpError),
+            ):
+                qmp.query_cpus()

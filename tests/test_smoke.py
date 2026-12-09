@@ -769,9 +769,70 @@ class TestRunIphoneSmokeTest:
         res = run_iphone_smoke_test(bridge, "ios27", screenshot_out=out_png)
         assert res.passed is False
         assert res.screenshot_path is None
-        assert len(seen_capture_dests) == 1
-        assert not seen_capture_dests[0].exists()
+        assert len(seen_capture_dests) == 3  # initial capture + 2 blank-frame retries
+        assert all(not p.exists() for p in seen_capture_dests)
         assert out_png.read_bytes() == stale_bytes
+
+    def test_blank_uniform_frame_retries_succeed_and_clean_up_blank_temps(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        bridge = self._make_mock_bridge(booted=True)
+        out_png = tmp_path / "recovered.png"
+        grad_rows = [bytes(b for x in range(16) for b in (x * 15, y * 15, 200)) for y in range(16)]
+
+        sleep_calls: list[float] = []
+        monkeypatch.setattr("simbox.smoke._sleep", lambda s: sleep_calls.append(s))
+
+        capture_dests: list[Path] = []
+
+        def fake_screenshot(_udid: str, dest: Path) -> Path:
+            capture_dests.append(dest)
+            if len(capture_dests) == 1:
+                return _write_png(dest, 16, 16, [b"\x00\x00\x00" * 16] * 16, color_type=2)
+            return _write_png(dest, 16, 16, grad_rows, color_type=2)
+
+        bridge.screenshot.side_effect = fake_screenshot
+        res = run_iphone_smoke_test(bridge, "ios27", screenshot_out=out_png, settle_seconds=2.0)
+
+        assert res.passed is True
+        assert res.screenshot_path == out_png
+        assert out_png.is_file()
+        assert len(capture_dests) == 2
+        assert not capture_dests[0].exists()
+        assert sleep_calls == [2.0, 1.5]
+
+    def test_blank_frame_not_retried_when_settle_zero_or_non_blank_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sleep_calls: list[float] = []
+        monkeypatch.setattr("simbox.smoke._sleep", lambda s: sleep_calls.append(s))
+
+        # 1. settle_seconds == 0 disables blank-frame retries
+        bridge1 = self._make_mock_bridge(booted=True)
+        bridge1.screenshot.side_effect = lambda _u, d: _write_png(
+            d, 16, 16, [b"\x00\x00\x00" * 16] * 16, color_type=2
+        )
+        res1 = run_iphone_smoke_test(
+            bridge1, "ios27", screenshot_out=tmp_path / "zero.png", settle_seconds=0.0
+        )
+        assert res1.passed is False
+        assert bridge1.screenshot.call_count == 1
+        assert sleep_calls == []
+
+        # 2. Corrupt PNG (non-blank_uniform_frame reason) does not retry even with settle > 0
+        bridge2 = self._make_mock_bridge(booted=True)
+
+        def fake_corrupt(_u: str, d: Path) -> Path:
+            d.write_bytes(b"not a png at all")
+            return d
+
+        bridge2.screenshot.side_effect = fake_corrupt
+        res2 = run_iphone_smoke_test(
+            bridge2, "ios27", screenshot_out=tmp_path / "corrupt.png", settle_seconds=2.0
+        )
+        assert res2.passed is False
+        assert bridge2.screenshot.call_count == 1
+        assert sleep_calls == [2.0]
 
     def test_app_only_auto_resolves_bundle_id_and_rejects_missing_info_plist_before_boot(
         self, tmp_path: Path

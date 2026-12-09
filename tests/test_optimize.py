@@ -1,0 +1,1130 @@
+from __future__ import annotations
+
+import ctypes
+import errno
+import os
+import stat
+import struct
+import subprocess
+import tomllib
+from pathlib import Path
+from typing import Any
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from simbox.errors import DiskSpaceError, VmError
+from simbox.iphone import SshConfig
+from simbox.optimize import (
+    DEFAULT_Q35_CPU_FLAGS,
+    OPTIMAL_REIMS_VGPU_LOG_LEVEL,
+    RECOMMENDED_MESA_SHADER_CACHE_MAX_SIZE,
+    SAFE_X86_EXTRA_CPU_FLAGS,
+    PinResult,
+    _arg_references_pidfile,
+    detect_btrfs_nocomp,
+    discover_physical_core_cpus,
+    has_external_disk_snapshots,
+    optimize_vm,
+    pin_vm_threads,
+    read_host_cpuinfo_flags,
+    resolve_live_vm_pid,
+    set_btrfs_compression_none,
+    update_vm_toml_cpu_flags,
+    vm_lifecycle_lock,
+)
+from simbox.paths import SimboxPaths
+from simbox.vm import VmManager
+
+_SAMPLE_Q35_TOML = """\
+name = "macos26"
+profile = "q35-x86_64"
+cpus = 4
+memory_mib = 8192
+disk = "disk.qcow2"
+disk_format = "qcow2"
+
+[network]
+enabled = true
+ssh_port = 2223
+
+[logs]
+enabled = true
+level = "info"
+
+[q35]
+opencore = "opencore.qcow2"
+cpu_model = "Skylake-Client-noTSX-IBRS"
+cpu_flags = "+ssse3,+sse4.2,+popcnt,+avx,+aes,+xsave,+xsaveopt,check" # keep comment
+disk_controller = "nvme"
+"""
+
+_SAMPLE_VMAPPLE_TOML = """\
+name = "macos27"
+profile = "vmapple-arm64"
+cpus = 4
+memory_mib = 8192
+disk = "disk.img"
+disk_format = "raw"
+
+[logs]
+enabled = true
+level = "info"
+
+[vmapple]
+aux = "aux.img"
+"""
+
+
+def _make_fake_proc(
+    proc_root: Path,
+    pid: int,
+    *,
+    exe: str = "/usr/bin/qemu-system-x86_64",
+    pidfile: Path,
+    stat_state: str = "S",
+    task_tids: list[int] | None = None,
+) -> None:
+    pdir = proc_root / str(pid)
+    pdir.mkdir(parents=True, exist_ok=True)
+    (pdir / "stat").write_text(f"{pid} (qemu-system-x86) {stat_state} 1 1 1\n", encoding="utf-8")
+    cmdline = (
+        b"\x00".join([exe.encode(), b"-pidfile", str(pidfile).encode(), b"-name", b"macos26"])
+        + b"\x00"
+    )
+    (pdir / "cmdline").write_bytes(cmdline)
+    task_dir = pdir / "task"
+    task_dir.mkdir(exist_ok=True)
+    for tid in task_tids or [pid]:
+        (task_dir / str(tid)).mkdir(exist_ok=True)
+
+
+def _make_fake_sysfs_smt_8core(sysfs_root: Path) -> None:
+    """Create a 1-package, 8-core, 16-thread AMD Ryzen-style SMT topology (0/8, 1/9, ...)."""
+    for core in range(8):
+        for cpu_id in (core, core + 8):
+            topo = sysfs_root / f"cpu{cpu_id}" / "topology"
+            topo.mkdir(parents=True, exist_ok=True)
+            (topo / "physical_package_id").write_text("0\n", encoding="utf-8")
+            (topo / "core_id").write_text(f"{core}\n", encoding="utf-8")
+
+
+class TestBtrfsHelpers:
+    def test_detect_btrfs_nocomp_reads_ioctl_bit(self, tmp_path: Path) -> None:
+        disk = tmp_path / "disk.qcow2"
+        disk.write_bytes(b"data")
+
+        def fake_ioctl_set(_fd: int, _req: int, buf: Any, _mutate: bool = True) -> int:
+            assert isinstance(buf, bytearray)
+            assert len(buf) >= max(ctypes.sizeof(ctypes.c_long), 4)
+            struct.pack_into("@I", buf, 0, 0x00000400)  # FS_NOCOMP_FL in native 32-bit int
+            return 0
+
+        def fake_ioctl_clear_with_high_garbage(
+            _fd: int, _req: int, buf: Any, _mutate: bool = True
+        ) -> int:
+            assert isinstance(buf, bytearray)
+            struct.pack_into("@I", buf, 0, 0)
+            if len(buf) >= 8:
+                struct.pack_into("@I", buf, 4, 0x00000400)  # high word must be ignored
+            return 0
+
+        with (
+            patch("simbox.optimize.sys.platform", "linux"),
+            patch("simbox.optimize.fcntl.ioctl", side_effect=fake_ioctl_set),
+        ):
+            assert detect_btrfs_nocomp(disk) is True
+
+        with (
+            patch("simbox.optimize.sys.platform", "linux"),
+            patch("simbox.optimize.fcntl.ioctl", side_effect=fake_ioctl_clear_with_high_garbage),
+        ):
+            assert detect_btrfs_nocomp(disk) is False
+
+    def test_detect_btrfs_nocomp_returns_none_on_unsupported_or_symlink_or_non_linux(
+        self, tmp_path: Path
+    ) -> None:
+        disk = tmp_path / "disk.qcow2"
+        disk.write_bytes(b"data")
+        link = tmp_path / "link.qcow2"
+        link.symlink_to(disk)
+
+        assert detect_btrfs_nocomp(link) is None
+        assert detect_btrfs_nocomp(tmp_path) is None
+        assert detect_btrfs_nocomp(tmp_path / "missing") is None
+
+        with patch("simbox.optimize.sys.platform", "darwin"):
+            assert detect_btrfs_nocomp(disk) is None
+
+        with (
+            patch("simbox.optimize.sys.platform", "linux"),
+            patch(
+                "simbox.optimize.fcntl.ioctl",
+                side_effect=OSError(errno.ENOTTY, "Inappropriate ioctl"),
+            ),
+        ):
+            assert detect_btrfs_nocomp(disk) is None
+
+    def test_set_btrfs_compression_none_validates_and_invokes_btrfs(self, tmp_path: Path) -> None:
+        disk = tmp_path / "disk.qcow2"
+        disk.write_bytes(b"data")
+        link = tmp_path / "link.qcow2"
+        link.symlink_to(disk)
+
+        with pytest.raises(VmError, match="symlink"):
+            set_btrfs_compression_none(link)
+        with pytest.raises(VmError, match="non-regular"):
+            set_btrfs_compression_none(tmp_path)
+        with pytest.raises(VmError, match="Invalid disk path"):
+            set_btrfs_compression_none(Path("bad\x00path"))
+
+        with (
+            patch("simbox.optimize.shutil.which", return_value=None),
+            pytest.raises(VmError, match="btrfs command not found"),
+        ):
+            set_btrfs_compression_none(disk)
+
+        fake_ok = subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+        with (
+            patch("simbox.optimize.shutil.which", return_value="/usr/bin/btrfs"),
+            patch("simbox.optimize.subprocess.run", return_value=fake_ok) as mock_run,
+        ):
+            assert set_btrfs_compression_none(disk) is True
+            argv = mock_run.call_args.args[0]
+            assert argv == [
+                "/usr/bin/btrfs",
+                "property",
+                "set",
+                "--",
+                str(disk),
+                "compression",
+                "none",
+            ]
+            assert mock_run.call_args.kwargs["env"]["LC_ALL"] == "C"
+
+    def test_has_external_disk_snapshots(self, tmp_path: Path) -> None:
+        vm_dir = tmp_path / "vm1"
+        vm_dir.mkdir()
+        assert has_external_disk_snapshots(vm_dir) is False
+
+        (vm_dir / "snapshots" / "snap1" / "disks").mkdir(parents=True)
+        assert has_external_disk_snapshots(vm_dir) is False
+
+        (vm_dir / "snapshots" / "snap1" / "disks" / "disk.img").write_bytes(b"reflink")
+        assert has_external_disk_snapshots(vm_dir) is True
+
+    def test_has_external_disk_snapshots_fails_closed_on_symlinks_and_permission_errors(
+        self, tmp_path: Path
+    ) -> None:
+        outside = tmp_path / "outside_dir"
+        outside.mkdir()
+
+        # 1. Symlinked snapshots/ directory fails closed
+        vm_sym_root = tmp_path / "vm_sym_root"
+        vm_sym_root.mkdir()
+        (vm_sym_root / "snapshots").symlink_to(outside)
+        assert has_external_disk_snapshots(vm_sym_root) is True
+
+        # 2. Symlinked <snap>/ directory fails closed
+        vm_sym_snap = tmp_path / "vm_sym_snap"
+        (vm_sym_snap / "snapshots").mkdir(parents=True)
+        (vm_sym_snap / "snapshots" / "s1").symlink_to(outside)
+        assert has_external_disk_snapshots(vm_sym_snap) is True
+
+        # 3. Symlinked <snap>/disks/ directory fails closed
+        vm_sym_disks = tmp_path / "vm_sym_disks"
+        (vm_sym_disks / "snapshots" / "s1").mkdir(parents=True)
+        (vm_sym_disks / "snapshots" / "s1" / "disks").symlink_to(outside)
+        assert has_external_disk_snapshots(vm_sym_disks) is True
+
+        # 4. PermissionError on lstat fails closed (while FileNotFoundError returns False)
+        vm_perm = tmp_path / "vm_perm"
+        vm_perm.mkdir()
+        with patch("simbox.optimize.os.lstat", side_effect=PermissionError("denied")):
+            assert has_external_disk_snapshots(vm_perm) is True
+
+        # 5. PermissionError on <snap>/disks lstat fails closed
+        vm_perm_disks = tmp_path / "vm_perm_disks"
+        (vm_perm_disks / "snapshots" / "s1" / "disks").mkdir(parents=True)
+        real_lstat = os.lstat
+
+        def deny_disks(p: os.PathLike[str] | str) -> os.stat_result:
+            if Path(p).name == "disks":
+                raise PermissionError("cannot stat disks")
+            return real_lstat(p)
+
+        with patch("simbox.optimize.os.lstat", side_effect=deny_disks):
+            assert has_external_disk_snapshots(vm_perm_disks) is True
+
+
+class TestTopologyPidAndPinning:
+    def test_discover_physical_core_cpus_splits_smt_siblings(self, tmp_path: Path) -> None:
+        _make_fake_sysfs_smt_8core(tmp_path)
+        primary, secondary = discover_physical_core_cpus(
+            allowed_cpus=set(range(16)),
+            sysfs_cpu_root=tmp_path,
+        )
+        assert primary == [0, 1, 2, 3, 4, 5, 6, 7]
+        assert secondary == [8, 9, 10, 11, 12, 13, 14, 15]
+
+    def test_discover_physical_core_cpus_falls_back_when_sysfs_missing(
+        self, tmp_path: Path
+    ) -> None:
+        primary, secondary = discover_physical_core_cpus(
+            allowed_cpus={3, 1, 0, 2},
+            sysfs_cpu_root=tmp_path / "missing",
+        )
+        assert primary == [0, 1, 2, 3]
+        assert secondary == []
+
+    def test_discover_physical_core_cpus_rejects_bool_cpu(self) -> None:
+        with pytest.raises(VmError, match="allowed_cpus"):
+            discover_physical_core_cpus(allowed_cpus={True})  # type: ignore[arg-type]
+
+    def test_resolve_live_vm_pid_verifies_cmdline_and_rejects_stale_or_symlink(
+        self, tmp_path: Path
+    ) -> None:
+        vm_dir = tmp_path / "vm"
+        vm_dir.mkdir()
+        proc_root = tmp_path / "proc"
+        pid_file = vm_dir / "qemu.pid"
+        pid_file.write_text("4242\n", encoding="utf-8")
+        _make_fake_proc(proc_root, 4242, pidfile=pid_file)
+
+        assert resolve_live_vm_pid(vm_dir, proc_root=proc_root) == 4242
+
+        # Zombie process is rejected
+        _make_fake_proc(proc_root, 4242, pidfile=pid_file, stat_state="Z")
+        assert resolve_live_vm_pid(vm_dir, proc_root=proc_root) is None
+
+        # Unrelated recycled PID (non-qemu or different pidfile) is rejected
+        _make_fake_proc(proc_root, 4242, exe="/usr/bin/python3", pidfile=pid_file)
+        assert resolve_live_vm_pid(vm_dir, proc_root=proc_root) is None
+
+        _make_fake_proc(proc_root, 4242, pidfile=tmp_path / "other" / "qemu.pid")
+        assert resolve_live_vm_pid(vm_dir, proc_root=proc_root) is None
+
+        # Symlinked qemu.pid is rejected
+        real_pid = tmp_path / "real.pid"
+        real_pid.write_text("4242\n", encoding="utf-8")
+        pid_file.unlink()
+        pid_file.symlink_to(real_pid)
+        _make_fake_proc(proc_root, 4242, pidfile=pid_file)
+        assert resolve_live_vm_pid(vm_dir, proc_root=proc_root) is None
+
+    def test_pin_vm_threads_pins_vcpus_1to1_and_helpers_to_remaining_cores(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path / "simbox")
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(tmp_path / "reims"))
+        mgr = VmManager(paths)
+        vm_dir = mgr.vm_dir("macos26")
+        vm_dir.mkdir(parents=True)
+        pid_file = vm_dir / "qemu.pid"
+        pid_file.write_text("5000\n", encoding="utf-8")
+
+        proc_root = tmp_path / "proc"
+        _make_fake_proc(
+            proc_root,
+            5000,
+            pidfile=pid_file,
+            task_tids=[5000, 5001, 5002, 5003, 5004, 5010, 5011, 5099],
+        )
+        sysfs_root = tmp_path / "sysfs"
+        _make_fake_sysfs_smt_8core(sysfs_root)
+
+        fake_qmp = MagicMock()
+        fake_qmp.__enter__.return_value = fake_qmp
+        fake_qmp.query_cpus.return_value = [
+            {"cpu-index": 2, "thread-id": 5003},
+            {"cpu-index": 0, "thread-id": 5001},
+            {"cpu-index": 3, "thread-id": 5004},
+            {"cpu-index": 1, "thread-id": 5002},
+        ]
+
+        affinity_calls: dict[int, set[int]] = {}
+
+        def fake_setaffinity(tid: int, cpus: set[int]) -> None:
+            if tid == 5099:
+                raise ProcessLookupError("exited worker thread")
+            affinity_calls[tid] = set(cpus)
+
+        with (
+            patch.object(mgr, "qmp_session", return_value=fake_qmp),
+            patch("simbox.optimize.os.sched_getaffinity", return_value=set(range(16))),
+            patch("simbox.optimize.os.sched_setaffinity", side_effect=fake_setaffinity),
+        ):
+            res = pin_vm_threads(mgr, "macos26", sysfs_cpu_root=sysfs_root, proc_root=proc_root)
+
+        assert isinstance(res, PinResult)
+        assert res.pid == 5000
+        assert res.vcpu_pin_map == {0: 0, 1: 1, 2: 2, 3: 3}
+        assert res.io_cpus == (4, 5, 6, 7)
+        assert res.other_threads_pinned == 3  # 5000, 5010, 5011 (5099 exited cleanly)
+        assert affinity_calls[5001] == {0}
+        assert affinity_calls[5002] == {1}
+        assert affinity_calls[5003] == {2}
+        assert affinity_calls[5004] == {3}
+        assert affinity_calls[5000] == {4, 5, 6, 7}
+        assert affinity_calls[5010] == {4, 5, 6, 7}
+        assert affinity_calls[5011] == {4, 5, 6, 7}
+        assert res.to_dict()["vcpu_pin_map"] == {0: 0, 1: 1, 2: 2, 3: 3}
+
+    def test_pin_vm_threads_raises_when_vm_stopped(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path / "simbox")
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(tmp_path / "reims"))
+        mgr = VmManager(paths)
+        mgr.vm_dir("macos26").mkdir(parents=True)
+
+        with pytest.raises(VmError, match="not running"):
+            pin_vm_threads(mgr, "macos26", proc_root=tmp_path / "proc")
+
+    def test_discover_physical_core_cpus_distinguishes_multi_die_cores(
+        self, tmp_path: Path
+    ) -> None:
+        # Multi-die CPU: package 0, die 0 core 0 (cpus 0, 2) and package 0, die 1 core 0 (cpus 1, 3)
+        for cpu_id, die_id in ((0, 0), (1, 1), (2, 0), (3, 1)):
+            topo = tmp_path / f"cpu{cpu_id}" / "topology"
+            topo.mkdir(parents=True)
+            (topo / "physical_package_id").write_text("0\n", encoding="utf-8")
+            (topo / "die_id").write_text(f"{die_id}\n", encoding="utf-8")
+            (topo / "core_id").write_text("0\n", encoding="utf-8")
+
+        primary, secondary = discover_physical_core_cpus(
+            allowed_cpus={0, 1, 2, 3},
+            sysfs_cpu_root=tmp_path,
+        )
+        assert primary == [0, 1]
+        assert secondary == [2, 3]
+
+    def test_arg_references_pidfile_is_anchored(self) -> None:
+        pid_strs = {"/vm/qemu.pid"}
+        assert _arg_references_pidfile("/vm/qemu.pid", pid_strs) is True
+        assert _arg_references_pidfile("-pidfile=/vm/qemu.pid", pid_strs) is True
+        assert _arg_references_pidfile("/vm/qemu.pid,opt=1", pid_strs) is True
+        assert _arg_references_pidfile("file=/vm/qemu.pid,opt=1", pid_strs) is True
+        assert _arg_references_pidfile("/other/prefix/vm/qemu.pid,opt=1", pid_strs) is False
+        assert _arg_references_pidfile("other=/prefix/vm/qemu.pid,opt=1", pid_strs) is False
+
+    def test_pin_vm_threads_toctou_unowned_tid_shared_tid_saturated_host_and_errors(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path / "simbox")
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(tmp_path / "reims"))
+        mgr = VmManager(paths)
+        vm_dir = mgr.vm_dir("macos26")
+        vm_dir.mkdir(parents=True)
+        pid_file = vm_dir / "qemu.pid"
+        pid_file.write_text("5000\n", encoding="utf-8")
+
+        proc_root = tmp_path / "proc"
+        _make_fake_proc(proc_root, 5000, pidfile=pid_file, task_tids=[5000, 5001, 5002, 5010])
+        sysfs_root = tmp_path / "sysfs"
+        _make_fake_sysfs_smt_8core(sysfs_root)
+
+        fake_qmp = MagicMock()
+        fake_qmp.__enter__.return_value = fake_qmp
+
+        # 1. TOCTOU: PID changes/exits after query_cpus -> raises VmError, no setaffinity called
+        fake_qmp.query_cpus.return_value = [{"cpu-index": 0, "thread-id": 5001}]
+        with (
+            patch("simbox.optimize.resolve_live_vm_pid", side_effect=[5000, None]),
+            patch.object(mgr, "qmp_session", return_value=fake_qmp),
+            patch("simbox.optimize.os.sched_setaffinity") as mock_aff,
+            pytest.raises(VmError, match="exited or changed"),
+        ):
+            pin_vm_threads(mgr, "macos26", sysfs_cpu_root=sysfs_root, proc_root=proc_root)
+        mock_aff.assert_not_called()
+
+        # 2. Unowned TID reported by QMP -> raises VmError, no setaffinity called
+        fake_qmp.query_cpus.return_value = [{"cpu-index": 0, "thread-id": 9999}]
+        with (
+            patch.object(mgr, "qmp_session", return_value=fake_qmp),
+            patch("simbox.optimize.os.sched_setaffinity") as mock_aff,
+            pytest.raises(VmError, match="does not belong to QEMU PID 5000"),
+        ):
+            pin_vm_threads(mgr, "macos26", sysfs_cpu_root=sysfs_root, proc_root=proc_root)
+        mock_aff.assert_not_called()
+
+        # 3. Shared TID across vCPUs reuses host CPU without clobbering, and reuses qmp param
+        fake_qmp.query_cpus.return_value = [
+            {"cpu-index": 0, "thread-id": 5001},
+            {"cpu-index": 1, "thread-id": 5001},
+            {"cpu-index": 2, "thread-id": 5002},
+        ]
+        aff_log: list[tuple[int, set[int]]] = []
+        with (
+            patch.object(mgr, "qmp_session") as mock_open_qmp,
+            patch("simbox.optimize.os.sched_getaffinity", return_value=set(range(16))),
+            patch(
+                "simbox.optimize.os.sched_setaffinity",
+                side_effect=lambda tid, cpus: aff_log.append((tid, set(cpus))),
+            ),
+        ):
+            res_shared = pin_vm_threads(
+                mgr, "macos26", sysfs_cpu_root=sysfs_root, proc_root=proc_root, qmp=fake_qmp
+            )
+        mock_open_qmp.assert_not_called()
+        assert res_shared.vcpu_pin_map == {0: 0, 1: 0, 2: 1}
+        assert [t for t, _ in aff_log if t in (5001, 5002)] == [5001, 5002]
+
+        # 4. 1-CPU host & saturated-core host fallbacks
+        fake_qmp.query_cpus.return_value = [
+            {"cpu-index": 0, "thread-id": 5001},
+            {"cpu-index": 1, "thread-id": 5002},
+        ]
+        with (
+            patch("simbox.optimize.os.sched_getaffinity", return_value={0}),
+            patch("simbox.optimize.os.sched_setaffinity"),
+        ):
+            res_1cpu = pin_vm_threads(
+                mgr, "macos26", sysfs_cpu_root=sysfs_root, proc_root=proc_root, qmp=fake_qmp
+            )
+        assert res_1cpu.vcpu_pin_map == {0: 0, 1: 0}
+        assert res_1cpu.io_cpus == (0,)
+
+        # Saturated 2-core (2 logical CPUs) host: all CPUs consumed by vCPUs -> io_cpus = all
+        with (
+            patch("simbox.optimize.os.sched_getaffinity", return_value={0, 1}),
+            patch("simbox.optimize.os.sched_setaffinity"),
+        ):
+            res_sat = pin_vm_threads(
+                mgr, "macos26", sysfs_cpu_root=sysfs_root, proc_root=proc_root, qmp=fake_qmp
+            )
+        assert res_sat.vcpu_pin_map == {0: 0, 1: 1}
+        assert res_sat.io_cpus == (0, 1)
+
+        # 5. AttributeError and OSError from sched_setaffinity translate cleanly to VmError
+        for exc_obj in (AttributeError("no sched_setaffinity"), PermissionError("EPERM")):
+            with (
+                patch("simbox.optimize.os.sched_getaffinity", return_value={0, 1, 2, 3}),
+                patch("simbox.optimize.os.sched_setaffinity", side_effect=exc_obj),
+                pytest.raises(VmError, match="Failed to pin guest vCPU"),
+            ):
+                pin_vm_threads(
+                    mgr, "macos26", sysfs_cpu_root=sysfs_root, proc_root=proc_root, qmp=fake_qmp
+                )
+
+
+class TestCpuFlagsAndVmTomlUpdate:
+    def test_read_host_cpuinfo_flags(self, tmp_path: Path) -> None:
+        cpuinfo = tmp_path / "cpuinfo"
+        cpuinfo.write_text(
+            "processor\t: 0\n"
+            "flags\t\t: fpu vme clflushopt fsrm rdpid xsavec xgetbv1 avx2\n"
+            "processor\t: 1\n"
+            "flags\t\t: ignored_second\n",
+            encoding="utf-8",
+        )
+        flags = read_host_cpuinfo_flags(cpuinfo)
+        assert {"clflushopt", "fsrm", "rdpid", "xsavec", "xgetbv1"}.issubset(flags)
+        assert "ignored_second" not in flags
+        assert read_host_cpuinfo_flags(tmp_path / "missing") == set()
+
+    def test_update_vm_toml_cpu_flags_appends_before_check_and_is_idempotent(
+        self, tmp_path: Path
+    ) -> None:
+        vm_dir = tmp_path / "vm"
+        vm_dir.mkdir()
+        toml_path = vm_dir / "vm.toml"
+        toml_path.write_text(_SAMPLE_Q35_TOML, encoding="utf-8")
+        toml_path.chmod(0o640)
+
+        req = [flag for _, flag in SAFE_X86_EXTRA_CPU_FLAGS]
+        changed, added = update_vm_toml_cpu_flags(vm_dir, req)
+        assert changed is True
+        assert added == ["+clflushopt", "+fsrm", "+rdpid", "+xsavec", "+xgetbv1"]
+
+        updated_text = toml_path.read_text(encoding="utf-8")
+        assert "# keep comment" in updated_text
+        assert (toml_path.stat().st_mode & 0o777) == 0o640
+
+        doc = tomllib.loads(updated_text)
+        assert doc["q35"]["cpu_flags"] == (
+            "+ssse3,+sse4.2,+popcnt,+avx,+aes,+xsave,+xsaveopt,"
+            "+clflushopt,+fsrm,+rdpid,+xsavec,+xgetbv1,check"
+        )
+        assert doc["q35"]["disk_controller"] == "nvme"
+
+        # Second call is a no-op
+        changed2, added2 = update_vm_toml_cpu_flags(vm_dir, req)
+        assert changed2 is False
+        assert added2 == []
+
+    def test_update_vm_toml_respects_existing_disabled_or_eq_flags_and_inserts_when_missing(
+        self, tmp_path: Path
+    ) -> None:
+        vm_dir = tmp_path / "vm"
+        vm_dir.mkdir()
+        (vm_dir / "vm.toml").write_text(
+            'name = "m"\nprofile = "q35-x86_64"\n[q35]\ncpu_flags = "-fsrm,rdpid=off,check"\n',
+            encoding="utf-8",
+        )
+        changed, added = update_vm_toml_cpu_flags(vm_dir, ["+fsrm", "+rdpid", "+clflushopt"])
+        assert changed is True
+        assert added == ["+clflushopt"]
+
+        # Missing cpu_flags key under [q35] seeds from DEFAULT_Q35_CPU_FLAGS (preserving check)
+        vm_dir2 = tmp_path / "vm2"
+        vm_dir2.mkdir()
+        (vm_dir2 / "vm.toml").write_text(
+            'name = "m2"\nprofile = "q35-x86_64"\n[q35]\ncpu_model = "Skylake"\n',
+            encoding="utf-8",
+        )
+        # Asking only for a flag already in DEFAULT_Q35_CPU_FLAGS is a no-op
+        assert update_vm_toml_cpu_flags(vm_dir2, ["+avx"]) == (False, [])
+
+        changed3, added3 = update_vm_toml_cpu_flags(vm_dir2, ["+clflushopt"])
+        assert changed3 is True
+        assert added3 == ["+clflushopt"]
+        doc2 = tomllib.loads((vm_dir2 / "vm.toml").read_text(encoding="utf-8"))
+        assert doc2["q35"]["cpu_flags"] == (
+            "+ssse3,+sse4.2,+popcnt,+avx,+aes,+xsave,+xsaveopt,+clflushopt,check"
+        )
+        assert DEFAULT_Q35_CPU_FLAGS.endswith(",check")
+
+        # Explicitly empty cpu_flags = "" stays minimal (does NOT seed DEFAULT_Q35_CPU_FLAGS)
+        vm_dir_empty = tmp_path / "vm_empty"
+        vm_dir_empty.mkdir()
+        (vm_dir_empty / "vm.toml").write_text(
+            'name = "me"\nprofile = "q35-x86_64"\n[q35]\ncpu_flags = ""\n',
+            encoding="utf-8",
+        )
+        changed_e, added_e = update_vm_toml_cpu_flags(vm_dir_empty, ["+clflushopt"])
+        assert changed_e is True
+        assert added_e == ["+clflushopt"]
+        doc_empty = tomllib.loads((vm_dir_empty / "vm.toml").read_text(encoding="utf-8"))
+        assert doc_empty["q35"]["cpu_flags"] == "+clflushopt"
+
+        # Non-q35 VM is a no-op
+        vm_dir3 = tmp_path / "vm3"
+        vm_dir3.mkdir()
+        (vm_dir3 / "vm.toml").write_text(_SAMPLE_VMAPPLE_TOML, encoding="utf-8")
+        assert update_vm_toml_cpu_flags(vm_dir3, ["+clflushopt"]) == (False, [])
+
+    def test_update_vm_toml_handles_multiline_strings_arrays_subtables_quoted_keys_and_validation(
+        self, tmp_path: Path
+    ) -> None:
+        # 1. Multi-line strings, nested arrays, [q35.subtable], quoted header & quoted key
+        vm_dir = tmp_path / "vm_complex"
+        vm_dir.mkdir()
+        complex_toml = (
+            'name = "complex"\n'
+            'profile = "q35-x86_64"\n'
+            'notes = """\n'
+            "[q35]\n"
+            'cpu_flags = "+fake_in_multiline_basic"\n'
+            '"""\n'
+            "literal_notes = '''\n"
+            "[q35]\n"
+            'cpu_flags = "+fake_in_multiline_literal"\n'
+            "'''\n"
+            "extra_args = [\n"
+            '  ["[q35]"],\n'
+            "  \"cpu_flags = '+fake_in_array'\",\n"
+            "]\n"
+            '["q35"]\n'
+            '"cpu_flags" = "+ssse3,check" # preserve\n'
+            "[q35.subtable]\n"
+            'cpu_flags = "+subtable_untouched"\n'
+        )
+        toml_path = vm_dir / "vm.toml"
+        toml_path.write_text(complex_toml, encoding="utf-8")
+        toml_path.chmod(0o600)
+
+        changed, added = update_vm_toml_cpu_flags(vm_dir, ["+fsrm"])
+        assert changed is True
+        assert added == ["+fsrm"]
+        updated = toml_path.read_text(encoding="utf-8")
+        assert (toml_path.stat().st_mode & 0o777) == 0o600
+        doc = tomllib.loads(updated)
+        assert doc["q35"]["cpu_flags"] == "+ssse3,+fsrm,check"
+        assert doc["q35"]["subtable"]["cpu_flags"] == "+subtable_untouched"
+        assert "+fake_in_multiline_basic" in doc["notes"]
+        assert "+fake_in_multiline_literal" in doc["literal_notes"]
+
+        # 2. Bare string / bytes extra_flags rejected
+        with pytest.raises(VmError, match="not a bare string or bytes"):
+            update_vm_toml_cpu_flags(vm_dir, "+fsrm")
+        with pytest.raises(VmError, match="not a bare string or bytes"):
+            update_vm_toml_cpu_flags(vm_dir, b"+fsrm")  # type: ignore[arg-type]
+
+        # 3. Malformed +fsrm=on rejected
+        with pytest.raises(VmError, match="Invalid QEMU CPU flag token"):
+            update_vm_toml_cpu_flags(vm_dir, ["+fsrm=on"])
+
+        # 4. Symlinked vm.toml rejected via O_NOFOLLOW
+        vm_sym = tmp_path / "vm_sym"
+        vm_sym.mkdir()
+        (vm_sym / "vm.toml").symlink_to(toml_path)
+        with pytest.raises(VmError, match="Failed to read or parse"):
+            update_vm_toml_cpu_flags(vm_sym, ["+rdpid"])
+
+
+class TestOptimizeVm:
+    def test_optimize_stopped_q35_vm_end_to_end(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path / "simbox")
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(tmp_path / "reims"))
+        mgr = VmManager(paths)
+        vm_dir = mgr.vm_dir("macos26")
+        vm_dir.mkdir(parents=True)
+        (vm_dir / "vm.toml").write_text(_SAMPLE_Q35_TOML, encoding="utf-8")
+        (vm_dir / "disk.qcow2").write_bytes(b"qcow2")
+
+        mounts = tmp_path / "mounts"
+        mounts.write_text(f"/dev/nvme0n1p2 {tmp_path.resolve()} btrfs rw 0 0\n", encoding="utf-8")
+        cpuinfo = tmp_path / "cpuinfo"
+        cpuinfo.write_text("flags : clflushopt fsrm rdpid xsavec xgetbv1\n", encoding="utf-8")
+
+        with (
+            patch("simbox.optimize.detect_btrfs_nocomp", return_value=False),
+            patch("simbox.optimize.set_btrfs_compression_none", return_value=True) as mock_nocomp,
+            patch.object(mgr, "set_vm_options", return_value="ok\n") as mock_set,
+        ):
+            report = optimize_vm(
+                mgr,
+                "macos26",
+                cpus=4,
+                memory_gb=8,
+                disk_controller="virtio",
+                mounts_path=mounts,
+                cpuinfo_path=cpuinfo,
+                proc_root=tmp_path / "proc",
+            )
+
+        assert report.ok is True
+        assert report.running is False
+        mock_nocomp.assert_called_once_with(vm_dir / "disk.qcow2")
+        mock_set.assert_called_once_with(
+            "macos26",
+            cpus=4,
+            memory_gb=8,
+            disk_controller="virtio",
+            log_level=OPTIMAL_REIMS_VGPU_LOG_LEVEL,
+            env_vars={"MESA_SHADER_CACHE_MAX_SIZE": RECOMMENDED_MESA_SHADER_CACHE_MAX_SIZE},
+        )
+        statuses = {s.name: s.status for s in report.steps}
+        assert statuses["btrfs_compression"] == "applied"
+        assert statuses["vm_settings"] == "applied"
+        assert statuses["cpuid_flags"] == "applied"
+        assert statuses["vcpu_pinning"] == "skipped"
+
+    def test_optimize_defrag_refuses_external_reflink_snapshots(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path / "simbox")
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(tmp_path / "reims"))
+        mgr = VmManager(paths)
+        vm_dir = mgr.vm_dir("macos27")
+        vm_dir.mkdir(parents=True)
+        (vm_dir / "vm.toml").write_text(_SAMPLE_VMAPPLE_TOML, encoding="utf-8")
+        (vm_dir / "disk.img").write_bytes(b"raw")
+        (vm_dir / "snapshots" / "clean" / "disks").mkdir(parents=True)
+        (vm_dir / "snapshots" / "clean" / "disks" / "disk.img").write_bytes(b"reflink")
+
+        mounts = tmp_path / "mounts"
+        mounts.write_text(f"/dev/nvme0n1p2 {tmp_path.resolve()} btrfs rw 0 0\n", encoding="utf-8")
+
+        with (
+            patch("simbox.optimize.detect_btrfs_nocomp", return_value=True),
+            pytest.raises(VmError, match="reflink snapshots"),
+        ):
+            optimize_vm(
+                mgr,
+                "macos27",
+                defrag=True,
+                mounts_path=mounts,
+                proc_root=tmp_path / "proc",
+            )
+
+    def test_optimize_defrag_checks_disk_space_and_runs_btrfs_defrag(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path / "simbox")
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(tmp_path / "reims"))
+        mgr = VmManager(paths)
+        vm_dir = mgr.vm_dir("macos27")
+        vm_dir.mkdir(parents=True)
+        (vm_dir / "vm.toml").write_text(_SAMPLE_VMAPPLE_TOML, encoding="utf-8")
+        disk = vm_dir / "disk.img"
+        disk.write_bytes(b"x" * 4096)
+
+        mounts = tmp_path / "mounts"
+        mounts.write_text(f"/dev/nvme0n1p2 {tmp_path.resolve()} btrfs rw 0 0\n", encoding="utf-8")
+
+        low_disk = type("Usage", (), {"total": 10 * 1024**3, "used": 0, "free": 100 * 1024**2})()
+        with (
+            patch("simbox.optimize.detect_btrfs_nocomp", return_value=True),
+            patch("simbox.optimize.shutil.disk_usage", return_value=low_disk),
+            pytest.raises(DiskSpaceError, match="Insufficient free disk space"),
+        ):
+            optimize_vm(
+                mgr,
+                "macos27",
+                defrag=True,
+                mounts_path=mounts,
+                proc_root=tmp_path / "proc",
+            )
+
+        ample_disk = type("Usage", (), {"total": 100 * 1024**3, "used": 0, "free": 50 * 1024**3})()
+        fake_ok = subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+        with (
+            patch("simbox.optimize.detect_btrfs_nocomp", return_value=True),
+            patch("simbox.optimize.shutil.disk_usage", return_value=ample_disk),
+            patch("simbox.optimize.shutil.which", return_value="/usr/bin/btrfs"),
+            patch("simbox.optimize.subprocess.run", return_value=fake_ok) as mock_run,
+            patch.object(mgr, "set_vm_options", return_value="ok\n"),
+        ):
+            report = optimize_vm(
+                mgr,
+                "macos27",
+                defrag=True,
+                mounts_path=mounts,
+                proc_root=tmp_path / "proc",
+            )
+        assert any(s.name == "btrfs_defrag" and s.status == "applied" for s in report.steps)
+        assert mock_run.call_args.args[0] == [
+            "/usr/bin/btrfs",
+            "filesystem",
+            "defragment",
+            "--",
+            str(disk),
+        ]
+
+    def test_optimize_running_vm_rejects_offline_flags_and_supports_live_pin_and_guest(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path / "simbox")
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(tmp_path / "reims"))
+        mgr = VmManager(paths)
+        vm_dir = mgr.vm_dir("macos26")
+        vm_dir.mkdir(parents=True)
+        (vm_dir / "vm.toml").write_text(_SAMPLE_Q35_TOML, encoding="utf-8")
+        (vm_dir / "disk.qcow2").write_bytes(b"qcow2")
+        pid_file = vm_dir / "qemu.pid"
+        pid_file.write_text("6000\n", encoding="utf-8")
+
+        proc_root = tmp_path / "proc"
+        _make_fake_proc(proc_root, 6000, pidfile=pid_file)
+        mounts = tmp_path / "mounts"
+        mounts.write_text(f"/dev/nvme0n1p2 {tmp_path.resolve()} ext4 rw 0 0\n", encoding="utf-8")
+
+        with pytest.raises(VmError, match="while VM 'macos26' is running"):
+            optimize_vm(mgr, "macos26", cpus=4, mounts_path=mounts, proc_root=proc_root)
+
+        with pytest.raises(VmError, match="--live-only"):
+            optimize_vm(
+                mgr,
+                "macos26",
+                cpus=4,
+                live_only=True,
+                mounts_path=mounts,
+                proc_root=proc_root,
+            )
+
+        fake_pin = PinResult(
+            vm_name="macos26",
+            pid=6000,
+            vcpu_pin_map={0: 0, 1: 1, 2: 2, 3: 3},
+            other_threads_pinned=5,
+            io_cpus=(4, 5, 6, 7),
+        )
+        ssh_cfg = SshConfig(host="127.0.0.1", port=2223, user="simbox")
+
+        with (
+            patch("simbox.optimize.pin_vm_threads", return_value=fake_pin),
+            patch(
+                "simbox.iphone.IphoneBridge.run_guest_script",
+                return_value="=== simbox macOS debloat summary ===\nApplied (10):\n",
+            ) as mock_guest,
+        ):
+            report = optimize_vm(
+                mgr,
+                "macos26",
+                live_only=True,
+                guest=True,
+                sim_tune=False,
+                ssh_config=ssh_cfg,
+                mounts_path=mounts,
+                proc_root=proc_root,
+            )
+
+        assert report.running is True
+        assert report.pin_result == fake_pin
+        statuses = {s.name: s.status for s in report.steps}
+        assert statuses["vm_settings"] == "skipped"
+        assert statuses["cpuid_flags"] == "skipped"
+        assert statuses["vcpu_pinning"] == "applied"
+        assert statuses["guest_optimize"] == "applied"
+        assert mock_guest.call_args.kwargs["args"] == ["--no-sim-tune"]
+        assert report.to_dict()["pin_result"]["pid"] == 6000
+
+    def test_optimize_rejects_disk_controller_on_arm64_and_guest_when_stopped(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path / "simbox")
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(tmp_path / "reims"))
+        mgr = VmManager(paths)
+        vm_dir = mgr.vm_dir("macos27")
+        vm_dir.mkdir(parents=True)
+        (vm_dir / "vm.toml").write_text(_SAMPLE_VMAPPLE_TOML, encoding="utf-8")
+
+        with pytest.raises(VmError, match="only supported for q35-x86_64"):
+            optimize_vm(mgr, "macos27", disk_controller="virtio", proc_root=tmp_path / "proc")
+
+        with pytest.raises(VmError, match="--guest optimization requires"):
+            optimize_vm(
+                mgr,
+                "macos27",
+                guest=True,
+                ssh_config=SshConfig(host="127.0.0.1", port=2222, user="simbox"),
+                proc_root=tmp_path / "proc",
+            )
+
+    def test_optimize_defrag_space_guard_compressed_and_sparse_and_path_containment_and_race(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path / "simbox")
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(tmp_path / "reims"))
+        mgr = VmManager(paths)
+        vm_dir = mgr.vm_dir("macos27")
+        vm_dir.mkdir(parents=True)
+        (vm_dir / "vm.toml").write_text(_SAMPLE_VMAPPLE_TOML, encoding="utf-8")
+        disk = vm_dir / "disk.img"
+        disk.write_bytes(b"raw")
+        mounts = tmp_path / "mounts"
+        mounts.write_text(f"/dev/nvme0n1p2 {tmp_path.resolve()} btrfs rw 0 0\n", encoding="utf-8")
+
+        gib = 1024**3
+        real_lstat = os.lstat
+
+        def _fake_stat(size_bytes: int, blocks_512: int) -> Any:
+            return type(
+                "FakeStat",
+                (),
+                {"st_mode": stat.S_IFREG | 0o644, "st_size": size_bytes, "st_blocks": blocks_512},
+            )()
+
+        # 1. Compressed full file (10 GiB allocated): needs 12 GiB free (11 GiB fails)
+        def lstat_10gib(p: os.PathLike[str] | str) -> Any:
+            if Path(p) == disk:
+                return _fake_stat(10 * gib, (10 * gib) // 512)
+            return real_lstat(p)
+
+        usage_11gib = type("Usage", (), {"total": 100 * gib, "used": 89 * gib, "free": 11 * gib})()
+        with (
+            patch("simbox.optimize.detect_btrfs_nocomp", return_value=True),
+            patch("simbox.optimize.os.lstat", side_effect=lstat_10gib),
+            patch("simbox.optimize.shutil.disk_usage", return_value=usage_11gib),
+            pytest.raises(DiskSpaceError, match=r"need at least 12\.0 GiB"),
+        ):
+            optimize_vm(mgr, "macos27", defrag=True, mounts_path=mounts, proc_root=tmp_path / "p")
+
+        # 2. Sparse file (100 GiB logical, 1 GiB allocated): needs 3 GiB free (3 GiB passes!)
+        def lstat_sparse(p: os.PathLike[str] | str) -> Any:
+            if Path(p) == disk:
+                return _fake_stat(100 * gib, gib // 512)
+            return real_lstat(p)
+
+        usage_3gib = type("Usage", (), {"total": 100 * gib, "used": 97 * gib, "free": 3 * gib})()
+        fake_ok = subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+        with (
+            patch("simbox.optimize.detect_btrfs_nocomp", return_value=True),
+            patch("simbox.optimize.os.lstat", side_effect=lstat_sparse),
+            patch("simbox.optimize.shutil.disk_usage", return_value=usage_3gib),
+            patch("simbox.optimize.shutil.which", return_value="/usr/bin/btrfs"),
+            patch("simbox.optimize.subprocess.run", return_value=fake_ok),
+            patch.object(mgr, "set_vm_options", return_value="ok\n"),
+        ):
+            rep_sparse = optimize_vm(
+                mgr, "macos27", defrag=True, mounts_path=mounts, proc_root=tmp_path / "p"
+            )
+        assert any(s.name == "btrfs_defrag" and s.status == "applied" for s in rep_sparse.steps)
+
+        # 3. Relative '..' in vm.toml disk path rejected
+        (vm_dir / "vm.toml").write_text(
+            'name = "macos27"\nprofile = "vmapple-arm64"\ndisk = "../outside.img"\n',
+            encoding="utf-8",
+        )
+        with pytest.raises(VmError, match=r"containing '\.\.'"):
+            optimize_vm(mgr, "macos27", mounts_path=mounts, proc_root=tmp_path / "p")
+
+        # 4. External absolute disk refused by --defrag
+        outside_disk = tmp_path / "outside.img"
+        outside_disk.write_bytes(b"ext")
+        (vm_dir / "vm.toml").write_text(
+            f'name = "macos27"\nprofile = "vmapple-arm64"\ndisk = "{outside_disk}"\n',
+            encoding="utf-8",
+        )
+        with (
+            patch("simbox.optimize.detect_btrfs_nocomp", return_value=True),
+            pytest.raises(VmError, match="outside VM directory"),
+        ):
+            optimize_vm(mgr, "macos27", defrag=True, mounts_path=mounts, proc_root=tmp_path / "p")
+
+        # 5. Pre-defrag running-VM re-check blocks defrag if VM started mid-run
+        (vm_dir / "vm.toml").write_text(_SAMPLE_VMAPPLE_TOML, encoding="utf-8")
+        with (
+            patch("simbox.optimize.detect_btrfs_nocomp", return_value=True),
+            patch("simbox.optimize.resolve_live_vm_pid", side_effect=[None, 7777]),
+            patch("simbox.optimize.subprocess.run") as mock_sub,
+            pytest.raises(VmError, match=r"Refusing to defragment .* is running"),
+        ):
+            optimize_vm(mgr, "macos27", defrag=True, mounts_path=mounts, proc_root=tmp_path / "p")
+        mock_sub.assert_not_called()
+
+    def test_optimize_edge_cases_absent_q35_already_optimal_detail_guest_flags_and_order(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path / "simbox")
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(tmp_path / "reims"))
+        mgr = VmManager(paths)
+        vm_dir = mgr.vm_dir("q35nohdr")
+        vm_dir.mkdir(parents=True)
+        (vm_dir / "vm.toml").write_text(
+            'name = "q35nohdr"\nprofile = "q35-x86_64"\n'
+            f'[logs]\nlevel = "{OPTIMAL_REIMS_VGPU_LOG_LEVEL}"\n'
+            "[extra_env]\n"
+            f'MESA_SHADER_CACHE_MAX_SIZE = "{RECOMMENDED_MESA_SHADER_CACHE_MAX_SIZE}"\n',
+            encoding="utf-8",
+        )
+        mounts = tmp_path / "mounts"
+        mounts.write_text(f"/dev/nvme0n1p2 {tmp_path.resolve()} ext4 rw 0 0\n", encoding="utf-8")
+        cpuinfo = tmp_path / "cpuinfo"
+        cpuinfo.write_text("flags : clflushopt\n", encoding="utf-8")
+
+        # 1. Absent [q35] table reports cpuid_flags as "skipped" (not "already_optimal"),
+        # and --keep-log-level reports only shader cache in already_optimal detail.
+        rep1 = optimize_vm(
+            mgr,
+            "q35nohdr",
+            tune_log_level=False,
+            shader_cache=True,
+            mounts_path=mounts,
+            cpuinfo_path=cpuinfo,
+            proc_root=tmp_path / "p",
+        )
+        steps1 = {s.name: s for s in rep1.steps}
+        assert steps1["cpuid_flags"].status == "skipped"
+        assert "No [q35] table" in steps1["cpuid_flags"].detail
+        assert steps1["vm_settings"].status == "already_optimal"
+        assert steps1["vm_settings"].detail == "Shader cache environment already optimal"
+
+        # 2. --no-shader-cache reports only log level in already_optimal detail.
+        rep2 = optimize_vm(
+            mgr,
+            "q35nohdr",
+            tune_log_level=True,
+            shader_cache=False,
+            mounts_path=mounts,
+            cpuinfo_path=cpuinfo,
+            proc_root=tmp_path / "p",
+        )
+        steps2 = {s.name: s for s in rep2.steps}
+        assert steps2["vm_settings"].detail == "Log level already optimal"
+
+        # 3. Reject minimal_ui / sim_tune=False when guest=False
+        with pytest.raises(VmError, match="--minimal-ui can only be used with --guest"):
+            optimize_vm(mgr, "q35nohdr", minimal_ui=True, proc_root=tmp_path / "p")
+        with pytest.raises(VmError, match="--no-sim-tune can only be used with --guest"):
+            optimize_vm(mgr, "q35nohdr", sim_tune=False, proc_root=tmp_path / "p")
+
+        # 4. Huge ints rejected cleanly without ValueError
+        with pytest.raises(VmError, match="cpus must be an integer between 1 and"):
+            optimize_vm(mgr, "q35nohdr", cpus=10**5000, proc_root=tmp_path / "p")
+        with pytest.raises(VmError, match="memory_gb must be an integer between 1 and"):
+            optimize_vm(mgr, "q35nohdr", memory_gb=10**5000, proc_root=tmp_path / "p")
+
+        # 5. --disk-controller profile check runs BEFORE running-VM check
+        arm_dir = mgr.vm_dir("armrun")
+        arm_dir.mkdir(parents=True)
+        (arm_dir / "vm.toml").write_text(_SAMPLE_VMAPPLE_TOML, encoding="utf-8")
+        with (
+            patch("simbox.optimize.resolve_live_vm_pid", return_value=4242),
+            pytest.raises(VmError, match="only supported for q35-x86_64"),
+        ):
+            optimize_vm(mgr, "armrun", disk_controller="virtio", proc_root=tmp_path / "p")
+
+        # 6. vm_dir.resolve() OSError translates cleanly into VmError
+        real_resolve = Path.resolve
+
+        def fail_vm_dir_resolve(self: Path, strict: bool = False) -> Path:
+            if self == arm_dir:
+                raise OSError("ELOOP resolving vm_dir")
+            return real_resolve(self, strict=strict)
+
+        with (
+            patch.object(Path, "resolve", fail_vm_dir_resolve),
+            pytest.raises(VmError, match="Cannot resolve VM directory"),
+        ):
+            optimize_vm(mgr, "armrun", proc_root=tmp_path / "p")
+
+    def test_optimize_preserves_unstripped_disk_filename_and_vm_lifecycle_lock_guards_defrag(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path / "simbox")
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(tmp_path / "reims"))
+        mgr = VmManager(paths)
+        vm_dir = mgr.vm_dir("spacedisk")
+        vm_dir.mkdir(parents=True)
+
+        # 1. Exact configured disk filename with trailing space is preserved (never stripped)
+        spaced_disk = vm_dir / "guest.img "
+        stripped_disk = vm_dir / "guest.img"
+        spaced_disk.write_bytes(b"real-disk")
+        stripped_disk.write_bytes(b"other-file")
+        (vm_dir / "vm.toml").write_text(
+            'name = "spacedisk"\nprofile = "vmapple-arm64"\ndisk = "guest.img "\n'
+            f'[logs]\nlevel = "{OPTIMAL_REIMS_VGPU_LOG_LEVEL}"\n'
+            "[extra_env]\n"
+            f'MESA_SHADER_CACHE_MAX_SIZE = "{RECOMMENDED_MESA_SHADER_CACHE_MAX_SIZE}"\n',
+            encoding="utf-8",
+        )
+        mounts = tmp_path / "mounts"
+        mounts.write_text(f"/dev/nvme0n1p2 {tmp_path.resolve()} btrfs rw 0 0\n", encoding="utf-8")
+
+        with (
+            patch("simbox.optimize.detect_btrfs_nocomp", return_value=False) as mock_detect,
+            patch("simbox.optimize.set_btrfs_compression_none", return_value=True) as mock_nocomp,
+        ):
+            rep = optimize_vm(mgr, "spacedisk", mounts_path=mounts, proc_root=tmp_path / "p")
+        assert rep.ok is True
+        mock_detect.assert_called_once_with(spaced_disk)
+        mock_nocomp.assert_called_once_with(spaced_disk)
+
+        # 2. Active vm_lifecycle_lock blocks concurrent --defrag immediately
+        with (
+            vm_lifecycle_lock(vm_dir, action="start VM 'spacedisk'"),
+            patch("simbox.optimize.detect_btrfs_nocomp", return_value=True),
+            patch("simbox.optimize.subprocess.run") as mock_sub,
+            pytest.raises(VmError, match="another VM lifecycle operation"),
+        ):
+            optimize_vm(
+                mgr,
+                "spacedisk",
+                defrag=True,
+                mounts_path=mounts,
+                proc_root=tmp_path / "p",
+            )
+        mock_sub.assert_not_called()
+
+        # 3. Symlinked .simbox-vm.lock is rejected via O_NOFOLLOW
+        lock_file = vm_dir / ".simbox-vm.lock"
+        lock_file.unlink()
+        target = tmp_path / "outside.lock"
+        target.write_text("", encoding="utf-8")
+        lock_file.symlink_to(target)
+        with (
+            pytest.raises(VmError, match="Failed to acquire VM lifecycle lock"),
+            vm_lifecycle_lock(vm_dir, action="defragment VM 'spacedisk'"),
+        ):
+            pass
+        lock_file.unlink()
+
+        # 4. Lock mode is 0600 on creation
+        with vm_lifecycle_lock(vm_dir, action="test"):
+            assert (lock_file.stat().st_mode & 0o777) == 0o600

@@ -36,8 +36,16 @@ def _isolate_host_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iter
         monkeypatch.delenv("SIMBOX_HOME", raising=False)
         monkeypatch.delenv("REIMS_CTL_DATA_DIR", raising=False)
         monkeypatch.delenv("REIMS_CTL_CONFIG_DIR", raising=False)
+        monkeypatch.setenv("SIMBOX_SSHD_ETC_DIR", str(tmp_path / "_isolated_etc_ssh"))
+        monkeypatch.setenv("SIMBOX_GUEST_STATE_DIR", str(tmp_path / "_isolated_guest_state"))
         monkeypatch.setattr("simbox.paths._OPT_REIMS_DIR", fake_opt)
         monkeypatch.setattr("simbox.paths.shutil.which", lambda _name: None)
         monkeypatch.setattr("simbox.engine._SPICE_LIB_CANDIDATES", ())
         monkeypatch.setattr("simbox.engine._LDCONFIG_FALLBACK_PATHS", ())
+        fake_sys = tmp_path / "_isolated_sys"
+        monkeypatch.setattr("simbox.doctor._SYS_MGLRU_MIN_TTL_MS", fake_sys / "mglru_min_ttl_ms")
+        monkeypatch.setattr("simbox.doctor._SYS_THP_ENABLED", fake_sys / "thp_enabled")
+        monkeypatch.setattr("simbox.doctor._SYS_THP_SHMEM_ENABLED", fake_sys / "thp_shmem_enabled")
+        monkeypatch.setattr("simbox.doctor._SYS_KVM_HALT_POLL_NS", fake_sys / "kvm_halt_poll_ns")
+        monkeypatch.setattr("simbox.doctor._SYS_KVM_AMD_AVIC", fake_sys / "kvm_amd_avic")
         yield

@@ -182,7 +182,7 @@ def discover_qmp_socket(
                 config_dir=cfg_override,
                 data_dir=data_override,
             )
-        except (OSError, tomllib.TOMLDecodeError, ValueError) as exc:
+        except (OSError, tomllib.TOMLDecodeError, ValueError, RuntimeError) as exc:
             raise QmpError(f"Failed to resolve VM directory for {clean_name!r}: {exc}") from exc
 
     if not resolved_vm_dir.is_dir():
@@ -449,6 +449,45 @@ class QmpClient:
         if not isinstance(result, dict):
             raise QmpError(f"Unexpected query-status response: {result!r}")
         return result
+
+    def query_cpus(self) -> list[dict[str, Any]]:
+        """Query QEMU guest vCPU entries via QMP `query-cpus-fast`."""
+        result = self.execute("query-cpus-fast")
+        if not isinstance(result, list):
+            raise QmpError(f"Unexpected query-cpus-fast response: {result!r}")
+
+        validated: list[dict[str, Any]] = []
+        seen_indices: set[int] = set()
+        for idx, entry in enumerate(result):
+            if not isinstance(entry, dict):
+                raise QmpError(
+                    f"Malformed query-cpus-fast entry at index {idx}: "
+                    f"expected object, got {type(entry).__name__}"
+                )
+            if "cpu-index" not in entry:
+                raise QmpError(
+                    f"Malformed query-cpus-fast entry at index {idx}: missing 'cpu-index'"
+                )
+            cpu_index = entry["cpu-index"]
+            if isinstance(cpu_index, bool) or not isinstance(cpu_index, int) or cpu_index < 0:
+                raise QmpError(
+                    f"Malformed query-cpus-fast entry at index {idx}: "
+                    f"'cpu-index' must be an integer >= 0, got {cpu_index!r}"
+                )
+            if cpu_index in seen_indices:
+                raise QmpError(
+                    f"Malformed query-cpus-fast response: duplicate 'cpu-index' {cpu_index}"
+                )
+            seen_indices.add(cpu_index)
+            if "thread-id" in entry:
+                thread_id = entry["thread-id"]
+                if isinstance(thread_id, bool) or not isinstance(thread_id, int) or thread_id < 1:
+                    raise QmpError(
+                        f"Malformed query-cpus-fast entry at index {idx}: "
+                        f"'thread-id' must be an integer >= 1, got {thread_id!r}"
+                    )
+            validated.append(dict(entry))
+        return validated
 
     def pause(self) -> None:
         """Pause guest vCPU execution via QMP `stop` (drops VM to 0% host CPU)."""

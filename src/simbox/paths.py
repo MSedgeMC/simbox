@@ -96,13 +96,11 @@ def lookup_reims_vm_dir(
         raw_vms = doc.get("vm", [])
         if isinstance(raw_vms, list):
             for entry in raw_vms:
-                if (
-                    isinstance(entry, dict)
-                    and entry.get("name") == vm_name
-                    and isinstance(entry.get("dir"), str)
-                    and entry["dir"].strip()
-                ):
-                    return Path(entry["dir"].strip()).expanduser()
+                if not isinstance(entry, dict) or entry.get("name") != vm_name:
+                    continue
+                raw_dir = entry.get("dir")
+                if isinstance(raw_dir, str) and bool(raw_dir.strip()):
+                    return Path(raw_dir).expanduser()
 
     data_root = Path(data_dir).expanduser() if data_dir is not None else reims_data_dir()
     return data_root / "vms" / vm_name

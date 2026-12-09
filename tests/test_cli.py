@@ -740,3 +740,282 @@ class TestMilestone3CliCommands:
         assert payload["ok"] is False
         assert payload.get("type") in ("DriverError", "IphoneBridgeError")
         assert "steps" not in payload
+
+    def test_wave2_vm_standby_wake_pin_optimize_start_pin_and_debloat(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        from simbox.optimize import OptimizeReport, OptimizeStep, PinResult
+        from simbox.vm import VmWakeResult
+
+        reims_data = tmp_path / "reims"
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(reims_data))
+        vm_dir = reims_data / "vms" / "reims-unreg"
+        vm_dir.mkdir(parents=True)
+        (vm_dir / "vm.toml").write_text("[network]\nssh_port = 2299\n", encoding="utf-8")
+
+        # 1. _build_ssh_config falls back to vm.toml ssh_port when VM is not in state.json
+        assert main(["iphone", "ssh-config", "reims-unreg"]) == 0
+        ssh_stanza = capsys.readouterr().out
+        assert "Port 2299" in ssh_stanza
+
+        # 2. vm standby
+        with patch(
+            "simbox.cli.VmManager.standby_vm",
+            return_value={
+                "vm_name": "macos26",
+                "status": "paused",
+                "running": False,
+                "elapsed_ms": 4.2,
+            },
+        ) as mock_standby:
+            assert main(["vm", "standby", "macos26", "--json"]) == 0
+            data = json.loads(capsys.readouterr().out)
+            assert data["ok"] is True
+            assert data["status"] == "paused"
+            mock_standby.assert_called_once_with("macos26")
+
+        # 3. vm wake (default headless=True, --windowed sets headless=False, --pin, --wait-ssh)
+        fake_wake = VmWakeResult(
+            vm_name="macos26",
+            action="resumed",
+            status={"running": True, "status": "running"},
+            elapsed_ms=12.5,
+            ssh_ready_ms=80.0,
+            pinned=True,
+            pin_result={"pid": 42},
+        )
+        with patch("simbox.cli.VmManager.wake_vm", return_value=fake_wake) as mock_wake:
+            assert (
+                main(
+                    [
+                        "vm",
+                        "wake",
+                        "macos26",
+                        "--wait-ssh",
+                        "--pin",
+                        "--timeout",
+                        "45",
+                        "--json",
+                    ]
+                )
+                == 0
+            )
+            wake_json = json.loads(capsys.readouterr().out)
+            assert wake_json["ok"] is True
+            assert wake_json["action"] == "resumed"
+            assert mock_wake.call_args.kwargs["headless"] is True
+            assert mock_wake.call_args.kwargs["wait_ssh"] is True
+            assert mock_wake.call_args.kwargs["pin"] is True
+            assert mock_wake.call_args.kwargs["timeout"] == 45.0
+
+            assert main(["vm", "wake", "macos26", "--windowed"]) == 0
+            assert "Woke VM 'macos26'" in capsys.readouterr().out
+            assert mock_wake.call_args.kwargs["headless"] is False
+
+        # 4. vm pin
+        fake_pin = PinResult("macos26", 4242, {0: 0, 1: 1}, 3, (4, 5))
+        with patch("simbox.cli.pin_vm_threads", return_value=fake_pin) as mock_pin:
+            assert main(["vm", "pin", "macos26", "--json"]) == 0
+            pin_json = json.loads(capsys.readouterr().out)
+            assert pin_json["ok"] is True
+            assert pin_json["pid"] == 4242
+            mock_pin.assert_called_once()
+
+            assert main(["vm", "pin", "macos26"]) == 0
+            assert "Pinned VM 'macos26'" in capsys.readouterr().out
+
+        # 5. vm start --pin
+        with patch("simbox.cli.VmManager.start_vm", return_value="started\n") as mock_start:
+            assert main(["vm", "start", "macos26", "--headless", "--pin"]) == 0
+            capsys.readouterr()
+            mock_start.assert_called_once_with("macos26", headless=True, pin=True)
+
+        # 6. vm optimize
+        fake_opt = OptimizeReport(
+            vm_name="macos26",
+            vm_dir=vm_dir,
+            profile="q35-x86_64",
+            running=False,
+            steps=(OptimizeStep("btrfs_compression", "applied", "compression=none"),),
+        )
+        with patch("simbox.cli.optimize_vm", return_value=fake_opt) as mock_opt:
+            assert (
+                main(
+                    [
+                        "vm",
+                        "optimize",
+                        "macos26",
+                        "--cpus",
+                        "4",
+                        "--memory",
+                        "8",
+                        "--disk-controller",
+                        "virtio",
+                        "--no-pin",
+                        "--no-cpuid",
+                        "--keep-log-level",
+                        "--no-shader-cache",
+                        "--json",
+                    ]
+                )
+                == 0
+            )
+            opt_json = json.loads(capsys.readouterr().out)
+            assert opt_json["ok"] is True
+            kw = mock_opt.call_args.kwargs
+            assert kw["cpus"] == 4
+            assert kw["memory_gb"] == 8
+            assert kw["disk_controller"] == "virtio"
+            assert kw["pin"] is False
+            assert kw["cpuid"] is False
+            assert kw["tune_log_level"] is False
+            assert kw["shader_cache"] is False
+
+            assert main(["vm", "optimize", "macos26"]) == 0
+            assert "Optimization Report for VM 'macos26'" in capsys.readouterr().out
+
+        # 7. vm debloat --no-sim-tune and --sim-udid validation & passthrough
+        with patch("simbox.cli.IphoneBridge.run_guest_script", return_value="ok\n") as mock_script:
+            assert (
+                main(
+                    [
+                        "vm",
+                        "debloat",
+                        "macos26",
+                        "--no-sim-tune",
+                        "--sim-udid",
+                        "AABBCCDD-1111-2222-3333-444455556666",
+                    ]
+                )
+                == 0
+            )
+            capsys.readouterr()
+            assert mock_script.call_args.kwargs["args"] == [
+                "--no-sim-tune",
+                "--sim-udid",
+                "AABBCCDD-1111-2222-3333-444455556666",
+            ]
+
+            assert main(["vm", "debloat", "macos26", "--restore-ui"]) == 0
+            capsys.readouterr()
+            assert mock_script.call_args.kwargs["args"] == ["--restore-ui"]
+
+        assert main(["vm", "debloat", "macos26", "--minimal-ui", "--restore-ui"]) == 1
+        assert "Cannot combine --minimal-ui with --restore-ui" in capsys.readouterr().err
+
+        assert main(["vm", "debloat", "macos26", "--sim-udid=-bad"]) == 1
+        assert "Invalid --sim-udid" in capsys.readouterr().err
+        assert main(["vm", "debloat", "macos26", "--sim-udid", ""]) == 1
+        assert "Invalid --sim-udid" in capsys.readouterr().err
+        assert main(["vm", "debloat", "macos26", "--sim-udid", "bad;cmd"]) == 1
+        assert "Invalid --sim-udid" in capsys.readouterr().err
+        assert main(["vm", "debloat", "macos26", "--sim-udid", "AABBCCDD"]) == 1
+        assert "Invalid --sim-udid" in capsys.readouterr().err
+
+    def test_wave2_cli_flag_conflicts_json_errors_and_corrupt_vm_toml_fallback(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        # 1. --headless + --windowed on vm wake emits JSON error envelope under --json
+        assert main(["vm", "wake", "macos26", "--headless", "--windowed", "--json"]) == 1
+        wake_conflict = json.loads(capsys.readouterr().out)
+        assert wake_conflict["ok"] is False
+        assert wake_conflict["type"] == "VmError"
+        assert "--headless" in wake_conflict["error"]
+
+        # 2. vm wake rejects --user/--port/--identity when --wait-ssh is omitted
+        for ssh_flag in (["--user", "alice"], ["--port", "2299"], ["--identity", "/tmp/k"]):
+            assert main(["vm", "wake", "macos26", *ssh_flag, "--json"]) == 1
+            err_payload = json.loads(capsys.readouterr().out)
+            assert err_payload["ok"] is False
+            assert err_payload["type"] == "VmError"
+            assert "--wait-ssh" in err_payload["error"]
+
+        # 3. vm optimize rejects guest/SSH flags when --guest is omitted
+        for guest_flag in (
+            ["--minimal-ui"],
+            ["--no-sim-tune"],
+            ["--user", "alice"],
+            ["--port", "2299"],
+            ["--identity", "/tmp/k"],
+        ):
+            assert main(["vm", "optimize", "macos26", *guest_flag, "--json"]) == 1
+            err_payload = json.loads(capsys.readouterr().out)
+            assert err_payload["ok"] is False
+            assert err_payload["type"] == "VmError"
+            assert "--guest" in err_payload["error"]
+
+        # 4. Corrupted vm.toml falls back cleanly to default port 2222 without double state read
+        reims_data = tmp_path / "reims_corrupt"
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(reims_data))
+        bad_vm_dir = reims_data / "vms" / "broken-vm"
+        bad_vm_dir.mkdir(parents=True)
+        (bad_vm_dir / "vm.toml").write_bytes(b"\xff\xfenot-valid-toml")
+        with patch("simbox.cli.get_vm_record", return_value=None) as mock_rec:
+            assert main(["iphone", "ssh-config", "broken-vm"]) == 0
+        stanza = capsys.readouterr().out
+        assert "Port 2222" in stanza
+        mock_rec.assert_called_once()
+
+        # 5. Unregistered VM with network.enabled = false rejects implicit SSH port resolution
+        #    (even when ssh_port is retained in vm.toml), while explicit --port still succeeds.
+        no_net_dir = reims_data / "vms" / "offline-vm"
+        no_net_dir.mkdir(parents=True)
+        (no_net_dir / "vm.toml").write_text(
+            "[network]\nenabled = false\nssh_port = 2299\n",
+            encoding="utf-8",
+        )
+        assert main(["iphone", "ssh-config", "offline-vm"]) == 1
+        err_out = capsys.readouterr().err
+        assert "networking disabled" in err_out
+        assert "--port" in err_out
+
+        assert main(["iphone", "status", "offline-vm", "--json"]) == 1
+        err_json = json.loads(capsys.readouterr().out)
+        assert err_json["ok"] is False
+        assert err_json["type"] == "SshError"
+        assert "networking disabled" in err_json["error"]
+
+        assert main(["iphone", "ssh-config", "offline-vm", "--port", "2255"]) == 0
+        explicit_stanza = capsys.readouterr().out
+        assert "Port 2255" in explicit_stanza
+
+        # 6. Registered VM with network.enabled = false in vm.toml ALSO rejects implicit SSH
+        #    resolution (never silently falls back to stale state.json ssh_port), while explicit
+        #    --port still succeeds.
+        from simbox.paths import SimboxPaths
+        from simbox.vm import VmRecord, register_vm
+
+        register_vm(
+            SimboxPaths(),
+            VmRecord(
+                name="offline-reg",
+                profile="macos26-x64",
+                arch="x86_64",
+                ssh_port=2222,
+            ),
+        )
+        no_net_reg_dir = reims_data / "vms" / "offline-reg"
+        no_net_reg_dir.mkdir(parents=True)
+        (no_net_reg_dir / "vm.toml").write_text(
+            "[network]\nenabled = false\nssh_port = 2222\n",
+            encoding="utf-8",
+        )
+        assert main(["iphone", "ssh-config", "offline-reg"]) == 1
+        reg_err = capsys.readouterr().err
+        assert "networking disabled" in reg_err
+        assert "--port" in reg_err
+
+        assert main(["iphone", "status", "offline-reg", "--json"]) == 1
+        reg_err_json = json.loads(capsys.readouterr().out)
+        assert reg_err_json["ok"] is False
+        assert reg_err_json["type"] == "SshError"
+        assert "networking disabled" in reg_err_json["error"]
+
+        assert main(["iphone", "ssh-config", "offline-reg", "--port", "2266"]) == 0
+        assert "Port 2266" in capsys.readouterr().out

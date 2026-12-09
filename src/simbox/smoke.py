@@ -30,6 +30,8 @@ _MAX_INFO_PLIST_BYTES = 1024 * 1024  # 1 MiB cap for app Info.plist
 _DEFAULT_SMOKE_URL = "https://example.com"
 _DEFAULT_SETTLE_SECONDS = 2.0
 _MAX_SETTLE_SECONDS = 60.0
+_BLANK_FRAME_RETRIES = 2
+_BLANK_FRAME_RETRY_DELAY = 1.5
 
 
 def _has_control_chars(value: str) -> bool:
@@ -1048,36 +1050,61 @@ def run_iphone_smoke_test(
             current_step = "settle"
             _sleep(clean_settle)
 
-        current_step = "screenshot"
         raw_capture_dir = final_out.parent if final_out is not None else SimboxPaths().logs_dir
         raw_capture_dir.mkdir(parents=True, exist_ok=True)
         capture_dir = raw_capture_dir.resolve()
         tmp_prefix = ".simbox-smoke-" if final_out is not None else f"smoke-{clean_vm}-"
-        fd, tmp_name = tempfile.mkstemp(prefix=tmp_prefix, suffix=".png", dir=str(capture_dir))
-        os.close(fd)
-        captured_tmp = Path(tmp_name)
 
-        captured_actual = bridge.screenshot(selected.udid, captured_tmp)
-        try:
-            screenshot_bytes = int(captured_actual.stat().st_size)
-        except OSError:
-            screenshot_bytes = 0
-        steps.append(
-            {
-                "step": "screenshot",
-                "ok": True,
-                "detail": f"Captured {screenshot_bytes} bytes",
-            }
-        )
+        max_capture_attempts = (1 + _BLANK_FRAME_RETRIES) if clean_settle > 0.0 else 1
+        png_meta: dict[str, Any] = {}
+        capture_attempt = 0
 
-        current_step = "verify_png"
-        non_blank, png_meta = is_png_non_blank(captured_actual)
-        if not non_blank:
+        for attempt in range(1, max_capture_attempts + 1):
+            capture_attempt = attempt
+            current_step = "screenshot"
+            fd, tmp_name = tempfile.mkstemp(prefix=tmp_prefix, suffix=".png", dir=str(capture_dir))
+            os.close(fd)
+            captured_tmp = Path(tmp_name)
+
+            captured_actual = bridge.screenshot(selected.udid, captured_tmp)
+            try:
+                screenshot_bytes = int(captured_actual.stat().st_size)
+            except OSError:
+                screenshot_bytes = 0
+
+            current_step = "verify_png"
+            non_blank, png_meta = is_png_non_blank(captured_actual)
+            if non_blank:
+                break
+
             reason = str(png_meta.get("reason", "blank_frame"))
+            if reason == "blank_uniform_frame" and attempt < max_capture_attempts:
+                _cleanup_unverified_capture()
+                _sleep(_BLANK_FRAME_RETRY_DELAY)
+                continue
+
+            attempt_note = f" (attempt {attempt})" if attempt > 1 else ""
+            steps.append(
+                {
+                    "step": "screenshot",
+                    "ok": True,
+                    "detail": f"Captured {screenshot_bytes} bytes{attempt_note}",
+                }
+            )
             return _fail(
                 "verify_png",
                 f"Simulator screenshot failed non-blank validation ({reason})",
             )
+
+        assert captured_actual is not None and captured_tmp is not None
+        attempt_note = f" (attempt {capture_attempt})" if capture_attempt > 1 else ""
+        steps.append(
+            {
+                "step": "screenshot",
+                "ok": True,
+                "detail": f"Captured {screenshot_bytes} bytes{attempt_note}",
+            }
+        )
 
         if final_out is not None:
             os.replace(captured_actual, final_out)

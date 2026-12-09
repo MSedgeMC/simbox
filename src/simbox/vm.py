@@ -4,19 +4,32 @@ import contextlib
 import fcntl
 import json
 import logging
+import math
 import os
 import re
 import shutil
 import subprocess
+import time
 import tomllib
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from simbox.errors import DiskSpaceError, VmError
+from simbox.errors import DiskSpaceError, QmpError, VmError
+from simbox.optimize import (
+    _MAX_TOML_BYTES,
+    MAX_VM_CPUS,
+    MAX_VM_MEMORY_GB,
+    VALID_DISK_CONTROLLERS,
+    PinResult,
+    _read_bounded_regular_bytes,
+    pin_vm_threads,
+    resolve_live_vm_pid,
+    vm_lifecycle_lock,
+)
 from simbox.paths import (
     SimboxPaths,
     atomic_write_json,
@@ -29,12 +42,16 @@ from simbox.paths import (
 from simbox.profiles import Architecture, VmProfile, get_profile, validate_profile_ports
 from simbox.qmp import DEFAULT_QMP_TIMEOUT, QmpClient, discover_qmp_socket
 
+if TYPE_CHECKING:
+    from simbox.iphone import SshConfig
+
 logger = logging.getLogger(__name__)
 
 _VM_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 _SNAPSHOT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._ -]{0,63}\Z")
 _RESOLUTION_RE = re.compile(r"^[1-9]\d{2,4}x[1-9]\d{2,4}\Z")
 _SSH_USER_RE = re.compile(r"^[a-z_][a-z0-9_.-]{0,63}\Z")
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\Z")
 
 _SNAPSHOT_HEADER_RE = re.compile(r"^name\s{2,}taken\s{2,}space\Z")
 _SNAPSHOT_EMPTY_RE = re.compile(r"^\S+\s+has no snapshots:")
@@ -104,21 +121,58 @@ def validate_ssh_user(user: str) -> str:
 
 
 def _validate_port(port: int, field_name: str = "ssh_port") -> int:
-    if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
-        raise VmError(f"{field_name} must be an integer between 1 and 65535, got {port!r}")
+    if isinstance(port, bool) or not isinstance(port, int):
+        raise VmError(
+            f"{field_name} must be an integer between 1 and 65535, got {type(port).__name__}"
+        )
+    if not (1 <= port <= 65535):
+        raise VmError(f"{field_name} must be an integer between 1 and 65535")
     return port
 
 
+def _validate_bounded_int(
+    value: int,
+    field_name: str,
+    *,
+    minimum: int = 1,
+    maximum: int,
+) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise VmError(
+            f"{field_name} must be an integer between {minimum} and {maximum}, "
+            f"got {type(value).__name__}"
+        )
+    if value < minimum or value > maximum:
+        raise VmError(f"{field_name} must be an integer between {minimum} and {maximum}")
+    return value
+
+
 def _validate_positive_int(value: int, field_name: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        raise VmError(f"{field_name} must be an integer >= 1, got {value!r}")
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise VmError(f"{field_name} must be an integer >= 1, got {type(value).__name__}")
+    if value < 1:
+        raise VmError(f"{field_name} must be an integer >= 1")
     return value
 
 
 def _validate_non_negative_int(value: int, field_name: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        raise VmError(f"{field_name} must be an integer >= 0, got {value!r}")
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise VmError(f"{field_name} must be an integer >= 0, got {type(value).__name__}")
+    if value < 0:
+        raise VmError(f"{field_name} must be an integer >= 0")
     return value
+
+
+def _validate_positive_timeout(value: float, field_name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise VmError(f"{field_name} must be a finite number > 0, got {value!r}")
+    try:
+        numeric = float(value)
+    except OverflowError as exc:
+        raise VmError(f"{field_name} is too large to represent as a finite float") from exc
+    if not math.isfinite(numeric) or numeric <= 0.0:
+        raise VmError(f"{field_name} must be a finite number > 0, got {numeric!r}")
+    return numeric
 
 
 def _validate_resolution(resolution: str) -> str:
@@ -272,6 +326,38 @@ class EacsResult:
         }
 
 
+@dataclass(frozen=True)
+class VmTomlSshResolution:
+    """Result of resolving a VM's SSH port from `<vm_dir>/vm.toml`."""
+
+    port: int | None
+    network_disabled: bool = False
+
+
+@dataclass(frozen=True)
+class VmWakeResult:
+    """Structured result of waking, resuming, or starting a VM."""
+
+    vm_name: str
+    action: str
+    status: dict[str, Any]
+    elapsed_ms: float
+    ssh_ready_ms: float | None = None
+    pinned: bool = False
+    pin_result: dict[str, Any] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "vm_name": self.vm_name,
+            "action": self.action,
+            "status": dict(self.status),
+            "elapsed_ms": self.elapsed_ms,
+            "ssh_ready_ms": self.ssh_ready_ms,
+            "pinned": self.pinned,
+            "pin_result": dict(self.pin_result) if self.pin_result is not None else None,
+        }
+
+
 def parse_snapshot_list(output: str) -> list[SnapshotInfo]:
     """Parse real `reims-ctl snapshot list` output into SnapshotInfo records."""
     snapshots: list[SnapshotInfo] = []
@@ -417,9 +503,15 @@ def build_create_argv(
     clean_name = validate_vm_name(name)
     validate_profile_ports(profile)
 
-    eff_cpus = profile.cpus if cpus is None else _validate_positive_int(cpus, "cpus")
+    eff_cpus = (
+        profile.cpus
+        if cpus is None
+        else _validate_bounded_int(cpus, "cpus", minimum=1, maximum=MAX_VM_CPUS)
+    )
     eff_memory = (
-        profile.memory_gb if memory_gb is None else _validate_positive_int(memory_gb, "memory_gb")
+        profile.memory_gb
+        if memory_gb is None
+        else _validate_bounded_int(memory_gb, "memory_gb", minimum=1, maximum=MAX_VM_MEMORY_GB)
     )
     eff_resolution = _validate_resolution(profile.resolution if resolution is None else resolution)
     eff_ssh_port = profile.ssh_port if ssh_port is None else _validate_port(ssh_port, "ssh_port")
@@ -581,7 +673,7 @@ class VmManager:
                 config_dir=self.reims_config_dir(),
                 data_dir=self.reims_data_dir(),
             )
-        except (OSError, tomllib.TOMLDecodeError, ValueError) as exc:
+        except (OSError, tomllib.TOMLDecodeError, ValueError, RuntimeError) as exc:
             raise VmError(f"Failed to resolve VM directory for {clean_name!r}: {exc}") from exc
 
     def _require_reims_ctl(self) -> Path:
@@ -810,46 +902,184 @@ class VmManager:
         )
         return proc.stdout
 
-    def start_vm(self, name: str, *, headless: bool = False) -> str:
-        """Start a VM (optionally headless)."""
+    def set_vm_options(
+        self,
+        name: str,
+        *,
+        cpus: int | None = None,
+        memory_gb: int | None = None,
+        disk_controller: str | None = None,
+        log_level: str | None = None,
+        env_vars: Mapping[str, str] | None = None,
+    ) -> str:
+        """Atomically update one or more VM settings via a single `reims-ctl set` call."""
         clean_name = validate_vm_name(name)
+        opt_args: list[str] = []
+
+        if cpus is not None:
+            clean_cpus = _validate_bounded_int(cpus, "cpus", minimum=1, maximum=MAX_VM_CPUS)
+            opt_args.extend(["--cpus", str(clean_cpus)])
+
+        if memory_gb is not None:
+            clean_mem = _validate_bounded_int(
+                memory_gb, "memory_gb", minimum=1, maximum=MAX_VM_MEMORY_GB
+            )
+            opt_args.extend(["--memory", f"{clean_mem}G"])
+
+        if disk_controller is not None:
+            if (
+                not isinstance(disk_controller, str)
+                or disk_controller not in VALID_DISK_CONTROLLERS
+            ):
+                raise VmError(
+                    f"Invalid disk_controller {disk_controller!r}; "
+                    f"expected one of {sorted(VALID_DISK_CONTROLLERS)}"
+                )
+            opt_args.extend(["--disk-controller", disk_controller])
+
+        if log_level is not None:
+            clean_log_level = _validate_cli_value(log_level, "log_level")
+            opt_args.extend(["--log-level", clean_log_level])
+
+        if env_vars is not None:
+            if not isinstance(env_vars, Mapping):
+                raise VmError(
+                    f"env_vars must be a mapping of KEY->VALUE, got {type(env_vars).__name__}"
+                )
+            for key, value in env_vars.items():
+                if not isinstance(key, str) or not _ENV_KEY_RE.match(key):
+                    raise VmError(
+                        f"Invalid environment variable name {key!r}; "
+                        "must match ^[A-Za-z_][A-Za-z0-9_]*$"
+                    )
+                if not isinstance(value, str) or _has_control_chars(value):
+                    raise VmError(
+                        f"Invalid environment variable value for {key!r}: "
+                        "must be a string without ASCII control characters"
+                    )
+                opt_args.extend(["--env", f"{key}={value}"])
+
+        if not opt_args:
+            raise VmError("At least one VM option must be provided to set_vm_options")
+
+        reims_ctl = self._require_reims_ctl()
+        proc = self._run_cmd(
+            [str(reims_ctl), "set", clean_name, *opt_args],
+            timeout=60.0,
+            action=f"reims-ctl set {clean_name}",
+        )
+        return proc.stdout
+
+    def _wait_and_pin_vm(self, clean_name: str, *, max_wait: float = 10.0) -> PinResult:
+        """Wait briefly for QMP/PID readiness after VM start, then pin vCPU & helper threads."""
+        clean_wait = _validate_positive_timeout(max_wait, "max_wait")
+        deadline = time.monotonic() + clean_wait
+        last_exc: Exception | None = None
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                if last_exc is not None:
+                    raise last_exc from None
+                raise VmError(
+                    f"Timed out waiting to pin vCPUs for VM {clean_name!r} after {clean_wait:g}s"
+                )
+            try:
+                return pin_vm_threads(self, clean_name, qmp_timeout=remaining)
+            except (VmError, QmpError) as exc:
+                last_exc = exc
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    raise last_exc from None
+                time.sleep(min(0.25, remaining))
+
+    def start_vm(
+        self,
+        name: str,
+        *,
+        headless: bool = False,
+        pin: bool = False,
+        timeout: float = 120.0,
+    ) -> str:
+        """Start a VM (optionally headless, and optionally pinning vCPUs 1:1 to physical cores)."""
+        clean_name = validate_vm_name(name)
+        clean_timeout = _validate_positive_timeout(timeout, "timeout")
         reims_ctl = self._require_reims_ctl()
         argv = [str(reims_ctl), "start"]
         if headless:
             argv.append("--headless")
         argv.append(clean_name)
-        proc = self._run_cmd(argv, timeout=120.0, action=f"reims-ctl start {clean_name}")
+        deadline = time.monotonic() + clean_timeout
+        try:
+            target_dir: Path | None = self.vm_dir(clean_name)
+        except VmError:
+            target_dir = None
+        lock_ctx: AbstractContextManager[None] = (
+            vm_lifecycle_lock(target_dir, action=f"start VM {clean_name!r}")
+            if target_dir is not None and target_dir.is_dir()
+            else contextlib.nullcontext()
+        )
+        with lock_ctx:
+            cmd_timeout = deadline - time.monotonic()
+            if cmd_timeout <= 0.0:
+                raise VmError(f"Starting VM {clean_name!r} timed out after {clean_timeout:g}s")
+            proc = self._run_cmd(argv, timeout=cmd_timeout, action=f"reims-ctl start {clean_name}")
+        if pin:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise VmError(
+                    f"VM {clean_name!r} started, but vCPU pinning failed: "
+                    f"timed out after {clean_timeout:g}s"
+                )
+            try:
+                self._wait_and_pin_vm(clean_name, max_wait=min(10.0, remaining))
+            except (VmError, QmpError) as exc:
+                raise VmError(
+                    f"VM {clean_name!r} started, but vCPU pinning failed: {exc}",
+                    hint=exc.hint,
+                ) from exc
         return proc.stdout
 
-    def _resolve_vm_ssh_port(self, clean_name: str) -> int | None:
-        """Resolve a VM's SSH port from state.json, falling back to `<vm_dir>/vm.toml`."""
-        try:
-            record = get_vm_record(self.paths, clean_name)
-        except VmError:
-            record = None
-        if record is not None:
-            return record.ssh_port
-
+    def _resolve_vm_toml_ssh_port(self, clean_name: str) -> VmTomlSshResolution:
+        """Resolve a VM's SSH port strictly from `<vm_dir>/vm.toml` via bounded O_NOFOLLOW I/O."""
         try:
             toml_path = self.vm_dir(clean_name) / "vm.toml"
         except VmError:
-            return None
+            return VmTomlSshResolution(port=None)
 
         try:
-            with toml_path.open("rb") as fh:
-                parsed = tomllib.load(fh)
+            raw_bytes = _read_bounded_regular_bytes(toml_path, _MAX_TOML_BYTES)
+            parsed = tomllib.loads(raw_bytes.decode("utf-8"))
         except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError, ValueError):
-            return None
+            return VmTomlSshResolution(port=None)
 
         network = parsed.get("network")
         if not isinstance(network, dict):
-            return None
+            return VmTomlSshResolution(port=None)
+        enabled = network.get("enabled", True)
+        if not isinstance(enabled, bool):
+            return VmTomlSshResolution(port=None)
+        if not enabled:
+            return VmTomlSshResolution(port=None, network_disabled=True)
         raw_port = network.get("ssh_port")
         if isinstance(raw_port, bool) or not isinstance(raw_port, int):
-            return None
+            return VmTomlSshResolution(port=None)
         if not (1 <= raw_port <= 65535):
+            return VmTomlSshResolution(port=None)
+        return VmTomlSshResolution(port=raw_port)
+
+    def _resolve_vm_ssh_port(self, clean_name: str, *, check_state: bool = True) -> int | None:
+        """Resolve a VM's SSH port from state.json, falling back to `<vm_dir>/vm.toml`."""
+        resolution = self._resolve_vm_toml_ssh_port(clean_name)
+        if resolution.network_disabled:
             return None
-        return raw_port
+        if check_state:
+            try:
+                record = get_vm_record(self.paths, clean_name)
+            except VmError:
+                record = None
+            if record is not None:
+                return record.ssh_port
+        return resolution.port
 
     def _close_vm_ssh_masters(self, name: str, *, ssh_port: int | None = None) -> None:
         """Best-effort cleanup of persistent OpenSSH ControlMaster sockets for a VM's SSH port."""
@@ -941,6 +1171,177 @@ class VmManager:
         with self.qmp_session(clean_name) as qmp:
             qmp.resume()
             return qmp.query_status()
+
+    def standby_vm(self, name: str) -> dict[str, Any]:
+        """Place a running VM into 0% CPU standby via QMP `stop` and return timing metadata."""
+        clean_name = validate_vm_name(name)
+        started = time.monotonic()
+        status = self.pause_vm_qmp(clean_name)
+        elapsed_ms = round(max(0.0, (time.monotonic() - started) * 1000.0), 2)
+        return {
+            "vm_name": clean_name,
+            "status": str(status.get("status", "paused")),
+            "running": bool(status.get("running", False)),
+            "elapsed_ms": elapsed_ms,
+        }
+
+    def wake_vm(
+        self,
+        name: str,
+        *,
+        headless: bool = True,
+        wait_ssh: bool = False,
+        ssh_config: SshConfig | None = None,
+        timeout: float = 120.0,
+        pin: bool = False,
+    ) -> VmWakeResult:
+        """Wake a paused/stopped VM, optionally pinning vCPUs and waiting for SSH readiness."""
+        clean_name = validate_vm_name(name)
+        clean_timeout = _validate_positive_timeout(timeout, "timeout")
+        if wait_ssh and ssh_config is None:
+            raise VmError(
+                "wait_ssh=True requires ssh_config",
+                hint="Pass an SshConfig or omit --wait-ssh.",
+            )
+
+        started = time.monotonic()
+        deadline = started + clean_timeout
+        vm_dir = self.vm_dir(clean_name)
+
+        def _remaining_or_timeout(stage: str) -> float:
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                raise VmError(
+                    f"Timed out during {stage} for VM {clean_name!r} after {clean_timeout:g}s",
+                    hint="Increase --timeout and retry.",
+                )
+            return rem
+
+        def _refresh_qmp_timeout(client: QmpClient, stage: str) -> None:
+            rem = _remaining_or_timeout(stage)
+            cur_timeout = getattr(client, "timeout", None)
+            if isinstance(cur_timeout, (int, float)) and not isinstance(cur_timeout, bool):
+                client.timeout = min(DEFAULT_QMP_TIMEOUT, rem)
+
+        action: str
+        status: dict[str, Any]
+        pinned = False
+        pin_result_dict: dict[str, Any] | None = None
+
+        try:
+            qmp_timeout = min(DEFAULT_QMP_TIMEOUT, _remaining_or_timeout("QMP probe"))
+            with self.qmp_session(clean_name, timeout=qmp_timeout) as qmp:
+                _refresh_qmp_timeout(qmp, "QMP status check")
+                qmp_status = qmp.query_status()
+                raw_status = qmp_status.get("status")
+                status_str = (
+                    raw_status.strip().lower()
+                    if isinstance(raw_status, str) and raw_status.strip()
+                    else None
+                )
+                is_running = qmp_status.get("running")
+                if status_str in ("paused", "prelaunch") or (
+                    status_str is None and is_running is False
+                ):
+                    _refresh_qmp_timeout(qmp, "QMP resume")
+                    qmp.resume()
+                    _refresh_qmp_timeout(qmp, "QMP post-resume status check")
+                    status = qmp.query_status()
+                    post_running = status.get("running")
+                    if post_running is not True:
+                        post_state = status.get("status")
+                        raise VmError(
+                            f"VM {clean_name!r} did not enter running state after QMP resume "
+                            f"(status={post_state!r}, running={post_running!r})",
+                            hint=(
+                                "Inspect VM logs or restart the VM "
+                                f"('simbox vm stop {clean_name} --force "
+                                f"&& simbox vm start {clean_name}')."
+                            ),
+                        )
+                    action = "resumed"
+                elif status_str == "running" or (status_str is None and is_running is True):
+                    status = qmp_status
+                    action = "already_running"
+                else:
+                    raise VmError(
+                        f"VM {clean_name!r} is in non-resumable QMP state "
+                        f"{status_str or raw_status!r} (running={is_running!r})",
+                        hint=(
+                            "Inspect VM logs or restart the VM "
+                            f"('simbox vm stop {clean_name} --force "
+                            f"&& simbox vm start {clean_name}')."
+                        ),
+                    )
+
+                if pin:
+                    rem_pin = _remaining_or_timeout("vCPU pinning")
+                    try:
+                        pin_res = pin_vm_threads(self, clean_name, qmp=qmp, qmp_timeout=rem_pin)
+                    except (VmError, QmpError) as exc:
+                        raise VmError(
+                            f"VM {clean_name!r} {action}, but vCPU pinning failed: {exc}",
+                            hint=exc.hint,
+                        ) from exc
+                    pinned = True
+                    pin_result_dict = pin_res.to_dict()
+        except QmpError:
+            if resolve_live_vm_pid(vm_dir) is not None:
+                raise
+            rem_start = _remaining_or_timeout("VM start")
+            self.start_vm(clean_name, headless=headless, timeout=rem_start)
+            action = "started"
+            status = {"running": True, "status": "running"}
+            if pin:
+                rem_pin = deadline - time.monotonic()
+                if rem_pin <= 0.0:
+                    raise VmError(
+                        f"VM {clean_name!r} started, but vCPU pinning failed: "
+                        f"timed out after {clean_timeout:g}s"
+                    ) from None
+                try:
+                    pin_res = self._wait_and_pin_vm(clean_name, max_wait=min(10.0, rem_pin))
+                except (VmError, QmpError) as exc:
+                    raise VmError(
+                        f"VM {clean_name!r} started, but vCPU pinning failed: {exc}",
+                        hint=exc.hint,
+                    ) from exc
+                pinned = True
+                pin_result_dict = pin_res.to_dict()
+
+        ssh_ready_ms: float | None = None
+        if wait_ssh:
+            assert ssh_config is not None
+            from simbox.iphone import GuestSshClient
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise VmError(
+                    f"Timed out waiting for SSH on VM {clean_name!r} after {clean_timeout:g}s",
+                    hint="Increase --timeout or verify the guest has Remote Login (SSH) enabled.",
+                )
+            ssh_started = time.monotonic()
+            ready = GuestSshClient(ssh_config).wait_ready(
+                timeout_seconds=remaining,
+                poll_interval=0.25,
+            )
+            if not ready:
+                raise VmError(
+                    f"Timed out waiting for SSH on VM {clean_name!r} after {clean_timeout:g}s",
+                    hint="Verify the guest has Remote Login (SSH) enabled and finished booting.",
+                )
+            ssh_ready_ms = round(max(0.0, (time.monotonic() - ssh_started) * 1000.0), 2)
+
+        elapsed_ms = round(max(0.0, (time.monotonic() - started) * 1000.0), 2)
+        return VmWakeResult(
+            vm_name=clean_name,
+            action=action,
+            status=status,
+            elapsed_ms=elapsed_ms,
+            ssh_ready_ms=ssh_ready_ms,
+            pinned=pinned,
+            pin_result=pin_result_dict,
+        )
 
     def screendump_vm(
         self,

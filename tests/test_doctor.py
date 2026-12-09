@@ -438,3 +438,311 @@ class TestDoctorReportAndRunner:
         res_arm64 = _check_engine(paths, profile=get_profile("macos27-arm64"))
         assert res_arm64.severity is Severity.WARN
         assert "qemu-system-aarch64" in res_arm64.summary
+
+
+class TestHostPerformanceChecks:
+    def test_check_mglru_missing_zero_and_nonzero(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from simbox.doctor import _check_mglru
+
+        ttl_path = tmp_path / "min_ttl_ms"
+        monkeypatch.setattr("simbox.doctor._SYS_MGLRU_MIN_TTL_MS", ttl_path)
+        assert _check_mglru().severity is Severity.OK
+
+        ttl_path.write_text("0\n", encoding="utf-8")
+        res_zero = _check_mglru()
+        assert res_zero.severity is Severity.OK
+        assert "min_ttl_ms=0" in res_zero.summary
+
+        ttl_path.write_text("1000\n", encoding="utf-8")
+        res_warn = _check_mglru()
+        assert res_warn.severity is Severity.WARN
+        assert "echo 0 | sudo tee /sys/kernel/mm/lru_gen/min_ttl_ms" in res_warn.fix_hint
+
+    def test_check_kvm_tuning_healthy_and_thp_never_warn(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from simbox.doctor import _check_kvm_tuning
+
+        thp = tmp_path / "thp_enabled"
+        shmem = tmp_path / "shmem_enabled"
+        halt = tmp_path / "halt_poll_ns"
+        avic = tmp_path / "avic"
+        monkeypatch.setattr("simbox.doctor._SYS_THP_ENABLED", thp)
+        monkeypatch.setattr("simbox.doctor._SYS_THP_SHMEM_ENABLED", shmem)
+        monkeypatch.setattr("simbox.doctor._SYS_KVM_HALT_POLL_NS", halt)
+        monkeypatch.setattr("simbox.doctor._SYS_KVM_AMD_AVIC", avic)
+
+        thp.write_text("always [madvise] never\n", encoding="utf-8")
+        shmem.write_text("always within_size [advise] never\n", encoding="utf-8")
+        halt.write_text("200000\n", encoding="utf-8")
+        avic.write_text("Y\n", encoding="utf-8")
+
+        res_ok = _check_kvm_tuning()
+        assert res_ok.severity is Severity.OK
+        assert "madvise" in res_ok.summary
+        assert "amd_avic=Y" in res_ok.detail
+
+        thp.write_text("always madvise [never]\n", encoding="utf-8")
+        res_warn = _check_kvm_tuning()
+        assert res_warn.severity is Severity.WARN
+        assert "[never]" in res_warn.summary
+
+    def test_check_vm_storage_detects_unoptimized_btrfs_disks(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from simbox.doctor import _check_vm_storage
+
+        reims_data = tmp_path / "reims"
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(reims_data))
+        mounts = tmp_path / "mounts"
+        mounts.write_text(f"/dev/root {tmp_path.resolve()} btrfs rw 0 0\n", encoding="utf-8")
+        monkeypatch.setattr("simbox.doctor._PROC_MOUNTS", mounts)
+
+        # No VMs yet -> OK
+        assert _check_vm_storage().severity is Severity.OK
+
+        # Create VM disk on btrfs without compression=none -> WARN
+        vm_dir = reims_data / "vms" / "macos26"
+        vm_dir.mkdir(parents=True)
+        (vm_dir / "vm.toml").write_text('name = "macos26"\ndisk = "disk.qcow2"\n', encoding="utf-8")
+        (vm_dir / "disk.qcow2").write_bytes(b"qcow2")
+
+        with patch("simbox.doctor.detect_btrfs_nocomp", return_value=False):
+            res_warn = _check_vm_storage()
+        assert res_warn.severity is Severity.WARN
+        assert "macos26" in res_warn.summary
+        assert "simbox vm optimize macos26" in res_warn.fix_hint
+
+        with patch("simbox.doctor.detect_btrfs_nocomp", return_value=True):
+            res_ok = _check_vm_storage()
+        assert res_ok.severity is Severity.OK
+        assert "compression=none" in res_ok.summary
+
+    def test_check_vm_storage_honors_vms_toml_dedup_symlinks_and_quotes_hint(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from simbox.doctor import _check_vm_storage
+
+        reims_data = tmp_path / "reims_data"
+        reims_cfg = tmp_path / "reims_cfg"
+        reims_cfg.mkdir(parents=True)
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(reims_data))
+        monkeypatch.setenv("REIMS_CTL_CONFIG_DIR", str(reims_cfg))
+
+        mounts = tmp_path / "mounts"
+        mounts.write_text(f"/dev/root {tmp_path.resolve()} btrfs rw 0 0\n", encoding="utf-8")
+        monkeypatch.setattr("simbox.doctor._PROC_MOUNTS", mounts)
+
+        # Custom VM dir registered in vms.toml with shell-metacharacter name
+        custom_vm = tmp_path / "custom_vms" / "vm_custom"
+        custom_vm.mkdir(parents=True)
+        (custom_vm / "vm.toml").write_text(
+            'name = "bad;name"\ndisk = "disk.img"\n', encoding="utf-8"
+        )
+        (custom_vm / "disk.img").write_bytes(b"raw")
+
+        # Standard VM dir also referenced in vms.toml (should be deduplicated)
+        std_vm = reims_data / "vms" / "stdvm"
+        std_vm.mkdir(parents=True)
+        (std_vm / "vm.toml").write_text('name = "stdvm"\ndisk = "disk.qcow2"\n', encoding="utf-8")
+        (std_vm / "disk.qcow2").write_bytes(b"qcow2")
+
+        # Symlinked vm.toml and symlinked disk must be skipped safely
+        sym_toml_vm = reims_data / "vms" / "symtoml"
+        sym_toml_vm.mkdir(parents=True)
+        (sym_toml_vm / "vm.toml").symlink_to(std_vm / "vm.toml")
+        (sym_toml_vm / "disk.qcow2").write_bytes(b"qcow2")
+
+        sym_disk_vm = reims_data / "vms" / "symdisk"
+        sym_disk_vm.mkdir(parents=True)
+        (sym_disk_vm / "vm.toml").write_text(
+            'name = "symdisk"\ndisk = "link.img"\n', encoding="utf-8"
+        )
+        (sym_disk_vm / "link.img").symlink_to(custom_vm / "disk.img")
+
+        # Relative disk path escaping VM dir via intermediate symlinked subdir must be skipped
+        outside_dir = tmp_path / "outside_disk_dir"
+        outside_dir.mkdir()
+        (outside_dir / "escaped.img").write_bytes(b"raw")
+        sym_sub_vm = reims_data / "vms" / "symsub"
+        sym_sub_vm.mkdir(parents=True)
+        (sym_sub_vm / "sublink").symlink_to(outside_dir)
+        (sym_sub_vm / "vm.toml").write_text(
+            'name = "symsub"\ndisk = "sublink/escaped.img"\n', encoding="utf-8"
+        )
+
+        (reims_cfg / "vms.toml").write_text(
+            f'[[vm]]\nname = "bad;name"\ndir = "{custom_vm}"\n'
+            f'[[vm]]\nname = "stdvm"\ndir = "{std_vm}"\n',
+            encoding="utf-8",
+        )
+
+        probed: list[Path] = []
+
+        def fake_nocomp(p: Path) -> bool:
+            probed.append(p)
+            return p.parent == std_vm
+
+        with patch("simbox.doctor.detect_btrfs_nocomp", side_effect=fake_nocomp):
+            res = _check_vm_storage()
+
+        assert res.severity is Severity.WARN
+        assert len(probed) == 2  # custom_vm + deduplicated std_vm only (symlinks/escapes skipped)
+        assert "bad;name" in res.summary
+        assert "simbox vm optimize 'bad;name'" in res.fix_hint
+
+    def test_doctor_handles_non_utf8_sysfs_mounts_meminfo_and_vm_toml(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from simbox.doctor import _check_kvm_tuning, _check_mglru, _check_vm_storage
+
+        bad_bytes = b"\xff\xfe\x80\x81"
+        bad_ttl = tmp_path / "min_ttl_ms"
+        bad_ttl.write_bytes(bad_bytes)
+        bad_thp = tmp_path / "thp_enabled"
+        bad_thp.write_bytes(bad_bytes)
+        bad_mounts = tmp_path / "mounts"
+        bad_mounts.write_bytes(bad_bytes)
+
+        monkeypatch.setattr("simbox.doctor._SYS_MGLRU_MIN_TTL_MS", bad_ttl)
+        monkeypatch.setattr("simbox.doctor._SYS_THP_ENABLED", bad_thp)
+        monkeypatch.setattr("simbox.doctor._PROC_MOUNTS", bad_mounts)
+
+        assert _check_mglru().severity is Severity.OK
+        assert _check_kvm_tuning().severity is Severity.OK
+
+        check_disk, _free, fstype = _check_disk(SimboxPaths(home=tmp_path), 1)
+        assert check_disk.name == "disk"
+        assert fstype is None
+
+        reims_data = tmp_path / "reims_bad"
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(reims_data))
+        bad_vm = reims_data / "vms" / "badvm"
+        bad_vm.mkdir(parents=True)
+        (bad_vm / "vm.toml").write_bytes(bad_bytes)
+        assert _check_vm_storage().severity is Severity.OK
+
+        # Valid mounts + non-UTF-8 vm.toml must also not crash
+        bad_mounts.write_text(f"/dev/root {tmp_path.resolve()} btrfs rw 0 0\n", encoding="utf-8")
+        assert _check_vm_storage().severity is Severity.OK
+
+    def test_check_vm_storage_skips_bad_tilde_user_and_preserves_unstripped_disk_filename(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from simbox.doctor import _check_vm_storage
+
+        reims_data = tmp_path / "reims_data"
+        reims_cfg = tmp_path / "reims_cfg"
+        reims_cfg.mkdir(parents=True)
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(reims_data))
+        monkeypatch.setenv("REIMS_CTL_CONFIG_DIR", str(reims_cfg))
+
+        mounts = tmp_path / "mounts"
+        mounts.write_text(f"/dev/root {tmp_path.resolve()} btrfs rw 0 0\n", encoding="utf-8")
+        monkeypatch.setattr("simbox.doctor._PROC_MOUNTS", mounts)
+
+        valid_vm = tmp_path / "valid_vm "
+        stripped_vm = tmp_path / "valid_vm"
+        valid_vm.mkdir()
+        stripped_vm.mkdir()
+        # Both vms.toml dir AND disk filename have a trailing space; sibling stripped paths
+        # must NOT be probed.
+        spaced_disk = valid_vm / "guest.img "
+        stripped_disk = valid_vm / "guest.img"
+        spaced_disk.write_bytes(b"real-spaced-disk")
+        stripped_disk.write_bytes(b"wrong-stripped-disk")
+        (valid_vm / "vm.toml").write_text(
+            'name = "validvm"\ndisk = "guest.img "\n',
+            encoding="utf-8",
+        )
+        (stripped_vm / "guest.img ").write_bytes(b"wrong-stripped-dir-disk")
+        (stripped_vm / "vm.toml").write_text(
+            'name = "wrongvm"\ndisk = "guest.img "\n',
+            encoding="utf-8",
+        )
+
+        # First entry uses a nonexistent ~user (triggers RuntimeError in Path.expanduser()),
+        # second entry is valid and MUST still be discovered and checked.
+        (reims_cfg / "vms.toml").write_text(
+            '[[vm]]\nname = "ghost"\ndir = "~simbox_nonexistent_user_999999/vm"\n'
+            f'[[vm]]\nname = "validvm"\ndir = "{valid_vm}"\n',
+            encoding="utf-8",
+        )
+
+        probed: list[Path] = []
+
+        def fake_nocomp(p: Path) -> bool:
+            probed.append(p)
+            return False
+
+        with patch("simbox.doctor.detect_btrfs_nocomp", side_effect=fake_nocomp):
+            res = _check_vm_storage()
+
+        assert res.severity is Severity.WARN
+        assert "validvm" in res.summary
+        assert probed == [spaced_disk]
+
+    def test_check_vm_storage_reports_unverified_btrfs_flags_honestly(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from simbox.doctor import _check_vm_storage
+
+        reims_data = tmp_path / "reims_unverified"
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(reims_data))
+        mounts = tmp_path / "mounts"
+        mounts.write_text(f"/dev/root {tmp_path.resolve()} btrfs rw 0 0\n", encoding="utf-8")
+        monkeypatch.setattr("simbox.doctor._PROC_MOUNTS", mounts)
+
+        vm_a = reims_data / "vms" / "vm_a"
+        vm_b = reims_data / "vms" / "vm_b"
+        for vm_dir, vm_name in ((vm_a, "vm_a"), (vm_b, "vm_b")):
+            vm_dir.mkdir(parents=True)
+            (vm_dir / "vm.toml").write_text(
+                f'name = "{vm_name}"\ndisk = "disk.qcow2"\n', encoding="utf-8"
+            )
+            (vm_dir / "disk.qcow2").write_bytes(b"qcow2")
+
+        # 1. All btrfs disks unverified (None) -> WARN, never claims compression=none
+        with patch("simbox.doctor.detect_btrfs_nocomp", return_value=None):
+            res_all_unverified = _check_vm_storage()
+        assert res_all_unverified.severity is Severity.WARN
+        assert "Could not verify btrfs compression flags on 2 VM disk(s)" in (
+            res_all_unverified.summary
+        )
+        assert "All 2 btrfs" not in res_all_unverified.summary
+        assert "vm_a" in res_all_unverified.detail
+        assert "vm_b" in res_all_unverified.detail
+
+        # 2. Mixed confirmed (True) + unverified (None) -> WARN reporting exact counts
+        def fake_mixed_confirmed_unverified(p: Path) -> bool | None:
+            return True if p.parent == vm_a else None
+
+        with patch(
+            "simbox.doctor.detect_btrfs_nocomp", side_effect=fake_mixed_confirmed_unverified
+        ):
+            res_partial = _check_vm_storage()
+        assert res_partial.severity is Severity.WARN
+        assert (
+            "Confirmed compression=none on 1 btrfs VM disk(s); 1 could not be verified"
+            in res_partial.summary
+        )
+        assert "vm_b" in res_partial.detail
+        assert "vm_a" not in res_partial.detail
+
+        # 3. Mixed unoptimized (False) + unverified (None) -> WARN naming both
+        def fake_mixed_unopt_unverified(p: Path) -> bool | None:
+            return False if p.parent == vm_a else None
+
+        with patch("simbox.doctor.detect_btrfs_nocomp", side_effect=fake_mixed_unopt_unverified):
+            res_both = _check_vm_storage()
+        assert res_both.severity is Severity.WARN
+        assert "vm_a" in res_both.summary
+        assert "vm_b" in res_both.detail
+
+        # 4. All confirmed (True) -> OK with exact count
+        with patch("simbox.doctor.detect_btrfs_nocomp", return_value=True):
+            res_ok = _check_vm_storage()
+        assert res_ok.severity is Severity.OK
+        assert res_ok.summary == "All 2 btrfs VM disk(s) have compression=none"
