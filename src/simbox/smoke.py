@@ -19,6 +19,7 @@ from simbox.iphone import (
     IphoneBridge,
     SimulatorDevice,
     validate_bundle_id,
+    validate_display_selector,
     validate_open_url,
 )
 from simbox.paths import SimboxPaths
@@ -914,10 +915,19 @@ def run_iphone_smoke_test(
     app_bundle: Path | None = None,
     bundle_id: str | None = None,
     settle_seconds: float = _DEFAULT_SETTLE_SECONDS,
+    display: str | None = None,
 ) -> SmokeTestResult:
     """Run an end-to-end Virtual iPhone Simulator check: env -> boot -> launch/URL -> PNG verify."""
     clean_vm = validate_vm_name(vm_name)
     clean_settle = _validate_settle_seconds(settle_seconds)
+    clean_display: str | None = None
+    if display is not None:
+        clean_display = validate_display_selector(display)
+        if clean_display.lower() == "all":
+            raise IphoneBridgeError(
+                "smoke-test --display cannot be 'all'",
+                hint="Specify a single display selector (e.g. 'cover', 'inner', '1', or '3').",
+            )
     if test_url is not None:
         clean_url: str | None = validate_open_url(test_url)
     elif app_bundle is None and bundle_id is None:
@@ -1066,7 +1076,12 @@ def run_iphone_smoke_test(
             os.close(fd)
             captured_tmp = Path(tmp_name)
 
-            captured_actual = bridge.screenshot(selected.udid, captured_tmp)
+            if clean_display is not None:
+                captured_actual = bridge.screenshot(
+                    selected.udid, captured_tmp, display=clean_display
+                )
+            else:
+                captured_actual = bridge.screenshot(selected.udid, captured_tmp)
             try:
                 screenshot_bytes = int(captured_actual.stat().st_size)
             except OSError:

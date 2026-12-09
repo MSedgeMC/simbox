@@ -28,6 +28,33 @@ SSHD_TARGET_CONF=""
 SSHD_LOCK_DIR=""
 UI_STATE_LOCK_DIR=""
 UI_STATE_TMP=""
+TIMEOUT_FLAG_TMP=""
+TIMEOUT_OUT_FILE=""
+TIMEOUT_CAPTURED_OUT=""
+TIMEOUT_CMD_PID=""
+TIMEOUT_WD_PID=""
+_SBX_TREE=""
+
+_raw_simctl_to="${SIMBOX_SIMCTL_TIMEOUT_SECS:-15}"
+case "$_raw_simctl_to" in
+  ''|*[!0-9]*)
+    SIMCTL_TIMEOUT_SECS=15
+    ;;
+  *)
+    if [[ "${#_raw_simctl_to}" -gt 9 ]]; then
+      SIMCTL_TIMEOUT_SECS=15
+    else
+      _simctl_to_dec=$((10#$_raw_simctl_to))
+      if [[ "$_simctl_to_dec" -lt 1 ]]; then
+        SIMCTL_TIMEOUT_SECS=15
+      elif [[ "$_simctl_to_dec" -gt 3600 ]]; then
+        SIMCTL_TIMEOUT_SECS=3600
+      else
+        SIMCTL_TIMEOUT_SECS="$_simctl_to_dec"
+      fi
+    fi
+    ;;
+esac
 
 usage() {
   echo "Usage: debloat-macos.sh [--minimal-ui | --restore-ui] [--no-sim-tune] [--sim-udid <UDID>]"
@@ -173,9 +200,226 @@ cleanup_sshd_temps() {
   fi
 }
 
+_sbx_collect_tree() {
+  local _p="$1" _c=""
+  if command -v pgrep >/dev/null 2>&1; then
+    for _c in $(pgrep -P "$_p" </dev/null 2>/dev/null || true); do
+      _sbx_collect_tree "$_c"
+    done
+  fi
+  _SBX_TREE="$_SBX_TREE $_p"
+}
+
+_sbx_any_alive() {
+  local _p=""
+  for _p in "$@"; do
+    if kill -0 "$_p" 2>/dev/null; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+_sbx_kill_tree() {
+  local _p="$1" _sig="$2" _c=""
+  if command -v pgrep >/dev/null 2>&1; then
+    for _c in $(pgrep -P "$_p" </dev/null 2>/dev/null || true); do
+      _sbx_kill_tree "$_c" "$_sig"
+    done
+  elif command -v pkill >/dev/null 2>&1; then
+    pkill "-$_sig" -P "$_p" </dev/null 2>/dev/null || true
+  fi
+  kill "-$_sig" "$_p" 2>/dev/null || true
+}
+
+cleanup_timeout_temps() {
+  if [[ -n "${TIMEOUT_WD_PID:-}" ]]; then
+    _sbx_kill_tree "$TIMEOUT_WD_PID" TERM
+    wait "$TIMEOUT_WD_PID" 2>/dev/null || true
+    TIMEOUT_WD_PID=""
+  fi
+  if [[ -n "${TIMEOUT_CMD_PID:-}" ]]; then
+    if kill -0 "$TIMEOUT_CMD_PID" 2>/dev/null; then
+      _SBX_TREE=""
+      _sbx_collect_tree "$TIMEOUT_CMD_PID"
+      local _cleanup_tree="$_SBX_TREE"
+      _sbx_kill_tree "$TIMEOUT_CMD_PID" TERM
+      if kill -0 "$TIMEOUT_CMD_PID" 2>/dev/null || _sbx_any_alive $_cleanup_tree; then
+        sleep 1 || true
+      fi
+      if kill -0 "$TIMEOUT_CMD_PID" 2>/dev/null || _sbx_any_alive $_cleanup_tree; then
+        _sbx_kill_tree "$TIMEOUT_CMD_PID" KILL
+        local _k=""
+        for _k in $_cleanup_tree; do
+          kill -KILL "$_k" 2>/dev/null || true
+        done
+      fi
+    fi
+    wait "$TIMEOUT_CMD_PID" 2>/dev/null || true
+    TIMEOUT_CMD_PID=""
+  fi
+  if [[ -n "${TIMEOUT_FLAG_TMP:-}" ]]; then
+    rm -f -- "$TIMEOUT_FLAG_TMP" </dev/null >/dev/null 2>&1 || true
+    TIMEOUT_FLAG_TMP=""
+  fi
+  if [[ -n "${TIMEOUT_OUT_FILE:-}" ]]; then
+    rm -f -- "$TIMEOUT_OUT_FILE" </dev/null >/dev/null 2>&1 || true
+    TIMEOUT_OUT_FILE=""
+  fi
+}
+
 cleanup_temps() {
+  cleanup_timeout_temps
   cleanup_ui_state_temps
   cleanup_sshd_temps
+}
+
+run_with_timeout() {
+  local raw_secs="$1"
+  shift
+  local secs=15
+  case "$raw_secs" in
+    ''|*[!0-9]*)
+      secs=15
+      ;;
+    *)
+      if [[ "${#raw_secs}" -le 9 ]]; then
+        local parsed=$((10#$raw_secs))
+        if [[ "$parsed" -ge 1 && "$parsed" -le 3600 ]]; then
+          secs="$parsed"
+        fi
+      fi
+      ;;
+  esac
+
+  local flag_file=""
+  flag_file="$(mktemp "${TMPDIR:-/tmp}/.simbox-to.XXXXXX" </dev/null 2>/dev/null || mktemp "/tmp/.simbox-to.XXXXXX" </dev/null 2>/dev/null || true)"
+  TIMEOUT_FLAG_TMP="$flag_file"
+
+  "$@" &
+  local cmd_pid=$!
+  TIMEOUT_CMD_PID="$cmd_pid"
+
+  (
+    _sbx_slp=""
+    trap 'if [[ -n "${_sbx_slp:-}" ]]; then kill "$_sbx_slp" 2>/dev/null || true; fi; exit 0' TERM INT HUP
+    elapsed=0
+    while [[ "$elapsed" -lt "$secs" ]]; do
+      kill -0 "$cmd_pid" 2>/dev/null || exit 0
+      sleep 1 </dev/null >/dev/null 2>&1 &
+      _sbx_slp=$!
+      wait "$_sbx_slp" 2>/dev/null || true
+      _sbx_slp=""
+      elapsed=$((elapsed + 1))
+    done
+    if kill -0 "$cmd_pid" 2>/dev/null; then
+      if [[ -n "$flag_file" ]]; then
+        printf '1\n' > "$flag_file" 2>/dev/null || true
+      fi
+      _SBX_TREE=""
+      _sbx_collect_tree "$cmd_pid"
+      _wd_tree="$_SBX_TREE"
+      _sbx_kill_tree "$cmd_pid" TERM
+      if kill -0 "$cmd_pid" 2>/dev/null || _sbx_any_alive $_wd_tree; then
+        sleep 1 </dev/null >/dev/null 2>&1 &
+        _sbx_slp=$!
+        wait "$_sbx_slp" 2>/dev/null || true
+        _sbx_slp=""
+      fi
+      if kill -0 "$cmd_pid" 2>/dev/null || _sbx_any_alive $_wd_tree; then
+        sleep 1 </dev/null >/dev/null 2>&1 &
+        _sbx_slp=$!
+        wait "$_sbx_slp" 2>/dev/null || true
+        _sbx_slp=""
+      fi
+      if kill -0 "$cmd_pid" 2>/dev/null || _sbx_any_alive $_wd_tree; then
+        _sbx_kill_tree "$cmd_pid" KILL
+        for _k in $_wd_tree; do
+          kill -KILL "$_k" 2>/dev/null || true
+        done
+      fi
+    fi
+  ) </dev/null >/dev/null 2>&1 &
+  local wd_pid=$!
+  TIMEOUT_WD_PID="$wd_pid"
+
+  local cmd_rc=0
+  wait "$cmd_pid" || cmd_rc=$?
+  TIMEOUT_CMD_PID=""
+
+  if [[ -n "$flag_file" && -s "$flag_file" ]]; then
+    wait "$wd_pid" 2>/dev/null || true
+  else
+    _sbx_kill_tree "$wd_pid" TERM
+    wait "$wd_pid" 2>/dev/null || true
+  fi
+  TIMEOUT_WD_PID=""
+
+  local timed_out=0
+  if [[ -n "$flag_file" && -s "$flag_file" ]]; then
+    timed_out=1
+  fi
+  if [[ -n "$flag_file" ]]; then
+    rm -f -- "$flag_file" </dev/null >/dev/null 2>&1 || true
+  fi
+  TIMEOUT_FLAG_TMP=""
+
+  if [[ "$timed_out" -eq 1 ]]; then
+    return 124
+  fi
+  return "$cmd_rc"
+}
+
+run_with_timeout_capture() {
+  local raw_secs="$1"
+  shift
+  TIMEOUT_CAPTURED_OUT=""
+  local out_file=""
+  out_file="$(mktemp "${TMPDIR:-/tmp}/.simbox-to.XXXXXX" </dev/null 2>/dev/null || mktemp "/tmp/.simbox-to.XXXXXX" </dev/null 2>/dev/null || true)"
+  if [[ -z "$out_file" ]]; then
+    return 1
+  fi
+  TIMEOUT_OUT_FILE="$out_file"
+
+  local rc=0
+  run_with_timeout "$raw_secs" "$@" </dev/null >"$out_file" 2>/dev/null || rc=$?
+  if [[ "$rc" -eq 0 && -r "$out_file" ]]; then
+    TIMEOUT_CAPTURED_OUT="$(cat -- "$out_file" </dev/null 2>/dev/null || true)"
+  fi
+  rm -f -- "$out_file" </dev/null >/dev/null 2>&1 || true
+  TIMEOUT_OUT_FILE=""
+  return "$rc"
+}
+
+is_confirmed_headless_audio() {
+  local raw_out="$1"
+  if [[ -z "$raw_out" ]]; then
+    return 1
+  fi
+  local re_blank='^[[:space:]]*$'
+  local re_audio='^[[:space:]]*Audio[[:space:]]*:$'
+  local re_devices='^[[:space:]]*Devices[[:space:]]*:$'
+  local saw_audio=0
+  local saw_devices=0
+  local saw_other=0
+  local line=""
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    if [[ "$line" =~ $re_blank ]]; then
+      continue
+    elif [[ "$line" =~ $re_audio ]]; then
+      saw_audio=1
+    elif [[ "$line" =~ $re_devices ]]; then
+      saw_devices=1
+    else
+      saw_other=1
+      break
+    fi
+  done <<< "$raw_out"
+  if [[ "$saw_audio" -eq 1 && "$saw_devices" -eq 1 && "$saw_other" -eq 0 ]]; then
+    return 0
+  fi
+  return 1
 }
 
 PENDING_SIGNAL=0
@@ -787,11 +1031,17 @@ SIM_ZERO_LOSS_DAEMONS=(
 if [[ "$SIM_TUNE" -eq 1 ]]; then
   if command -v xcrun >/dev/null 2>&1; then
     TARGET_SIM_UDIDS=()
+    sim_list_timed_out=0
     if [[ -n "$SIM_UDID" ]]; then
       TARGET_SIM_UDIDS+=("$SIM_UDID")
     else
-      booted_raw="$(xcrun simctl list devices booted </dev/null 2>/dev/null || true)"
-      if [[ -n "$booted_raw" ]]; then
+      booted_rc=0
+      run_with_timeout_capture "$SIMCTL_TIMEOUT_SECS" xcrun simctl list devices booted || booted_rc=$?
+      booted_raw="$TIMEOUT_CAPTURED_OUT"
+      if [[ "$booted_rc" -eq 124 ]]; then
+        sim_list_timed_out=1
+        SKIPPED+=("sim:daemons (simctl list devices booted timed out)")
+      elif [[ "$booted_rc" -eq 0 && -n "$booted_raw" ]]; then
         in_ios_section=0
         while IFS= read -r sim_line; do
           trimmed_sim="$(printf '%s\n' "$sim_line" | LC_ALL=C sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
@@ -811,20 +1061,24 @@ if [[ "$SIM_TUNE" -eq 1 ]]; then
               TARGET_SIM_UDIDS+=("$discovered_udid")
             fi
           fi
-        done <<EOF
-$booted_raw
-EOF
+        done <<< "$booted_raw"
       fi
     fi
 
-    if [[ "${#TARGET_SIM_UDIDS[@]}" -eq 0 ]]; then
+    if [[ "$sim_list_timed_out" -eq 1 ]]; then
+      :
+    elif [[ "${#TARGET_SIM_UDIDS[@]}" -eq 0 ]]; then
       SKIPPED+=("sim:daemons (no booted iOS Simulator; pass --sim-udid <UDID>)")
     else
       for target_udid in "${TARGET_SIM_UDIDS[@]}"; do
         for svc in "${SIM_ZERO_LOSS_DAEMONS[@]}"; do
-          if xcrun simctl spawn "$target_udid" launchctl disable "user/foreground/$svc" </dev/null >/dev/null 2>&1; then
-            xcrun simctl spawn "$target_udid" launchctl remove "$svc" </dev/null >/dev/null 2>&1 || true
+          sim_rc=0
+          run_with_timeout "$SIMCTL_TIMEOUT_SECS" xcrun simctl spawn "$target_udid" launchctl disable "user/foreground/$svc" </dev/null >/dev/null 2>&1 || sim_rc=$?
+          if [[ "$sim_rc" -eq 0 ]]; then
+            run_with_timeout "$SIMCTL_TIMEOUT_SECS" xcrun simctl spawn "$target_udid" launchctl remove "$svc" </dev/null >/dev/null 2>&1 || true
             APPLIED+=("sim:${target_udid}:${svc}")
+          elif [[ "$sim_rc" -eq 124 ]]; then
+            SKIPPED+=("sim:${target_udid}:${svc} (timed out)")
           else
             SKIPPED+=("sim:${target_udid}:${svc} (simctl launchctl disable failed)")
           fi
@@ -843,6 +1097,10 @@ MACOS_USER_DAEMONS=(
   "com.apple.photoanalysisd"
   "com.apple.mediaanalysisd"
   "com.apple.triald"
+  "com.apple.spotlightknowledged"
+  "com.apple.visualintelligenced"
+  "com.apple.tipsd"
+  "com.apple.adprivacyd"
 )
 
 if command -v launchctl >/dev/null 2>&1; then
@@ -854,6 +1112,17 @@ if command -v launchctl >/dev/null 2>&1; then
     fi
   done
   run_privileged "macos:disable:com.apple.SubmitDiagInfo" launchctl disable system/com.apple.SubmitDiagInfo
+
+  # Conditional headless audiomxd tuning: ONLY disable when LC_ALL=C system_profiler
+  # positively confirms zero attached audio devices (Audio: + Devices: headers ONLY).
+  if command -v system_profiler >/dev/null 2>&1; then
+    audio_rc=0
+    run_with_timeout_capture "$SIMCTL_TIMEOUT_SECS" env LC_ALL=C system_profiler SPAudioDataType || audio_rc=$?
+    audio_out="$TIMEOUT_CAPTURED_OUT"
+    if [[ "$audio_rc" -eq 0 ]] && is_confirmed_headless_audio "$audio_out"; then
+      run_privileged "macos:disable:com.apple.audiomxd" launchctl disable system/com.apple.audiomxd
+    fi
+  fi
 else
   SKIPPED+=("macos:daemons (launchctl not available)")
 fi

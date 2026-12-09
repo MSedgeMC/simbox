@@ -72,37 +72,71 @@ def png_pass_dimensions(width: int, height: int, interlace: int) -> list[tuple[i
     return specs
 
 
-def read_regular_png_bytes(path: Path) -> tuple[bytes | None, dict[str, Any]]:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+def read_regular_png_bytes_with_identity(
+    path: Path | str,
+    *,
+    dir_fd: int | None = None,
+) -> tuple[bytes | None, dict[str, Any], tuple[int, int, int, int, int] | None]:
+    """Read a regular PNG file and return ``(bytes, err, (dev, ino, size, mtime_ns, ctime_ns))``."""
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
     try:
-        fd = os.open(path, flags)
+        fd = os.open(path, flags, dir_fd=dir_fd) if dir_fd is not None else os.open(path, flags)
     except OSError as exc:
-        return None, {"reason": f"file_unreadable: {exc}"}
+        return None, {"reason": f"file_unreadable: {exc}"}, None
 
     try:
-        fstat = os.fstat(fd)
-        if not stat.S_ISREG(fstat.st_mode):
-            return None, {"reason": "not_regular_file"}
-        file_size = int(fstat.st_size)
+        fstat_before = os.fstat(fd)
+        if not stat.S_ISREG(fstat_before.st_mode):
+            return None, {"reason": "not_regular_file"}, None
+        file_size = int(fstat_before.st_size)
         if file_size < MIN_PNG_BYTES:
-            return None, {"reason": "file_too_small", "file_size": file_size}
+            return None, {"reason": "file_too_small", "file_size": file_size}, None
         if file_size > MAX_PNG_FILE_BYTES:
-            return None, {"reason": "file_too_large", "file_size": file_size}
+            return None, {"reason": "file_too_large", "file_size": file_size}, None
 
         with os.fdopen(fd, "rb") as fh:
             fd = -1
             data = fh.read(MAX_PNG_FILE_BYTES + 1)
+            fstat_after = os.fstat(fh.fileno())
     except OSError as exc:
-        return None, {"reason": f"read_error: {exc}"}
+        return None, {"reason": f"read_error: {exc}"}, None
     finally:
         if fd >= 0:
             os.close(fd)
 
     if len(data) > MAX_PNG_FILE_BYTES:
-        return None, {"reason": "file_too_large", "file_size": len(data)}
+        return None, {"reason": "file_too_large", "file_size": len(data)}, None
     if len(data) < MIN_PNG_BYTES:
-        return None, {"reason": "file_too_small", "file_size": len(data)}
-    return data, {}
+        return None, {"reason": "file_too_small", "file_size": len(data)}, None
+    if (
+        len(data) != file_size
+        or int(fstat_after.st_size) != file_size
+        or int(fstat_after.st_mtime_ns) != int(fstat_before.st_mtime_ns)
+        or int(fstat_after.st_ctime_ns) != int(fstat_before.st_ctime_ns)
+    ):
+        return None, {"reason": "file_changed_during_read"}, None
+    identity = (
+        int(fstat_after.st_dev),
+        int(fstat_after.st_ino),
+        int(fstat_after.st_size),
+        int(fstat_after.st_mtime_ns),
+        int(fstat_after.st_ctime_ns),
+    )
+    return data, {}, identity
+
+
+def read_regular_png_bytes(
+    path: Path | str,
+    *,
+    dir_fd: int | None = None,
+) -> tuple[bytes | None, dict[str, Any]]:
+    data, err, _identity = read_regular_png_bytes_with_identity(path, dir_fd=dir_fd)
+    return data, err
 
 
 def parse_and_validate_png_bytes(data: bytes) -> tuple[ParsedPng | None, dict[str, Any]]:
@@ -343,17 +377,40 @@ def parse_and_validate_png_bytes(data: bytes) -> tuple[ParsedPng | None, dict[st
     )
 
 
-def parse_and_validate_png_file(path: Path) -> tuple[ParsedPng | None, dict[str, Any]]:
+def parse_and_validate_png_file(
+    path: Path | str,
+    *,
+    dir_fd: int | None = None,
+) -> tuple[ParsedPng | None, dict[str, Any]]:
     """Read a regular PNG file (<= 100 MiB) and perform full RFC 2083 structural validation."""
-    data, read_err = read_regular_png_bytes(path)
+    data, read_err = read_regular_png_bytes(path, dir_fd=dir_fd)
     if data is None:
         return None, read_err
     return parse_and_validate_png_bytes(data)
 
 
-def validate_png_file(path: Path) -> tuple[bool, dict[str, Any]]:
+def validate_png_file_with_identity(
+    path: Path | str,
+    *,
+    dir_fd: int | None = None,
+) -> tuple[bool, dict[str, Any], tuple[int, int, int, int, int] | None]:
+    """Validate a regular PNG file and return ``(is_valid, meta_or_err, file_identity)``."""
+    data, read_err, identity = read_regular_png_bytes_with_identity(path, dir_fd=dir_fd)
+    if data is None:
+        return False, read_err, None
+    parsed, err = parse_and_validate_png_bytes(data)
+    if parsed is None:
+        return False, err, None
+    return True, dict(parsed.meta), identity
+
+
+def validate_png_file(
+    path: Path | str,
+    *,
+    dir_fd: int | None = None,
+) -> tuple[bool, dict[str, Any]]:
     """Return (is_valid, meta_or_error) after full RFC 2083 structural + CRC validation."""
-    parsed, err = parse_and_validate_png_file(path)
+    parsed, err = parse_and_validate_png_file(path, dir_fd=dir_fd)
     if parsed is None:
         return False, err
     return True, dict(parsed.meta)

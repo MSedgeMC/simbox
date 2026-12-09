@@ -1392,3 +1392,233 @@ class TestWave3CliCommands:
         assert jit_payload["ok"] is False
         assert jit_payload["type"] == "QmpError"
         assert "REIMS_CTL_DATA_DIR" in jit_payload["error"]
+
+
+class TestWave4LazyCliAndIphoneDuoCommands:
+    def test_import_simbox_cli_stays_lazy_without_heavy_submodules(self) -> None:
+        import os
+        import subprocess
+        import sys
+
+        code = (
+            "import sys, simbox.cli\n"
+            "forbidden = [\n"
+            "    'simbox.benchmark', 'simbox.doctor', 'simbox.drivers',\n"
+            "    'simbox.engine', 'simbox.iphone', 'simbox.macos27',\n"
+            "    'simbox.optimize', 'simbox.smoke', 'simbox.vm',\n"
+            "    'importlib.resources', 'http.client', 'urllib.request',\n"
+            "    'ssl', 'tarfile',\n"
+            "]\n"
+            "leaked = [m for m in forbidden if m in sys.modules]\n"
+            "assert not leaked, f'eagerly imported: {leaked}'\n"
+            "assert simbox.cli.main(['version']) == 0\n"
+            "leaked_after = [m for m in forbidden if m in sys.modules]\n"
+            "assert not leaked_after, f'version command imported: {leaked_after}'\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")},
+            timeout=15,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+
+    def test_wave4_optimize_iphone_displays_posture_screenshot_all_open_ui_and_launch_timeout(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from simbox.iphone import SimulatorDisplay
+
+        # 1. vm optimize --no-jemalloc --keep-legacy-hda
+        fake_opt = OptimizeReport(
+            vm_name="macos26",
+            vm_dir=tmp_path / "vm",
+            profile="q35-x86_64",
+            running=False,
+            steps=(OptimizeStep("jemalloc", "skipped", "Disabled via --no-jemalloc"),),
+        )
+        with patch("simbox.cli.optimize_vm", return_value=fake_opt) as mock_opt:
+            assert (
+                main(["vm", "optimize", "macos26", "--no-jemalloc", "--keep-legacy-hda", "--json"])
+                == 0
+            )
+            capsys.readouterr()
+            assert mock_opt.call_args.kwargs["enable_jemalloc"] is False
+            assert mock_opt.call_args.kwargs["disable_legacy_hda"] is False
+
+        # 2. iphone displays / display posture & power / open-ui / launch --timeout /
+        #    screenshot --display & --display all / smoke-test --display
+        cover = SimulatorDisplay(
+            screen_id="1",
+            name="LCD",
+            device_name="primary",
+            screen_type="Integrated",
+            width=1398,
+            height=2034,
+            scale=3,
+            colorspace="DCI-P3",
+            unique_id="768F4CAA-6A88-4016-9D58-0E175AAFB4BE",
+            role="cover",
+        )
+        inner = SimulatorDisplay(
+            screen_id="3",
+            name="LCD-1",
+            device_name="primary-1",
+            screen_type="Integrated",
+            width=2007,
+            height=2853,
+            scale=3,
+            colorspace="sRGB",
+            unique_id="E7B67C20-0B27-4507-8572-B4D74D879272",
+            role="inner",
+        )
+        shot_path = tmp_path / "duo.png"
+        cover_path = tmp_path / "duo-cover.png"
+        inner_path = tmp_path / "duo-inner.png"
+
+        with (
+            patch("simbox.cli.IphoneBridge.list_displays", return_value=[cover, inner]),
+            patch(
+                "simbox.cli.IphoneBridge.set_posture", return_value="Set posture unfolded"
+            ) as m_p,
+            patch(
+                "simbox.cli.IphoneBridge.set_display_power", return_value="Set display 1 off"
+            ) as m_pw,
+            patch("simbox.cli.IphoneBridge.open_ui", return_value="Opened DeviceHub.app") as m_ui,
+            patch("simbox.cli.IphoneBridge.launch_app", return_value="com.app: 42") as m_launch,
+            patch("simbox.cli.IphoneBridge.screenshot", return_value=shot_path) as m_shot,
+            patch(
+                "simbox.cli.IphoneBridge.screenshot_all",
+                return_value=[(cover, cover_path), (inner, inner_path)],
+            ) as m_shot_all,
+            patch(
+                "simbox.cli.run_iphone_smoke_test",
+                return_value=SmokeTestResult(
+                    vm_name="macos27",
+                    device_udid="12345678-1234-1234-1234-1234567890AB",
+                    device_name="iPhone Duo",
+                    runtime="iOS 27.2",
+                    url_opened="https://example.com",
+                    screenshot_path=shot_path,
+                    screenshot_bytes=1234,
+                    non_blank=True,
+                    elapsed_seconds=1.2,
+                    steps=[],
+                    passed=True,
+                ),
+            ) as m_smoke,
+        ):
+            assert main(["iphone", "displays", "macos27", "booted"]) == 0
+            disp_table = capsys.readouterr().out
+            assert "1398x2034" in disp_table and "cover" in disp_table and "inner" in disp_table
+
+            assert main(["iphone", "displays", "macos27", "booted", "--json"]) == 0
+            disp_json = json.loads(capsys.readouterr().out)
+            assert [d["role"] for d in disp_json] == ["cover", "inner"]
+
+            assert (
+                main(["iphone", "display", "macos27", "booted", "--posture", "unfolded", "--json"])
+                == 0
+            )
+            posture_json = json.loads(capsys.readouterr().out)
+            assert posture_json["ok"] is True and posture_json["posture"] == "unfolded"
+            m_p.assert_called_once_with("booted", "unfolded")
+
+            assert (
+                main(
+                    [
+                        "iphone",
+                        "display",
+                        "macos27",
+                        "booted",
+                        "--display",
+                        "cover",
+                        "--power",
+                        "off",
+                        "--json",
+                    ]
+                )
+                == 0
+            )
+            power_json = json.loads(capsys.readouterr().out)
+            assert power_json["ok"] is True and power_json["power"] == "off"
+            m_pw.assert_called_once_with("booted", "cover", False)
+
+            # Invalid iphone display flag combinations rejected cleanly.
+            for bad_args in (
+                ["iphone", "display", "macos27", "booted", "--json"],
+                ["iphone", "display", "macos27", "booted", "--display", "cover", "--json"],
+                [
+                    "iphone",
+                    "display",
+                    "macos27",
+                    "booted",
+                    "--posture",
+                    "folded",
+                    "--power",
+                    "on",
+                    "--json",
+                ],
+            ):
+                assert main(bad_args) == 1
+                err_json = json.loads(capsys.readouterr().out)
+                assert err_json["ok"] is False and err_json["type"] == "IphoneBridgeError"
+
+            assert main(["iphone", "open-ui", "macos27", "--json"]) == 0
+            ui_json = json.loads(capsys.readouterr().out)
+            assert ui_json["ok"] is True and "DeviceHub.app" in ui_json["message"]
+            m_ui.assert_called_once_with(None)
+
+            assert (
+                main(["iphone", "launch", "macos27", "booted", "com.app", "--timeout", "90"]) == 0
+            )
+            capsys.readouterr()
+            m_launch.assert_called_once_with("booted", "com.app", timeout=90.0)
+
+            assert (
+                main(
+                    [
+                        "iphone",
+                        "screenshot",
+                        "macos27",
+                        "booted",
+                        "--out",
+                        str(shot_path),
+                        "--display",
+                        "inner",
+                        "--timeout",
+                        "30",
+                        "--json",
+                    ]
+                )
+                == 0
+            )
+            shot_single = json.loads(capsys.readouterr().out)
+            assert shot_single == {"ok": True, "path": str(shot_path), "display": "inner"}
+            m_shot.assert_called_once_with("booted", shot_path, display="inner", timeout=30.0)
+
+            assert (
+                main(
+                    [
+                        "iphone",
+                        "screenshot",
+                        "macos27",
+                        "booted",
+                        "--out",
+                        str(shot_path),
+                        "--display",
+                        "all",
+                        "--json",
+                    ]
+                )
+                == 0
+            )
+            shot_all_json = json.loads(capsys.readouterr().out)
+            assert shot_all_json["ok"] is True
+            assert len(shot_all_json["captures"]) == 2
+            m_shot_all.assert_called_once_with("booted", shot_path, timeout=60.0)
+
+            assert main(["iphone", "smoke-test", "macos27", "--display", "inner", "--json"]) == 0
+            capsys.readouterr()
+            assert m_smoke.call_args.kwargs["display"] == "inner"

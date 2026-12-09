@@ -6,7 +6,6 @@ import errno
 import fcntl
 import hashlib
 import hmac
-import http.client
 import json
 import logging
 import os
@@ -17,17 +16,17 @@ import shlex
 import shutil
 import stat
 import subprocess
-import tarfile
 import tempfile
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
-from typing import Any, BinaryIO
+from typing import TYPE_CHECKING, Any, BinaryIO
+
+if TYPE_CHECKING:
+    import urllib.request
 
 from simbox import __version__
 from simbox.errors import (
@@ -131,6 +130,192 @@ _DEFAULT_TCG_TB_SIZE_MB = 2048
 _SOURCE_INSTALL_LOCK_NAME = ".source-install.lock"
 _SHARED_SOURCE_INSTALL_LOCK_NAME = ".simbox-source-install.lock"
 _HOST_RS_VMAPPLE_TCG_LINE = '(Profile::VmappleArm64, "tcg") => "tcg,thread=multi",'
+_QEMU_RS_VIRTIO_BLOCK = (
+    "        DiskController::Virtio => push(&[\n"
+    '            "-object",\n'
+    '            "iothread,id=io0",\n'
+    '            "-drive",\n'
+    '            &format!("{disk},discard=unmap"),\n'
+    '            "-device",\n'
+    '            "virtio-blk-pci,drive=disk,iothread=io0,addr=0x6",\n'
+    "        ]),"
+)
+_QEMU_RS_VIRTIO_PATCHED_URING = (
+    "        DiskController::Virtio => {\n"
+    '            #[cfg(target_os = "linux")]\n'
+    "            fn simbox_io_uring_usable(\n"
+    "                extra_env: &std::collections::BTreeMap<String, String>,\n"
+    "            ) -> bool {\n"
+    "                let disabled = extra_env\n"
+    '                    .get("REIMS_DISABLE_IO_URING")\n'
+    "                    .map(String::as_str)\n"
+    "                    .map_or_else(\n"
+    '                        || std::env::var("REIMS_DISABLE_IO_URING").as_deref() == Ok("1"),\n'
+    '                        |v| v == "1",\n'
+    "                    );\n"
+    "                if disabled {\n"
+    "                    return false;\n"
+    "                }\n"
+    "                let mut params = [0u64; 15];\n"
+    "                let fd = unsafe {\n"
+    "                    libc::syscall(\n"
+    "                        libc::SYS_io_uring_setup,\n"
+    "                        1u32 as libc::c_uint,\n"
+    "                        params.as_mut_ptr().cast::<libc::c_void>(),\n"
+    "                    )\n"
+    "                };\n"
+    "                if fd >= 0 {\n"
+    "                    unsafe { libc::close(fd as libc::c_int) };\n"
+    "                    true\n"
+    "                } else {\n"
+    "                    false\n"
+    "                }\n"
+    "            }\n"
+    '            #[cfg(not(target_os = "linux"))]\n'
+    "            fn simbox_io_uring_usable(\n"
+    "                _extra_env: &std::collections::BTreeMap<String, String>,\n"
+    "            ) -> bool {\n"
+    "                false\n"
+    "            }\n"
+    "            let use_uring =\n"
+    "                ctx.host.os == Os::Linux && simbox_io_uring_usable(&c.extra_env);\n"
+    '            let aio_opt = if use_uring { ",aio=io_uring" } else { "" };\n'
+    "            push(&[\n"
+    '                "-object",\n'
+    '                "iothread,id=io0",\n'
+    '                "-drive",\n'
+    '                &format!("{disk},discard=unmap{aio_opt}"),\n'
+    '                "-device",\n'
+    '                "virtio-blk-pci,drive=disk,iothread=io0,num-queues=4,addr=0x6",\n'
+    "            ]);\n"
+    "        }"
+)
+_QEMU_RS_VIRTIO_PATCHED_NO_URING = (
+    "        DiskController::Virtio => push(&[\n"
+    '            "-object",\n'
+    '            "iothread,id=io0",\n'
+    '            "-drive",\n'
+    '            &format!("{disk},discard=unmap"),\n'
+    '            "-device",\n'
+    '            "virtio-blk-pci,drive=disk,iothread=io0,num-queues=4,addr=0x6",\n'
+    "        ]),"
+)
+_QEMU_RS_VMAPPLE_BLOCK = (
+    "    push(&[\n"
+    '        "-drive",\n'
+    '        &format!("file={aux},if=pflash,format=raw"),\n'
+    '        "-drive",\n'
+    '        &format!("file={disk},if=pflash,format={format}"),\n'
+    '        "-drive",\n'
+    '        &format!("file={aux},if=none,id=aux,format=raw"),\n'
+    '        "-drive",\n'
+    '        &format!("file={disk},if=none,id=root,format={format}"),\n'
+    '        "-device",\n'
+    '        "vmapple-virtio-blk-pci,variant=aux,drive=aux",\n'
+    '        "-device",\n'
+    '        "vmapple-virtio-blk-pci,variant=root,drive=root",\n'
+    "    ]);"
+)
+_QEMU_RS_VMAPPLE_PATCHED_URING = (
+    "    let vmapple_aio_opt = {\n"
+    '        #[cfg(target_os = "linux")]\n'
+    "        fn simbox_io_uring_usable(\n"
+    "            extra_env: &std::collections::BTreeMap<String, String>,\n"
+    "        ) -> bool {\n"
+    "            let disabled = extra_env\n"
+    '                .get("REIMS_DISABLE_IO_URING")\n'
+    "                .map(String::as_str)\n"
+    "                .map_or_else(\n"
+    '                    || std::env::var("REIMS_DISABLE_IO_URING").as_deref() == Ok("1"),\n'
+    '                    |v| v == "1",\n'
+    "                );\n"
+    "            if disabled {\n"
+    "                return false;\n"
+    "            }\n"
+    "            let mut params = [0u64; 15];\n"
+    "            let fd = unsafe {\n"
+    "                libc::syscall(\n"
+    "                    libc::SYS_io_uring_setup,\n"
+    "                    1u32 as libc::c_uint,\n"
+    "                    params.as_mut_ptr().cast::<libc::c_void>(),\n"
+    "                )\n"
+    "            };\n"
+    "            if fd >= 0 {\n"
+    "                unsafe { libc::close(fd as libc::c_int) };\n"
+    "                true\n"
+    "            } else {\n"
+    "                false\n"
+    "            }\n"
+    "        }\n"
+    '        #[cfg(not(target_os = "linux"))]\n'
+    "        fn simbox_io_uring_usable(\n"
+    "            _extra_env: &std::collections::BTreeMap<String, String>,\n"
+    "        ) -> bool {\n"
+    "            false\n"
+    "        }\n"
+    "        if ctx.host.os == Os::Linux && simbox_io_uring_usable(&c.extra_env) {\n"
+    '            ",aio=io_uring"\n'
+    "        } else {\n"
+    '            ""\n'
+    "        }\n"
+    "    };\n"
+    "    push(&[\n"
+    '        "-object",\n'
+    '        "iothread,id=io0",\n'
+    '        "-drive",\n'
+    '        &format!("file={aux},if=pflash,format=raw"),\n'
+    '        "-drive",\n'
+    '        &format!("file={disk},if=pflash,format={format}"),\n'
+    '        "-drive",\n'
+    '        &format!("file={aux},if=none,id=aux,format=raw"),\n'
+    '        "-drive",\n'
+    "        &format!(\n"
+    '            "file={disk},if=none,id=root,format={format}{vmapple_aio_opt},discard=unmap"\n'
+    "        ),\n"
+    '        "-device",\n'
+    '        "vmapple-virtio-blk-pci,variant=aux,drive=aux",\n'
+    '        "-device",\n'
+    '        "vmapple-virtio-blk-pci,variant=root,drive=root,iothread=io0",\n'
+    "    ]);"
+)
+_QEMU_RS_VMAPPLE_PATCHED_NO_URING = (
+    "    push(&[\n"
+    '        "-object",\n'
+    '        "iothread,id=io0",\n'
+    '        "-drive",\n'
+    '        &format!("file={aux},if=pflash,format=raw"),\n'
+    '        "-drive",\n'
+    '        &format!("file={disk},if=pflash,format={format}"),\n'
+    '        "-drive",\n'
+    '        &format!("file={aux},if=none,id=aux,format=raw"),\n'
+    '        "-drive",\n'
+    '        &format!("file={disk},if=none,id=root,format={format},discard=unmap"),\n'
+    '        "-device",\n'
+    '        "vmapple-virtio-blk-pci,variant=aux,drive=aux",\n'
+    '        "-device",\n'
+    '        "vmapple-virtio-blk-pci,variant=root,drive=root,iothread=io0",\n'
+    "    ]);"
+)
+_QEMU_RS_LEGACY_HDA_BLOCK = (
+    "    if c.audio.enabled {\n"
+    '        let sound = virtio_sound(vm, ctx, Some(("0x7", "0x8")));\n'
+    "        push(&sound.iter().map(String::as_str).collect::<Vec<_>>());\n"
+    "        // At ICH9's own slot for it.\n"
+    '        push(&["-device", "ich9-intel-hda,id=hda,addr=0x1b"]);\n'
+    '        push(&["-device", "hda-output,bus=hda.0,audiodev=snd0"]);\n'
+    "    }"
+)
+_QEMU_RS_LEGACY_HDA_PATCHED = (
+    "    if c.audio.enabled {\n"
+    '        let sound = virtio_sound(vm, ctx, Some(("0x7", "0x8")));\n'
+    "        push(&sound.iter().map(String::as_str).collect::<Vec<_>>());\n"
+    '        if c.extra_env.get("REIMS_NO_LEGACY_HDA").map(String::as_str) != Some("1") {\n'
+    "            // At ICH9's own slot for it.\n"
+    '            push(&["-device", "ich9-intel-hda,id=hda,addr=0x1b"]);\n'
+    '            push(&["-device", "hda-output,bus=hda.0,audiodev=snd0"]);\n'
+    "        }\n"
+    "    }"
+)
 _COMPANION_TOOLS: tuple[str, ...] = ("reims-vgpu-compile", "reims-restore", "reims-util")
 _BIN_COMPANION_TOOLS: tuple[str, ...] = ("reims-restore", "reims-util")
 
@@ -199,6 +384,10 @@ class EngineStatus:
     qom_cast_debug_disabled: bool | None = None
     io_uring_enabled: bool | None = None
     io_uring_state: str | None = None
+    qemu_storage_tuned: bool | None = None
+    virtio_io_uring_patched: bool | None = None
+    vmapple_iothread_patched: bool | None = None
+    legacy_hda_gated: bool | None = None
     warnings: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
@@ -227,6 +416,10 @@ class EngineStatus:
             "qom_cast_debug_disabled": self.qom_cast_debug_disabled,
             "io_uring_enabled": self.io_uring_enabled,
             "io_uring_state": self.io_uring_state,
+            "qemu_storage_tuned": self.qemu_storage_tuned,
+            "virtio_io_uring_patched": self.virtio_io_uring_patched,
+            "vmapple_iothread_patched": self.vmapple_iothread_patched,
+            "legacy_hda_gated": self.legacy_hda_gated,
             "warnings": list(self.warnings),
         }
 
@@ -319,49 +512,71 @@ def _validate_https_url(url: str, *, allowed_hosts: frozenset[str]) -> str:
     return url
 
 
-class _AllowlistedRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Redirect handler enforcing HTTPS, hostname allowlist, and max redirect hops."""
+def _get_redirect_handler_class() -> type[Any]:
+    """Lazily define _AllowlistedRedirectHandler to avoid eager urllib.request imports."""
+    existing = globals().get("_AllowlistedRedirectHandler")
+    if existing is not None:
+        return existing
 
-    def __init__(
-        self,
-        allowed_hosts: frozenset[str],
-        *,
-        max_redirects: int = _MAX_REDIRECTS,
-    ) -> None:
-        super().__init__()
-        self._allowed_hosts = allowed_hosts
-        self._max_redirects = max_redirects
-        self._redirect_count = 0
+    import urllib.request
 
-    def redirect_request(
-        self,
-        req: urllib.request.Request,
-        fp: Any,
-        code: int,
-        msg: str,
-        headers: Any,
-        newurl: str,
-    ) -> urllib.request.Request | None:
-        self._redirect_count += 1
-        try:
-            if self._redirect_count > self._max_redirects:
-                raise EngineInstallError(
-                    f"Too many HTTP redirects (>{self._max_redirects}) for {req.full_url}"
-                )
-            resolved_url = urllib.parse.urljoin(req.full_url, newurl)
-            _validate_https_url(resolved_url, allowed_hosts=self._allowed_hosts)
-        except Exception:
-            if fp is not None:
-                with contextlib.suppress(Exception):
-                    fp.close()
-            raise
-        return super().redirect_request(req, fp, code, msg, headers, resolved_url)
+    class _AllowlistedRedirectHandler(urllib.request.HTTPRedirectHandler):
+        """Redirect handler enforcing HTTPS, hostname allowlist, and max redirect hops."""
+
+        def __init__(
+            self,
+            allowed_hosts: frozenset[str],
+            *,
+            max_redirects: int = _MAX_REDIRECTS,
+        ) -> None:
+            super().__init__()
+            self._allowed_hosts = allowed_hosts
+            self._max_redirects = max_redirects
+            self._redirect_count = 0
+
+        def redirect_request(
+            self,
+            req: urllib.request.Request,
+            fp: Any,
+            code: int,
+            msg: str,
+            headers: Any,
+            newurl: str,
+        ) -> urllib.request.Request | None:
+            self._redirect_count += 1
+            try:
+                if self._redirect_count > self._max_redirects:
+                    raise EngineInstallError(
+                        f"Too many HTTP redirects (>{self._max_redirects}) for {req.full_url}"
+                    )
+                resolved_url = urllib.parse.urljoin(req.full_url, newurl)
+                _validate_https_url(resolved_url, allowed_hosts=self._allowed_hosts)
+            except Exception:
+                if fp is not None:
+                    with contextlib.suppress(Exception):
+                        fp.close()
+                raise
+            return super().redirect_request(req, fp, code, msg, headers, resolved_url)
+
+    globals()["_AllowlistedRedirectHandler"] = _AllowlistedRedirectHandler
+    return _AllowlistedRedirectHandler
+
+
+def __getattr__(name: str) -> Any:
+    if name == "_AllowlistedRedirectHandler":
+        return _get_redirect_handler_class()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | {"_AllowlistedRedirectHandler"})
 
 
 def _build_url_opener(allowed_hosts: frozenset[str]) -> urllib.request.OpenerDirector:
-    return urllib.request.build_opener(
-        _AllowlistedRedirectHandler(allowed_hosts, max_redirects=_MAX_REDIRECTS)
-    )
+    import urllib.request
+
+    handler_cls = _get_redirect_handler_class()
+    return urllib.request.build_opener(handler_cls(allowed_hosts, max_redirects=_MAX_REDIRECTS))
 
 
 def _read_bounded_stream(
@@ -599,6 +814,8 @@ def _verify_extracted_symlinks(dest_root: Path) -> None:
 
 def safe_extract_tar_gz(archive_path: Path, dest_dir: Path) -> Path:
     """Safely extract a .tar.gz archive, blocking tar-slip, special nodes, bombs, and escapes."""
+    import tarfile
+
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest_root = dest_dir.resolve()
 
@@ -1400,6 +1617,89 @@ def _patch_reims_ctl_tcg_tb_size(
     return patched, patched != host_rs_text
 
 
+@dataclass(frozen=True)
+class QemuRsPatchResult:
+    """Result of patching crates/reims-ctl/src/qemu.rs for storage & legacy HDA tuning."""
+
+    patched_text: str
+    changed: bool
+    qemu_storage_tuned: bool
+    virtio_io_uring_patched: bool
+    vmapple_iothread_patched: bool
+    legacy_hda_gated: bool
+
+
+def _apply_exact_qemu_rs_block(
+    text: str,
+    original: str,
+    target: str,
+    *,
+    label: str,
+) -> tuple[str, bool]:
+    """Replace an exact anchor block once, or confirm the exact target is already present."""
+    orig_hits = text.count(original)
+    if orig_hits == 1:
+        return text.replace(original, target, 1), True
+    if orig_hits == 0:
+        target_hits = text.count(target)
+        if target_hits == 1:
+            return text, False
+    raise EngineInstallError(
+        f"Could not uniquely locate {label} anchor in crates/reims-ctl/src/qemu.rs "
+        f"(found {orig_hits} match(es))",
+        hint=(
+            "Upstream reims-vgpu crates/reims-ctl/src/qemu.rs format may have changed; "
+            "re-run with --no-optimize-tcg."
+        ),
+    )
+
+
+def _patch_reims_ctl_qemu_rs(
+    qemu_rs_text: str,
+    *,
+    io_uring_enabled: bool = False,
+) -> QemuRsPatchResult:
+    """Patch crates/reims-ctl/src/qemu.rs for virtio multiqueue/io_uring, vmapple iothread, HDA."""
+    if not isinstance(io_uring_enabled, bool):
+        raise EngineInstallError(f"io_uring_enabled must be a bool, got {io_uring_enabled!r}")
+
+    virtio_target = (
+        _QEMU_RS_VIRTIO_PATCHED_URING if io_uring_enabled else _QEMU_RS_VIRTIO_PATCHED_NO_URING
+    )
+    vmapple_target = (
+        _QEMU_RS_VMAPPLE_PATCHED_URING if io_uring_enabled else _QEMU_RS_VMAPPLE_PATCHED_NO_URING
+    )
+
+    working = qemu_rs_text
+    working, virtio_changed = _apply_exact_qemu_rs_block(
+        working,
+        _QEMU_RS_VIRTIO_BLOCK,
+        virtio_target,
+        label="q35 DiskController::Virtio",
+    )
+    working, vmapple_changed = _apply_exact_qemu_rs_block(
+        working,
+        _QEMU_RS_VMAPPLE_BLOCK,
+        vmapple_target,
+        label="vmapple root block device",
+    )
+    working, hda_changed = _apply_exact_qemu_rs_block(
+        working,
+        _QEMU_RS_LEGACY_HDA_BLOCK,
+        _QEMU_RS_LEGACY_HDA_PATCHED,
+        label="q35 legacy HDA audio",
+    )
+    changed = virtio_changed or vmapple_changed or hda_changed
+    return QemuRsPatchResult(
+        patched_text=working,
+        changed=changed,
+        qemu_storage_tuned=True,
+        virtio_io_uring_patched=io_uring_enabled,
+        vmapple_iothread_patched=True,
+        legacy_hda_gated=True,
+    )
+
+
 def _append_native_rustflags(existing: str | None) -> str:
     """Append `-C target-cpu=native` to RUSTFLAGS unless target-cpu is already set."""
     raw = (existing or "").strip()
@@ -2093,6 +2393,14 @@ def get_engine_status(paths: SimboxPaths) -> EngineStatus:
         io_uring_state = "auto"
     else:
         io_uring_state = None
+    raw_storage_tuned = manifest.get("qemu_storage_tuned")
+    qemu_storage_tuned = raw_storage_tuned if isinstance(raw_storage_tuned, bool) else None
+    raw_virtio_uring = manifest.get("virtio_io_uring_patched") if qemu_verified else None
+    virtio_io_uring_patched = raw_virtio_uring if isinstance(raw_virtio_uring, bool) else None
+    raw_vmapple_io = manifest.get("vmapple_iothread_patched")
+    vmapple_iothread_patched = raw_vmapple_io if isinstance(raw_vmapple_io, bool) else None
+    raw_legacy_hda = manifest.get("legacy_hda_gated")
+    legacy_hda_gated = raw_legacy_hda if isinstance(raw_legacy_hda, bool) else None
 
     return EngineStatus(
         installed=reims_ctl is not None,
@@ -2114,6 +2422,10 @@ def get_engine_status(paths: SimboxPaths) -> EngineStatus:
         qom_cast_debug_disabled=qom_cast_debug_disabled,
         io_uring_enabled=io_uring_enabled,
         io_uring_state=io_uring_state,
+        qemu_storage_tuned=qemu_storage_tuned,
+        virtio_io_uring_patched=virtio_io_uring_patched,
+        vmapple_iothread_patched=vmapple_iothread_patched,
+        legacy_hda_gated=legacy_hda_gated,
     )
 
 
@@ -2220,6 +2532,10 @@ def _fetch_releases(
     tag: str | None = None,
     timeout: float = 30.0,
 ) -> list[dict[str, Any]]:
+    import http.client
+    import urllib.error
+    import urllib.request
+
     base_url = api_url.rstrip("/")
     if tag is not None:
         quoted_tag = urllib.parse.quote(tag, safe="")
@@ -2288,6 +2604,10 @@ def _download_to_file(
     *,
     max_bytes: int = MAX_ARCHIVE_DOWNLOAD_BYTES,
 ) -> Path:
+    import http.client
+    import urllib.error
+    import urllib.request
+
     _validate_https_url(url, allowed_hosts=_ALLOWED_DOWNLOAD_HOSTS)
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     opener = _build_url_opener(_ALLOWED_DOWNLOAD_HOSTS)
@@ -2743,6 +3063,8 @@ def install_engine_from_source(
     qemu_data_root = _resolve_source_installed_qemu_data_root(env, src_dir)
     qemu_cache_root = _resolve_source_installed_qemu_cache_root(env, src_dir)
     cargo_target_root = _resolve_cargo_target_dir(env, src_dir)
+    if cargo_target_root is not None and not Path(env["CARGO_TARGET_DIR"]).is_absolute():
+        env["CARGO_TARGET_DIR"] = str(cargo_target_root)
     shared_lock_dirs: list[Path] = []
     src_has_git = (src_dir / ".git").exists()
     for dest_root in (resolved_cargo_root, qemu_data_root, qemu_cache_root, cargo_target_root):
@@ -2837,13 +3159,21 @@ def install_engine_from_source(
         )
 
         host_rs = src_dir / "crates" / "reims-ctl" / "src" / "host.rs"
+        qemu_rs = src_dir / "crates" / "reims-ctl" / "src" / "qemu.rs"
         original_script: str | None = None
         script_mode: int | None = None
         script_patched = False
         original_host_rs: str | None = None
         host_rs_mode: int | None = None
         host_rs_patched = False
+        original_qemu_rs: str | None = None
+        qemu_rs_mode: int | None = None
+        qemu_rs_patched = False
         applied_tcg_tb_size_mb: int | None = None
+        applied_qemu_storage_tuned: bool | None = None
+        applied_virtio_io_uring_patched: bool | None = None
+        applied_vmapple_iothread_patched: bool | None = None
+        applied_legacy_hda_gated: bool | None = None
         qom_cast_debug_disabled: bool | None = None
         io_uring_enabled: bool | None = None
         io_uring_state: str | None = None
@@ -2917,7 +3247,7 @@ def install_engine_from_source(
                     install_script,
                 )
 
-            if want_tcg_tb_2g:
+            if want_tcg_tb_2g or optimize_tcg:
                 for parent_dir in (
                     src_dir / "crates",
                     src_dir / "crates" / "reims-ctl",
@@ -2931,27 +3261,48 @@ def install_engine_from_source(
                                 "symlinks."
                             ),
                         )
-                if os.path.lexists(host_rs):
-                    original_host_rs, host_rs_mode = _read_repo_source_text(host_rs, src_dir)
-                    patched_host_rs, host_changed = _patch_reims_ctl_tcg_tb_size(
-                        original_host_rs,
-                        tb_size_mb=_DEFAULT_TCG_TB_SIZE_MB,
-                    )
-                    if host_changed:
-                        host_rs_patched = True
-                        try:
-                            atomic_write_text(host_rs, patched_host_rs, mode=host_rs_mode)
-                        except OSError as exc:
-                            raise EngineInstallError(
-                                f"Failed to patch {host_rs} for TCG TB cache size: {exc}",
-                                hint="Check permissions on the cloned reims-vgpu source directory.",
-                            ) from exc
-                        applied_tcg_tb_size_mb = _DEFAULT_TCG_TB_SIZE_MB
-                    elif (
-                        f'(Profile::VmappleArm64, "tcg") => '
-                        f'"tcg,thread=multi,tb-size={_DEFAULT_TCG_TB_SIZE_MB}",'
-                    ) in original_host_rs:
-                        applied_tcg_tb_size_mb = _DEFAULT_TCG_TB_SIZE_MB
+
+            if want_tcg_tb_2g and os.path.lexists(host_rs):
+                original_host_rs, host_rs_mode = _read_repo_source_text(host_rs, src_dir)
+                patched_host_rs, host_changed = _patch_reims_ctl_tcg_tb_size(
+                    original_host_rs,
+                    tb_size_mb=_DEFAULT_TCG_TB_SIZE_MB,
+                )
+                if host_changed:
+                    host_rs_patched = True
+                    try:
+                        atomic_write_text(host_rs, patched_host_rs, mode=host_rs_mode)
+                    except OSError as exc:
+                        raise EngineInstallError(
+                            f"Failed to patch {host_rs} for TCG TB cache size: {exc}",
+                            hint="Check permissions on the cloned reims-vgpu source directory.",
+                        ) from exc
+                    applied_tcg_tb_size_mb = _DEFAULT_TCG_TB_SIZE_MB
+                elif (
+                    f'(Profile::VmappleArm64, "tcg") => '
+                    f'"tcg,thread=multi,tb-size={_DEFAULT_TCG_TB_SIZE_MB}",'
+                ) in original_host_rs:
+                    applied_tcg_tb_size_mb = _DEFAULT_TCG_TB_SIZE_MB
+
+            if optimize_tcg and os.path.lexists(qemu_rs):
+                original_qemu_rs, qemu_rs_mode = _read_repo_source_text(qemu_rs, src_dir)
+                qemu_patch = _patch_reims_ctl_qemu_rs(
+                    original_qemu_rs,
+                    io_uring_enabled=(io_uring_enabled is True),
+                )
+                if qemu_patch.changed:
+                    try:
+                        atomic_write_text(qemu_rs, qemu_patch.patched_text, mode=qemu_rs_mode)
+                    except OSError as exc:
+                        raise EngineInstallError(
+                            f"Failed to patch {qemu_rs} for QEMU storage/HDA tuning: {exc}",
+                            hint="Check permissions on the cloned reims-vgpu source directory.",
+                        ) from exc
+                    qemu_rs_patched = True
+                applied_qemu_storage_tuned = qemu_patch.qemu_storage_tuned
+                applied_virtio_io_uring_patched = qemu_patch.virtio_io_uring_patched
+                applied_vmapple_iothread_patched = qemu_patch.vmapple_iothread_patched
+                applied_legacy_hda_gated = qemu_patch.legacy_hda_gated
 
             _run_checked(
                 [bash_bin, str(install_script), "--yes"],
@@ -2984,6 +3335,18 @@ def install_engine_from_source(
                     )
                     logger.warning("%s", warn_msg)
                     cleanup_warnings.append(warn_msg)
+            if qemu_rs_patched and original_qemu_rs is not None:
+                try:
+                    atomic_write_text(qemu_rs, original_qemu_rs, mode=qemu_rs_mode)
+                except OSError as exc:
+                    rel_qemu_rs = qemu_rs.relative_to(src_dir).as_posix()
+                    warn_msg = (
+                        f"Failed to restore original {qemu_rs} after build ({exc}); "
+                        f"recover with: git -C {shlex.quote(str(src_dir))} "
+                        f"checkout -- {shlex.quote(rel_qemu_rs)}"
+                    )
+                    logger.warning("%s", warn_msg)
+                    cleanup_warnings.append(warn_msg)
 
         # Remove stale prebuilt symlink so find_reims_ctl() resolves the freshly built binary.
         if os.path.lexists(paths.engine_current_link):
@@ -3001,6 +3364,10 @@ def install_engine_from_source(
         else:
             applied_tcg_tb_size_mb = None
             rust_native_cpu = None
+            applied_qemu_storage_tuned = None
+            applied_virtio_io_uring_patched = None
+            applied_vmapple_iothread_patched = None
+            applied_legacy_hda_gated = None
 
         qemu_targets: tuple[tuple[str, str], ...] = (
             (("qemu_aarch64", "aarch64"),)
@@ -3030,6 +3397,7 @@ def install_engine_from_source(
             qom_cast_debug_disabled = None
             io_uring_enabled = None
             io_uring_state = None
+            applied_virtio_io_uring_patched = None
         elif "qemu_aarch64" not in binary_sha256:
             applied_tcg_tb_size_mb = None
 
@@ -3047,6 +3415,10 @@ def install_engine_from_source(
                 "qom_cast_debug_disabled": qom_cast_debug_disabled,
                 "io_uring_enabled": io_uring_enabled,
                 "io_uring_state": io_uring_state,
+                "qemu_storage_tuned": applied_qemu_storage_tuned,
+                "virtio_io_uring_patched": applied_virtio_io_uring_patched,
+                "vmapple_iothread_patched": applied_vmapple_iothread_patched,
+                "legacy_hda_gated": applied_legacy_hda_gated,
                 "binary_sha256": binary_sha256,
                 "installed_at": datetime.now(UTC).isoformat(),
             },

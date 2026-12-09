@@ -20,6 +20,7 @@ from simbox.optimize import (
     MAX_VM_CPUS,
     _read_bounded_regular_bytes,
     detect_btrfs_nocomp,
+    read_host_cpuinfo_flags,
 )
 from simbox.paths import (
     REIMS_CTL_CONFIG_DIR_ENV,
@@ -40,6 +41,7 @@ COW_REFLINK_FSTYPES: frozenset[str] = frozenset({"btrfs", "xfs"})
 
 _DEV_KVM = Path("/dev/kvm")
 _DEV_UDMABUF = Path("/dev/udmabuf")
+_PROC_CPUINFO = Path("/proc/cpuinfo")
 _PROC_MEMINFO = Path("/proc/meminfo")
 _PROC_MOUNTS = Path("/proc/mounts")
 _SYS_MGLRU_MIN_TTL_MS = Path("/sys/kernel/mm/lru_gen/min_ttl_ms")
@@ -892,6 +894,13 @@ def _check_kvm_tuning() -> CheckResult:
         details.append(f"halt_poll_ns={halt_poll_ns}")
     if amd_avic is not None:
         details.append(f"amd_avic={amd_avic}")
+        if amd_avic.strip().upper() in {"N", "0"} and "avic" in read_host_cpuinfo_flags(
+            _PROC_CPUINFO
+        ):
+            details.append(
+                "CPU supports AMD AVIC; optional kernel param kvm_amd.avic=1 "
+                "can reduce LAPIC VMEXITs"
+            )
 
     if thp_active == "never":
         return CheckResult(

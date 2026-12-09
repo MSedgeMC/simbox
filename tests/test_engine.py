@@ -5814,3 +5814,309 @@ esac
             install_engine_from_source(paths_uncloned, optimize_tcg=False)
         assert expected_rel_target in seen_lock_dirs
         assert not paths_uncloned.engine_source_dir.exists()
+
+
+class TestWave4QemuRsPatchingAndLazyEngineImports:
+    SAMPLE_QEMU_RS = """\
+fn q35(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
+    match q.controller() {
+        DiskController::Virtio => push(&[
+            "-object",
+            "iothread,id=io0",
+            "-drive",
+            &format!("{disk},discard=unmap"),
+            "-device",
+            "virtio-blk-pci,drive=disk,iothread=io0,addr=0x6",
+        ]),
+    }
+    if c.audio.enabled {
+        let sound = virtio_sound(vm, ctx, Some(("0x7", "0x8")));
+        push(&sound.iter().map(String::as_str).collect::<Vec<_>>());
+        // At ICH9's own slot for it.
+        push(&["-device", "ich9-intel-hda,id=hda,addr=0x1b"]);
+        push(&["-device", "hda-output,bus=hda.0,audiodev=snd0"]);
+    }
+    Ok(())
+}
+
+fn vmapple(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
+    push(&[
+        "-drive",
+        &format!("file={aux},if=pflash,format=raw"),
+        "-drive",
+        &format!("file={disk},if=pflash,format={format}"),
+        "-drive",
+        &format!("file={aux},if=none,id=aux,format=raw"),
+        "-drive",
+        &format!("file={disk},if=none,id=root,format={format}"),
+        "-device",
+        "vmapple-virtio-blk-pci,variant=aux,drive=aux",
+        "-device",
+        "vmapple-virtio-blk-pci,variant=root,drive=root",
+    ]);
+    Ok(())
+}
+"""
+
+    def test_patch_qemu_rs_with_and_without_io_uring_and_strict_anchors(self) -> None:
+        from simbox.engine import _patch_reims_ctl_qemu_rs
+
+        res_uring = _patch_reims_ctl_qemu_rs(self.SAMPLE_QEMU_RS, io_uring_enabled=True)
+        assert res_uring.changed is True
+        assert res_uring.qemu_storage_tuned is True
+        assert res_uring.virtio_io_uring_patched is True
+        assert res_uring.vmapple_iothread_patched is True
+        assert res_uring.legacy_hda_gated is True
+        assert res_uring.patched_text.count("simbox_io_uring_usable(&c.extra_env)") == 2
+        assert "libc::SYS_io_uring_setup" in res_uring.patched_text
+        assert "REIMS_DISABLE_IO_URING" in res_uring.patched_text
+        assert '&format!("{disk},discard=unmap{aio_opt}"),' in res_uring.patched_text
+        assert '"virtio-blk-pci,drive=disk,iothread=io0,num-queues=4,addr=0x6",' in (
+            res_uring.patched_text
+        )
+        assert (
+            '"file={disk},if=none,id=root,format={format}{vmapple_aio_opt},discard=unmap"'
+            in res_uring.patched_text
+        )
+        assert '"vmapple-virtio-blk-pci,variant=root,drive=root,iothread=io0",' in (
+            res_uring.patched_text
+        )
+        assert (
+            'if c.extra_env.get("REIMS_NO_LEGACY_HDA").map(String::as_str) != Some("1") {'
+            in res_uring.patched_text
+        )
+        assert 'let sound = virtio_sound(vm, ctx, Some(("0x7", "0x8")));' in res_uring.patched_text
+
+        # Idempotent on already-patched text.
+        res_again = _patch_reims_ctl_qemu_rs(res_uring.patched_text, io_uring_enabled=True)
+        assert res_again.changed is False
+        assert res_again.patched_text == res_uring.patched_text
+
+        # Without io_uring: never injects aio=io_uring, still upgrades num-queues=4 & vmapple.
+        res_no_uring = _patch_reims_ctl_qemu_rs(self.SAMPLE_QEMU_RS, io_uring_enabled=False)
+        assert res_no_uring.changed is True
+        assert res_no_uring.virtio_io_uring_patched is False
+        assert res_no_uring.qemu_storage_tuned is True
+        assert "aio=io_uring" not in res_no_uring.patched_text
+        assert "num-queues=4" in res_no_uring.patched_text
+        assert "file={disk},if=none,id=root,format={format},discard=unmap" in (
+            res_no_uring.patched_text
+        )
+        assert "vmapple-virtio-blk-pci,variant=root,drive=root,iothread=io0" in (
+            res_no_uring.patched_text
+        )
+
+        # Missing anchor raises strictly instead of silently no-oping.
+        with pytest.raises(EngineInstallError, match="DiskController::Virtio"):
+            _patch_reims_ctl_qemu_rs("fn main() {}\n", io_uring_enabled=True)
+
+        # Duplicate anchor raises strictly.
+        with pytest.raises(EngineInstallError, match="found 2 match"):
+            _patch_reims_ctl_qemu_rs(self.SAMPLE_QEMU_RS + self.SAMPLE_QEMU_RS)
+
+        # Non-bool io_uring_enabled rejected.
+        with pytest.raises(EngineInstallError, match="io_uring_enabled must be a bool"):
+            _patch_reims_ctl_qemu_rs(self.SAMPLE_QEMU_RS, io_uring_enabled=1)  # type: ignore[arg-type]
+
+    def test_source_install_patches_and_restores_qemu_rs_and_exports_abs_cargo_target_dir(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from simbox.cli import _format_engine_status
+
+        paths = SimboxPaths(home=tmp_path / "simbox_w4")
+        src_dir = paths.engine_source_dir
+        (src_dir / ".git").mkdir(parents=True)
+        scripts_dir = src_dir / "scripts"
+        scripts_dir.mkdir(parents=True)
+        install_script = scripts_dir / "install-ctl.sh"
+        install_script.write_text(
+            "#!/usr/bin/env bash\n"
+            "case $(uname -s)/$(uname -m) in\n"
+            "  Linux/x86_64)\n"
+            "    QEMU_CONFIGURE=(\n"
+            "      --enable-kvm\n"
+            "    )\n"
+            "    ;;\n"
+            "esac\n",
+            encoding="utf-8",
+        )
+        install_script.chmod(0o755)
+
+        crate_src = src_dir / "crates" / "reims-ctl" / "src"
+        crate_src.mkdir(parents=True)
+        qemu_rs = crate_src / "qemu.rs"
+        qemu_rs.write_text(self.SAMPLE_QEMU_RS, encoding="utf-8")
+
+        fake_cargo = tmp_path / "cargo_root"
+        fake_xdg = tmp_path / "xdg_data"
+        monkeypatch.setenv("CARGO_INSTALL_ROOT", str(fake_cargo))
+        monkeypatch.setenv("XDG_DATA_HOME", str(fake_xdg))
+        monkeypatch.setenv("CARGO_TARGET_DIR", "../rel_cargo_target")
+
+        observed_qemu_rs: list[str] = []
+        observed_target_dirs: list[str] = []
+
+        def fake_run(
+            cmd: list[str],
+            *,
+            cwd: Path | None = None,
+            env: dict[str, str] | None = None,
+            timeout: float = 300.0,
+        ) -> subprocess.CompletedProcess[str]:
+            if cmd[0].endswith("bash"):
+                observed_qemu_rs.append(qemu_rs.read_text(encoding="utf-8"))
+                assert env is not None
+                observed_target_dirs.append(env["CARGO_TARGET_DIR"])
+                ctl_bin = fake_cargo / "bin" / "reims-ctl"
+                ctl_bin.parent.mkdir(parents=True, exist_ok=True)
+                ctl_bin.write_bytes(b"#!/bin/sh\nexit 0\n")
+                ctl_bin.chmod(0o755)
+                qbin_dir = fake_xdg / "reims-ctl" / "qemu" / "current" / "bin"
+                qbin_dir.mkdir(parents=True, exist_ok=True)
+                for qname in ("qemu-system-x86_64", "qemu-system-aarch64"):
+                    qb = qbin_dir / qname
+                    qb.write_bytes(b"#!/bin/sh\nexit 0\n")
+                    qb.chmod(0o755)
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with (
+            patch("simbox.engine._ensure_free_disk_space"),
+            patch("simbox.engine.shutil.which", side_effect=lambda name: f"/usr/bin/{name}"),
+            patch("simbox.engine.platform.system", return_value="Linux"),
+            patch("simbox.engine.platform.machine", return_value="x86_64"),
+            patch("simbox.engine._pkg_config_exists", return_value=True),
+            patch("simbox.engine._detect_host_ram_bytes", return_value=16 * 1024**3),
+            patch("simbox.engine._run_checked", side_effect=fake_run),
+            patch("simbox.engine.find_reims_ctl", return_value=fake_cargo / "bin" / "reims-ctl"),
+            patch(
+                "simbox.engine.find_qemu_binary",
+                side_effect=lambda arch, _p: (
+                    fake_xdg / "reims-ctl" / "qemu" / "current" / "bin" / f"qemu-system-{arch}"
+                ),
+            ),
+        ):
+            status = install_engine_from_source(paths, optimize_tcg=True)
+
+        # Build saw patched qemu.rs AND absolute resolved CARGO_TARGET_DIR.
+        assert len(observed_qemu_rs) == 1
+        assert "num-queues=4" in observed_qemu_rs[0]
+        assert "aio=io_uring" in observed_qemu_rs[0]
+        assert "REIMS_NO_LEGACY_HDA" in observed_qemu_rs[0]
+        assert observed_target_dirs == [str(src_dir.absolute() / "../rel_cargo_target")]
+        assert Path(observed_target_dirs[0]).is_absolute()
+
+        # Working tree restored verbatim after build!
+        assert qemu_rs.read_text(encoding="utf-8") == self.SAMPLE_QEMU_RS
+
+        # Status & manifest record storage/HDA flags and format cleanly.
+        assert status.qemu_storage_tuned is True
+        assert status.virtio_io_uring_patched is True
+        assert status.vmapple_iothread_patched is True
+        assert status.legacy_hda_gated is True
+        formatted = _format_engine_status(status)
+        assert "QEMU Storage:" in formatted
+        assert "virtio num-queues=4, vmapple iothread, io_uring" in formatted
+        assert "Legacy HDA Gate:" in formatted
+        assert "enabled (REIMS_NO_LEGACY_HDA)" in formatted
+
+        # Manifest tampering: modifying qemu-system-* invalidates virtio_io_uring_patched,
+        # while modifying reims-ctl invalidates all four storage/HDA flags.
+        ctl_bin_path = fake_cargo / "bin" / "reims-ctl"
+        qemu_x64_path = fake_xdg / "reims-ctl" / "qemu" / "current" / "bin" / "qemu-system-x86_64"
+        qemu_arm64_path = (
+            fake_xdg / "reims-ctl" / "qemu" / "current" / "bin" / "qemu-system-aarch64"
+        )
+        orig_ctl_bytes = ctl_bin_path.read_bytes()
+        orig_qemu_x64_bytes = qemu_x64_path.read_bytes()
+
+        with (
+            patch("simbox.engine.find_reims_ctl", return_value=ctl_bin_path),
+            patch(
+                "simbox.engine.find_qemu_binary",
+                side_effect=lambda arch, _p: qemu_x64_path if arch == "x86_64" else qemu_arm64_path,
+            ),
+        ):
+            qemu_x64_path.write_bytes(orig_qemu_x64_bytes + b"# tampered\n")
+            tampered_qemu_status = get_engine_status(paths)
+            assert tampered_qemu_status.virtio_io_uring_patched is None
+            assert tampered_qemu_status.qemu_storage_tuned is True
+            assert tampered_qemu_status.vmapple_iothread_patched is True
+            assert tampered_qemu_status.legacy_hda_gated is True
+
+            qemu_x64_path.write_bytes(orig_qemu_x64_bytes)
+            ctl_bin_path.write_bytes(orig_ctl_bytes + b"# tampered\n")
+            tampered_ctl_status = get_engine_status(paths)
+            assert tampered_ctl_status.qemu_storage_tuned is None
+            assert tampered_ctl_status.virtio_io_uring_patched is None
+            assert tampered_ctl_status.vmapple_iothread_patched is None
+            assert tampered_ctl_status.legacy_hda_gated is None
+            ctl_bin_path.write_bytes(orig_ctl_bytes)
+
+        # On build failure, qemu.rs MUST still be restored in finally.
+        def failing_run(
+            cmd: list[str],
+            *,
+            cwd: Path | None = None,
+            env: dict[str, str] | None = None,
+            timeout: float = 300.0,
+        ) -> subprocess.CompletedProcess[str]:
+            if cmd[0].endswith("bash"):
+                assert "num-queues=4" in qemu_rs.read_text(encoding="utf-8")
+                raise SubprocessError("build boom", cmd=cmd, returncode=1)
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with (
+            patch("simbox.engine._ensure_free_disk_space"),
+            patch("simbox.engine.shutil.which", side_effect=lambda name: f"/usr/bin/{name}"),
+            patch("simbox.engine.platform.system", return_value="Linux"),
+            patch("simbox.engine.platform.machine", return_value="x86_64"),
+            patch("simbox.engine._pkg_config_exists", return_value=False),
+            patch("simbox.engine._detect_host_ram_bytes", return_value=None),
+            patch("simbox.engine._run_checked", side_effect=failing_run),
+            pytest.raises(SubprocessError, match="build boom"),
+        ):
+            install_engine_from_source(paths, optimize_tcg=True)
+        assert qemu_rs.read_text(encoding="utf-8") == self.SAMPLE_QEMU_RS
+
+        # With optimize_tcg=False, qemu.rs is NOT patched at all.
+        observed_no_opt: list[str] = []
+
+        def no_opt_run(
+            cmd: list[str],
+            *,
+            cwd: Path | None = None,
+            env: dict[str, str] | None = None,
+            timeout: float = 300.0,
+        ) -> subprocess.CompletedProcess[str]:
+            if cmd[0].endswith("bash"):
+                observed_no_opt.append(qemu_rs.read_text(encoding="utf-8"))
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with (
+            patch("simbox.engine._ensure_free_disk_space"),
+            patch("simbox.engine.shutil.which", side_effect=lambda name: f"/usr/bin/{name}"),
+            patch("simbox.engine._run_checked", side_effect=no_opt_run),
+        ):
+            install_engine_from_source(paths, optimize_tcg=False)
+        assert observed_no_opt == [self.SAMPLE_QEMU_RS]
+
+    def test_engine_module_lazy_imports_network_and_tarfile(self) -> None:
+        import sys
+
+        code = (
+            "import sys, simbox.engine\n"
+            "for mod in ('http.client', 'urllib.request', 'ssl', 'tarfile'):\n"
+            "    assert mod not in sys.modules, f'eagerly imported {mod}'\n"
+            "assert '_AllowlistedRedirectHandler' in dir(simbox.engine)\n"
+            "from simbox.engine import _AllowlistedRedirectHandler\n"
+            "assert _AllowlistedRedirectHandler is not None\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")},
+            timeout=15,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr

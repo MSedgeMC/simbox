@@ -2976,3 +2976,47 @@ class TestArm64TcgDoctorCheck:
         assert "dup-broken" in res_dup_storage.summary
         assert "simbox vm optimize macos27" not in res_dup_storage.fix_hint
         assert "btrfs property set" in res_dup_storage.fix_hint
+
+
+class TestWave4AmdAvicDoctorHint:
+    def test_kvm_tuning_reports_informational_avic_hint_when_cpu_supports_and_disabled(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from simbox.doctor import _check_kvm_tuning
+
+        thp = tmp_path / "thp"
+        thp.write_text("always [madvise] never\n", encoding="utf-8")
+        poll = tmp_path / "poll"
+        poll.write_text("200000\n", encoding="utf-8")
+        avic = tmp_path / "avic"
+        cpuinfo = tmp_path / "cpuinfo"
+        cpuinfo.write_text("processor\t: 0\nflags\t\t: fpu vme avx2 avic svm\n", encoding="utf-8")
+
+        monkeypatch.setattr("simbox.doctor._SYS_THP_ENABLED", thp)
+        monkeypatch.setattr("simbox.doctor._SYS_KVM_HALT_POLL_NS", poll)
+        monkeypatch.setattr("simbox.doctor._SYS_KVM_AMD_AVIC", avic)
+        monkeypatch.setattr("simbox.doctor._PROC_CPUINFO", cpuinfo)
+
+        # Disabled with 'N' or '0' + CPU has 'avic' -> Severity.OK + informational hint in detail.
+        for disabled_val in ("N\n", "0\n"):
+            avic.write_text(disabled_val, encoding="utf-8")
+            res = _check_kvm_tuning()
+            assert res.severity is Severity.OK
+            assert (
+                "CPU supports AMD AVIC; optional kernel param kvm_amd.avic=1 "
+                "can reduce LAPIC VMEXITs"
+            ) in res.detail
+
+        # Enabled ('Y' / '1') -> no hint.
+        for enabled_val in ("Y\n", "1\n"):
+            avic.write_text(enabled_val, encoding="utf-8")
+            res_on = _check_kvm_tuning()
+            assert res_on.severity is Severity.OK
+            assert "kvm_amd.avic=1" not in res_on.detail
+
+        # Disabled ('N'), but CPU lacks 'avic' flag -> no hint.
+        avic.write_text("N\n", encoding="utf-8")
+        cpuinfo.write_text("processor\t: 0\nflags\t\t: fpu vme avx2\n", encoding="utf-8")
+        res_no_cpu_avic = _check_kvm_tuning()
+        assert res_no_cpu_avic.severity is Severity.OK
+        assert "kvm_amd.avic=1" not in res_no_cpu_avic.detail
