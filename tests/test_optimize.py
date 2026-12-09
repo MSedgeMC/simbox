@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ctypes
 import errno
+import json
 import os
 import stat
 import struct
@@ -38,7 +39,18 @@ from simbox.vm import VmManager
 
 
 def _mount_escape(path: Path) -> str:
-    return str(path.resolve()).replace("\\", r"\134").replace(" ", r"\040")
+    return (
+        str(path.resolve())
+        .replace("\\", r"\134")
+        .replace(" ", r"\040")
+        .replace("\t", r"\011")
+        .replace("\n", r"\012")
+        .replace("\r", r"\015")
+    )
+
+
+def _toml_str(value: Path | str) -> str:
+    return json.dumps(str(value), ensure_ascii=False)
 
 
 _SAMPLE_Q35_TOML = """\
@@ -972,7 +984,7 @@ class TestOptimizeVm:
         outside_disk = tmp_path / "outside.img"
         outside_disk.write_bytes(b"ext")
         (vm_dir / "vm.toml").write_text(
-            f'name = "macos27"\nprofile = "vmapple-arm64"\ndisk = "{outside_disk}"\n',
+            f'name = "macos27"\nprofile = "vmapple-arm64"\ndisk = {_toml_str(outside_disk)}\n',
             encoding="utf-8",
         )
         with (
@@ -1333,23 +1345,39 @@ class TestWave3Arm64Optimize:
             f"/dev/nvme0n1p2 {_mount_escape(tmp_path)} ext4 rw 0 0\n", encoding="utf-8"
         )
 
-        # 1. Empty leaf names ("/", "///", ".", "./") in [vmapple].aux and disk are rejected cleanly
-        for bad_aux in ("/", "///", ".", "./"):
+        # 1. Empty leaf names ("/", "///", ".", "./") and trailing directory separators
+        #    ("aux.img/", "disk.img/") in [vmapple].aux and disk are rejected cleanly
+        for bad_aux in ("/", "///", ".", "./", "aux.img/", "/tmp/aux.img/"):
             (vm_dir / "vm.toml").write_text(
                 'name = "edgearm"\nprofile = "vmapple-arm64"\ndisk = "disk.img"\n'
-                f'[vmapple]\naux = "{bad_aux}"\n',
+                f"[vmapple]\naux = {_toml_str(bad_aux)}\n",
                 encoding="utf-8",
             )
             with pytest.raises(VmError, match="Invalid aux path"):
                 optimize_vm(mgr, "edgearm", mounts_path=mounts, proc_root=tmp_path / "p")
 
-        for bad_disk in ("/", "."):
+        for bad_disk in ("/", ".", "disk.img/", "/tmp/disk.img/"):
             (vm_dir / "vm.toml").write_text(
-                f'name = "edgearm"\nprofile = "vmapple-arm64"\ndisk = "{bad_disk}"\n',
+                f'name = "edgearm"\nprofile = "vmapple-arm64"\ndisk = {_toml_str(bad_disk)}\n',
                 encoding="utf-8",
             )
             with pytest.raises(VmError, match="Invalid disk path"):
                 optimize_vm(mgr, "edgearm", mounts_path=mounts, proc_root=tmp_path / "p")
+
+        # Filenames with a trailing space (not a directory separator) remain valid
+        trailing_space_aux = vm_dir / "aux.img "
+        trailing_space_aux.write_bytes(b"aux-space")
+        (vm_dir / "vm.toml").write_text(
+            'name = "edgearm"\nprofile = "vmapple-arm64"\ncpus = 4\ndisk = "disk.img"\n'
+            f"[vmapple]\naux = {_toml_str('aux.img ')}\n",
+            encoding="utf-8",
+        )
+        with patch("simbox.optimize.platform.machine", return_value="x86_64"):
+            rep_space_aux = optimize_vm(
+                mgr, "edgearm", live_only=True, mounts_path=mounts, proc_root=tmp_path / "p"
+            )
+        assert rep_space_aux.ok is True
+        trailing_space_aux.unlink()
 
         # Relative symlink resolving to vm_dir itself is rejected
         (vm_dir / "selflink").symlink_to(vm_dir)
@@ -1832,10 +1860,12 @@ class TestWave3Arm64Optimize:
             encoding="utf-8",
         )
         swap_targets: list[Path] = []
+        expected_disk_swap = disk_swap.resolve()
+        expected_aux_swap = aux_swap.resolve()
 
         def swap_sub_after_aux(p: Path) -> bool:
             swap_targets.append(p)
-            if p == aux_swap.resolve():
+            if p == expected_aux_swap:
                 aux_swap.unlink()
                 swap_sub.rmdir()
                 swap_sub.symlink_to(outside_dir)
@@ -1854,6 +1884,7 @@ class TestWave3Arm64Optimize:
                 mgr, "ancswap", cpus=4, mounts_path=mounts, proc_root=tmp_path / "p"
             )
         assert rep_swap.ok is False
+        assert swap_targets == [expected_disk_swap, expected_aux_swap]
         assert outside_trimmed not in swap_targets
         mock_swap_opts.assert_called_once()
         swap_steps = {s.name: s for s in rep_swap.steps}
@@ -1867,7 +1898,7 @@ class TestWave3Arm64Optimize:
         for bad_abs in ("/a/b/..", "/a/b/.", "/a/b/../", "/a/b/./", "/..", "/."):
             (vm_anc / "vm.toml").write_text(
                 'name = "ancescape"\nprofile = "vmapple-arm64"\ncpus = 4\ndisk = "disk.img"\n'
-                f'[vmapple]\naux = "{bad_abs}"\n',
+                f"[vmapple]\naux = {_toml_str(bad_abs)}\n",
                 encoding="utf-8",
             )
             with pytest.raises(VmError, match="Invalid aux path"):
@@ -2043,11 +2074,11 @@ class TestWave3Arm64Optimize:
         abs_aux_trimmed.write_bytes(b"abs-trimmed")
         (vm_abs / "vm.toml").write_text(
             'name = "absleaf"\nprofile = "vmapple-arm64"\ncpus = 4\nmemory_mib = 8192\n'
-            f'disk = "{abs_disk_link}"\n'
+            f"disk = {_toml_str(abs_disk_link)}\n"
             f'[logs]\nlevel = "{OPTIMAL_REIMS_VGPU_LOG_LEVEL}"\n'
             "[extra_env]\n"
             f'MESA_SHADER_CACHE_MAX_SIZE = "{RECOMMENDED_MESA_SHADER_CACHE_MAX_SIZE}"\n'
-            f'[vmapple]\naux = "{abs_aux_link}"\n',
+            f"[vmapple]\naux = {_toml_str(abs_aux_link)}\n",
             encoding="utf-8",
         )
 

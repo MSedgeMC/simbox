@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -31,7 +32,18 @@ from simbox.profiles import get_profile
 
 
 def _mount_escape(path: Path) -> str:
-    return str(path.resolve()).replace("\\", r"\134").replace(" ", r"\040")
+    return (
+        str(path.resolve())
+        .replace("\\", r"\134")
+        .replace(" ", r"\040")
+        .replace("\t", r"\011")
+        .replace("\n", r"\012")
+        .replace("\r", r"\015")
+    )
+
+
+def _toml_str(value: Path | str) -> str:
+    return json.dumps(str(value), ensure_ascii=False)
 
 
 class TestKernelVersionParsing:
@@ -578,8 +590,8 @@ class TestHostPerformanceChecks:
         )
 
         (reims_cfg / "vms.toml").write_text(
-            f'[[vm]]\nname = "bad;name"\ndir = "{custom_vm}"\n'
-            f'[[vm]]\nname = "stdvm"\ndir = "{std_vm}"\n',
+            f'[[vm]]\nname = "bad;name"\ndir = {_toml_str(custom_vm)}\n'
+            f'[[vm]]\nname = "stdvm"\ndir = {_toml_str(std_vm)}\n',
             encoding="utf-8",
         )
 
@@ -673,7 +685,7 @@ class TestHostPerformanceChecks:
         # second entry is valid and MUST still be discovered and checked.
         (reims_cfg / "vms.toml").write_text(
             '[[vm]]\nname = "ghost"\ndir = "~simbox_nonexistent_user_999999/vm"\n'
-            f'[[vm]]\nname = "validvm"\ndir = "{valid_vm}"\n',
+            f'[[vm]]\nname = "validvm"\ndir = {_toml_str(valid_vm)}\n',
             encoding="utf-8",
         )
 
@@ -985,10 +997,17 @@ class TestArm64TcgDoctorCheck:
         )
         with patch("simbox.doctor.platform.machine", return_value="x86_64"):
             res_types = _check_arm64_tcg(paths)
-        assert res_types.severity is Severity.OK
+        assert res_types.severity is Severity.WARN
+        assert "malformed cpus setting" in res_types.summary
+        assert "malformed network.enabled setting" in res_types.summary
         assert "tb-size=" not in res_types.summary
+        assert "tb-size=" not in res_types.detail
 
         # 3. Non-ARM64/non-x86_64 host arch (riscv64) is treated as TCG host (never "native host")
+        (vm_types / "vm.toml").write_text(
+            'name = "types27"\nprofile = "vmapple-arm64"\ncpus = 4\n[network]\nenabled = true\n',
+            encoding="utf-8",
+        )
         with patch("simbox.doctor.platform.machine", return_value="riscv64"):
             res_rv_ok = _check_arm64_tcg(paths)
         assert res_rv_ok.severity is Severity.OK
@@ -1225,7 +1244,7 @@ class TestArm64TcgDoctorCheck:
         reims_cfg.mkdir(parents=True)
         monkeypatch.setenv("REIMS_CTL_CONFIG_DIR", str(reims_cfg))
         (reims_cfg / "vms.toml").write_text(
-            f'[[vm]]\nname = "offline 27"\ndir = "{vm_dir}"\n',
+            f'[[vm]]\nname = "offline 27"\ndir = {_toml_str(vm_dir)}\n',
             encoding="utf-8",
         )
         expected_cmd = (
@@ -1350,7 +1369,7 @@ class TestArm64TcgDoctorCheck:
         vm_dir = tmp_path / "custom_vm_storage" / "dir1"
         vm_dir.mkdir(parents=True)
         (reims_cfg / "vms.toml").write_text(
-            f'[[vm]]\nname = "vm-reg-name"\ndir = "{vm_dir}"\n',
+            f'[[vm]]\nname = "vm-reg-name"\ndir = {_toml_str(vm_dir)}\n',
             encoding="utf-8",
         )
         (vm_dir / "vm.toml").write_text(
@@ -1475,7 +1494,7 @@ class TestArm64TcgDoctorCheck:
             vm_dir = tmp_path / f"vm_{abs(hash(bad_reg_name))}"
             vm_dir.mkdir(parents=True, exist_ok=True)
             (reims_cfg / "vms.toml").write_text(
-                f'[[vm]]\nname = {toml_escaped}\ndir = "{vm_dir}"\n',
+                f"[[vm]]\nname = {toml_escaped}\ndir = {_toml_str(vm_dir)}\n",
                 encoding="utf-8",
             )
             (vm_dir / "vm.toml").write_text(
@@ -1505,7 +1524,7 @@ class TestArm64TcgDoctorCheck:
             encoding="utf-8",
         )
         (reims_cfg / "vms.toml").write_text(
-            f'[[vm]]\nname = "loopvm"\ndir = "{loop_vm}"\n',
+            f'[[vm]]\nname = "loopvm"\ndir = {_toml_str(loop_vm)}\n',
             encoding="utf-8",
         )
         real_resolve = Path.resolve
@@ -1532,3 +1551,307 @@ class TestArm64TcgDoctorCheck:
         with patch.object(Path, "resolve", fail_disk_resolve):
             res_storage = _check_vm_storage()
         assert res_storage.severity is Severity.OK
+
+    def test_wave3_round4_display_labels_malformed_settings_unverified_tb_and_tilde_cwd(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from simbox.doctor import _check_arm64_tcg, _check_vm_storage
+        from simbox.engine import _hash_regular_file_sha256
+        from simbox.paths import reims_config_dir, reims_data_dir
+
+        paths = SimboxPaths(home=tmp_path / "simbox_r4")
+        reims_data = tmp_path / "reims_r4_data"
+        reims_cfg = tmp_path / "reims_r4_cfg"
+        reims_cfg.mkdir(parents=True)
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(reims_data))
+        monkeypatch.setenv("REIMS_CTL_CONFIG_DIR", str(reims_cfg))
+
+        # 1. Embedded newline / ANSI control chars in vm.toml name render on ONE line in both
+        #    _check_arm64_tcg and _check_vm_storage while keeping reg_name intact for hints.
+        ctrl_vm = tmp_path / "ctrl_label_vm"
+        ctrl_vm.mkdir()
+        (ctrl_vm / "disk.img").write_bytes(b"disk")
+        (ctrl_vm / "vm.toml").write_text(
+            'name = "mac\\nos27\\u001b[31m"\nprofile = "vmapple-arm64"\ncpus = 8\n'
+            'disk = "disk.img"\n[network]\nenabled = false\n',
+            encoding="utf-8",
+        )
+        (reims_cfg / "vms.toml").write_text(
+            f'[[vm]]\nname = "clean-reg-27"\ndir = {_toml_str(ctrl_vm)}\n',
+            encoding="utf-8",
+        )
+        with patch("simbox.doctor.platform.machine", return_value="x86_64"):
+            res_ctrl = _check_arm64_tcg(paths)
+        assert res_ctrl.severity is Severity.WARN
+        assert "\n" not in res_ctrl.summary
+        assert "\r" not in res_ctrl.summary
+        assert "\x1b" not in res_ctrl.summary
+        assert "mac\\nos27\\x1b[31m" in res_ctrl.summary
+        assert "simbox vm optimize clean-reg-27 --cpus 4" in res_ctrl.fix_hint
+        assert "\n" not in res_ctrl.fix_hint
+        assert "\x1b" not in res_ctrl.fix_hint
+
+        mounts = tmp_path / "mounts_r4"
+        mounts.write_text(
+            f"/dev/nvme0n1p2 {_mount_escape(tmp_path)} btrfs rw 0 0\n", encoding="utf-8"
+        )
+        monkeypatch.setattr("simbox.doctor._PROC_MOUNTS", mounts)
+        with patch("simbox.doctor.detect_btrfs_nocomp", return_value=False):
+            res_storage_ctrl = _check_vm_storage()
+        assert res_storage_ctrl.severity is Severity.WARN
+        assert "\n" not in res_storage_ctrl.summary
+        assert "\x1b" not in res_storage_ctrl.summary
+        assert "mac\\nos27\\x1b[31m" in res_storage_ctrl.summary
+
+        # 2. Malformed cpus / network / network.enabled settings MUST NOT report healthy OK;
+        #    omitted defaults remain healthy OK.
+        (ctrl_vm / "vm.toml").write_text(
+            'name = "badtypes"\nprofile = "vmapple-arm64"\ncpus = true\n'
+            '[network]\nenabled = "false"\n',
+            encoding="utf-8",
+        )
+        with patch("simbox.doctor.platform.machine", return_value="x86_64"):
+            res_badtypes = _check_arm64_tcg(paths)
+        assert res_badtypes.severity is Severity.WARN
+        assert "malformed cpus setting" in res_badtypes.summary
+        assert "malformed network.enabled setting" in res_badtypes.summary
+        assert "healthy" not in res_badtypes.summary
+
+        (ctrl_vm / "vm.toml").write_text(
+            'name = "badnet"\nprofile = "vmapple-arm64"\ncpus = 4\nnetwork = "yes"\n',
+            encoding="utf-8",
+        )
+        with patch("simbox.doctor.platform.machine", return_value="x86_64"):
+            res_badnet = _check_arm64_tcg(paths)
+        assert res_badnet.severity is Severity.WARN
+        assert "malformed [network] table" in res_badnet.summary
+
+        # Valid omitted defaults: no cpus, no [network]
+        (ctrl_vm / "vm.toml").write_text(
+            'name = "defaults-ok"\nprofile = "vmapple-arm64"\n',
+            encoding="utf-8",
+        )
+        with patch("simbox.doctor.platform.machine", return_value="x86_64"):
+            res_defaults = _check_arm64_tcg(paths)
+        assert res_defaults.severity is Severity.OK
+        assert "healthy" in res_defaults.summary
+
+        # Valid [network] table with omitted enabled defaults to enabled
+        (ctrl_vm / "vm.toml").write_text(
+            'name = "net-default-ok"\nprofile = "vmapple-arm64"\ncpus = 4\n'
+            "[network]\nssh_port = 2222\n",
+            encoding="utf-8",
+        )
+        with patch("simbox.doctor.platform.machine", return_value="x86_64"):
+            res_net_default = _check_arm64_tcg(paths)
+        assert res_net_default.severity is Severity.OK
+
+        # 3. Unverified QEMU digest withholds stale tb-size=2048 in doctor even when
+        #    reims-ctl digest matches.
+        fake_home = tmp_path / "home_r4_doc"
+        fake_xdg = tmp_path / "xdg_r4_doc"
+        monkeypatch.setenv("HOME", str(fake_home))
+        monkeypatch.setenv("XDG_DATA_HOME", str(fake_xdg))
+        ctl_bin = fake_home / ".cargo" / "bin" / "reims-ctl"
+        ctl_bin.parent.mkdir(parents=True, exist_ok=True)
+        ctl_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        ctl_bin.chmod(0o755)
+        ctl_hash = _hash_regular_file_sha256(ctl_bin)
+        assert ctl_hash is not None
+
+        qemu_arm = reims_data / "qemu" / "current" / "bin" / "qemu-system-aarch64"
+        qemu_arm.parent.mkdir(parents=True, exist_ok=True)
+        qemu_arm.write_text("#!/bin/sh\n# different-qemu\nexit 0\n", encoding="utf-8")
+        qemu_arm.chmod(0o755)
+
+        paths.engine_dir.mkdir(parents=True, exist_ok=True)
+        (paths.engine_dir / "source-manifest.json").write_text(
+            json.dumps(
+                {
+                    "source": "source",
+                    "tcg_tb_size_mb": 2048,
+                    "binary_sha256": {
+                        "reims_ctl": ctl_hash,
+                        "qemu_aarch64": "0" * 64,
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        with patch("simbox.doctor.platform.machine", return_value="x86_64"):
+            res_unverified_tb = _check_arm64_tcg(paths)
+        assert res_unverified_tb.severity is Severity.OK
+        assert "tb-size=2048" not in res_unverified_tb.summary
+
+        # 4. Failed ~nonexistent_user expansion in REIMS_CTL_CONFIG_DIR / REIMS_CTL_DATA_DIR
+        #    MUST fall back to XDG default and NEVER resolve relative to CWD!
+        cwd_trap = tmp_path / "cwd_trap"
+        cwd_trap.mkdir()
+        bogus_cfg = cwd_trap / "~simbox_nonexistent_user_999999" / "config"
+        bogus_cfg.mkdir(parents=True)
+        bogus_vm = tmp_path / "bogus_cwd_vm"
+        bogus_vm.mkdir()
+        (bogus_vm / "vm.toml").write_text(
+            'name = "cwd-trap-vm"\nprofile = "vmapple-arm64"\ncpus = 8\n'
+            "[network]\nenabled = false\n",
+            encoding="utf-8",
+        )
+        (bogus_cfg / "vms.toml").write_text(
+            f'[[vm]]\nname = "cwd-trap-vm"\ndir = {_toml_str(bogus_vm)}\n',
+            encoding="utf-8",
+        )
+        bogus_data = cwd_trap / "~simbox_nonexistent_user_999999" / "data"
+        (bogus_data / "vms" / "cwd-data-vm").mkdir(parents=True)
+        (bogus_data / "vms" / "cwd-data-vm" / "vm.toml").write_text(
+            'name = "cwd-data-vm"\nprofile = "vmapple-arm64"\ncpus = 8\n',
+            encoding="utf-8",
+        )
+        clean_xdg_cfg = tmp_path / "clean_xdg_cfg"
+        clean_xdg_data = tmp_path / "clean_xdg_data"
+        monkeypatch.chdir(cwd_trap)
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(clean_xdg_cfg))
+        monkeypatch.setenv("XDG_DATA_HOME", str(clean_xdg_data))
+        monkeypatch.setenv("REIMS_CTL_CONFIG_DIR", "~simbox_nonexistent_user_999999/config")
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", "~simbox_nonexistent_user_999999/data")
+
+        assert reims_config_dir() == clean_xdg_cfg / "reims-ctl"
+        assert reims_data_dir() == clean_xdg_data / "reims-ctl"
+        with patch("simbox.doctor.platform.machine", return_value="x86_64"):
+            res_no_cwd = _check_arm64_tcg(paths)
+        assert res_no_cwd.severity is Severity.OK
+        assert "No arm64 vmapple VMs configured" in res_no_cwd.summary
+
+    def test_wave3_round4_extra_c1_unicode_escapes_home_failure_and_hint_dedup(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from simbox.doctor import _check_arm64_tcg, _check_vm_storage, _collect_reims_vm_dirs
+
+        paths = SimboxPaths(home=tmp_path / "simbox_r4e")
+        reims_data = tmp_path / "reims_r4e_data"
+        reims_cfg = tmp_path / "reims_r4e_cfg"
+        reims_cfg.mkdir(parents=True)
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(reims_data))
+        monkeypatch.setenv("REIMS_CTL_CONFIG_DIR", str(reims_cfg))
+
+        # 1. C1 control chars (\x9b31m, \x85) and Unicode line breaks (\u2028, \u2029) are escaped
+        #    while printable non-ASCII labels (CJK) remain intact and output stays single-line.
+        c1_vm = tmp_path / "c1_label_vm"
+        c1_vm.mkdir()
+        (c1_vm / "disk.img").write_bytes(b"disk")
+        (c1_vm / "vm.toml").write_text(
+            'name = "東京\\u009b31m\\u0085a\\u2028b\\u2029c"\n'
+            'profile = "vmapple-arm64"\ncpus = 8\ndisk = "disk.img"\n'
+            "[network]\nenabled = false\n",
+            encoding="utf-8",
+        )
+        (reims_cfg / "vms.toml").write_text(
+            f'[[vm]]\nname = "c1-reg"\ndir = {_toml_str(c1_vm)}\n',
+            encoding="utf-8",
+        )
+        with patch("simbox.doctor.platform.machine", return_value="x86_64"):
+            res_c1 = _check_arm64_tcg(paths)
+        assert res_c1.severity is Severity.WARN
+        assert len(res_c1.summary.splitlines()) == 1
+        assert len(res_c1.detail.splitlines()) == 1
+        assert "東京\\x9b31m\\x85a\\u2028b\\u2029c" in res_c1.summary
+        assert "\x9b" not in res_c1.summary
+        assert "\x85" not in res_c1.summary
+        assert "\u2028" not in res_c1.summary
+        assert "\u2029" not in res_c1.summary
+
+        mounts = tmp_path / "mounts_r4e"
+        mounts.write_text(
+            f"/dev/nvme0n1p2 {_mount_escape(tmp_path)} btrfs rw 0 0\n", encoding="utf-8"
+        )
+        monkeypatch.setattr("simbox.doctor._PROC_MOUNTS", mounts)
+        with patch("simbox.doctor.detect_btrfs_nocomp", return_value=None):
+            res_c1_storage = _check_vm_storage()
+        assert res_c1_storage.severity is Severity.WARN
+        assert len(res_c1_storage.summary.splitlines()) == 1
+        assert len(res_c1_storage.detail.splitlines()) == 1
+        assert "東京\\x9b31m\\x85a\\u2028b\\u2029c" in res_c1_storage.detail
+
+        # 2. Mixed valid-type broken VM + malformed VM emits BOTH distinct hints without duplicates,
+        #    and distinguishes malformed [network] table from malformed network.enabled setting.
+        fake_home = tmp_path / "home_r4e"
+        monkeypatch.setenv("HOME", str(fake_home))
+        ctl_bin = fake_home / ".cargo" / "bin" / "reims-ctl"
+        ctl_bin.parent.mkdir(parents=True, exist_ok=True)
+        ctl_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        ctl_bin.chmod(0o755)
+
+        vm_valid_broken = tmp_path / "vm_valid_broken"
+        vm_valid_broken.mkdir()
+        (vm_valid_broken / "vm.toml").write_text(
+            'name = "broken-ok"\nprofile = "vmapple-arm64"\ncpus = 8\n[network]\nenabled = false\n',
+            encoding="utf-8",
+        )
+        vm_malformed = tmp_path / "vm_malformed"
+        vm_malformed.mkdir()
+        (vm_malformed / "vm.toml").write_text(
+            'name = "broken-bad"\nprofile = "vmapple-arm64"\ncpus = "four"\nnetwork = "yes"\n',
+            encoding="utf-8",
+        )
+        vm_malformed_en = tmp_path / "vm_malformed_en"
+        vm_malformed_en.mkdir()
+        (vm_malformed_en / "vm.toml").write_text(
+            'name = "broken-en"\nprofile = "vmapple-arm64"\ncpus = 4\n'
+            '[network]\nenabled = "true"\n',
+            encoding="utf-8",
+        )
+        (reims_cfg / "vms.toml").write_text(
+            f'[[vm]]\nname = "broken-ok"\ndir = {_toml_str(vm_valid_broken)}\n'
+            f'[[vm]]\nname = "broken-bad"\ndir = {_toml_str(vm_malformed)}\n'
+            f'[[vm]]\nname = "broken-en"\ndir = {_toml_str(vm_malformed_en)}\n',
+            encoding="utf-8",
+        )
+        with patch("simbox.doctor.platform.machine", return_value="x86_64"):
+            res_mixed = _check_arm64_tcg(paths)
+        assert res_mixed.severity is Severity.WARN
+        assert "malformed [network] table on broken-bad" in res_mixed.summary
+        assert "malformed network.enabled setting on broken-en" in res_mixed.summary
+        import shlex
+
+        hints = [h.strip() for h in res_mixed.fix_hint.split(";")]
+        assert len(hints) == len(set(hints))
+        assert f"{shlex.quote(str(ctl_bin))} set broken-ok --network true" in res_mixed.fix_hint
+        assert "Set [network] enabled = true in the VM's vm.toml" in res_mixed.fix_hint
+        assert "simbox vm optimize broken-ok --cpus 4" in res_mixed.fix_hint
+        assert "Set cpus = 4 in the VM's vm.toml" in res_mixed.fix_hint
+
+        # Unregistered broken VMs sharing generic hints deduplicate cleanly.
+        (reims_cfg / "vms.toml").write_text("", encoding="utf-8")
+        unreg_root = reims_data / "vms"
+        (unreg_root / "unreg_ok").mkdir(parents=True)
+        (unreg_root / "unreg_ok" / "vm.toml").write_text(
+            'name = "unreg-ok"\nprofile = "vmapple-arm64"\ncpus = 8\n[network]\nenabled = false\n',
+            encoding="utf-8",
+        )
+        (unreg_root / "unreg_bad").mkdir(parents=True)
+        (unreg_root / "unreg_bad" / "vm.toml").write_text(
+            'name = "unreg-bad"\nprofile = "vmapple-arm64"\ncpus = "four"\nnetwork = "yes"\n',
+            encoding="utf-8",
+        )
+        with patch("simbox.doctor.platform.machine", return_value="x86_64"):
+            res_dedup = _check_arm64_tcg(paths)
+        assert res_dedup.severity is Severity.WARN
+        dedup_hints = [h.strip() for h in res_dedup.fix_hint.split(";")]
+        assert dedup_hints.count("Set [network] enabled = true in the VM's vm.toml") == 1
+        assert dedup_hints.count("Set cpus = 4 in the VM's vm.toml") == 1
+
+        # 3. REIMS_CTL_CONFIG_DIR=~missing with unset XDG_CONFIG_HOME/XDG_DATA_HOME/HOME and
+        #    Path.home() raising RuntimeError must NOT crash doctor.
+        monkeypatch.setenv("REIMS_CTL_CONFIG_DIR", "~simbox_nonexistent_user_999999/config")
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", "~simbox_nonexistent_user_999999/data")
+        monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+        monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+        monkeypatch.delenv("HOME", raising=False)
+        with (
+            patch("simbox.paths.Path.home", side_effect=RuntimeError("no home")),
+            patch("simbox.doctor.platform.machine", return_value="x86_64"),
+        ):
+            assert _collect_reims_vm_dirs() == []
+            res_no_home = _check_arm64_tcg(paths)
+            res_storage_no_home = _check_vm_storage()
+        assert res_no_home.severity is Severity.OK
+        assert res_storage_no_home.severity is Severity.OK

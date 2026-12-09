@@ -923,43 +923,47 @@ def _collect_reims_vm_dirs() -> list[tuple[Path, str | None]]:
     """Collect deduplicated reims-ctl VM directories from vms.toml and <reims_data_dir>/vms."""
     candidates: list[tuple[Path, str | None]] = []
 
-    registry_path = reims_config_dir() / "vms.toml"
     try:
-        reg_bytes = _read_bounded_regular_bytes(registry_path, _MAX_TOML_BYTES)
-        reg_doc = tomllib.loads(reg_bytes.decode("utf-8"))
-        raw_vms = reg_doc.get("vm", [])
-        if isinstance(raw_vms, list):
-            for item in raw_vms:
-                if not isinstance(item, dict):
-                    continue
-                raw_dir = item.get("dir")
-                if not isinstance(raw_dir, str) or not raw_dir.strip():
-                    continue
-                if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_dir):
-                    continue
-                raw_name = item.get("name")
-                reg_name = (
-                    raw_name.strip()
-                    if isinstance(raw_name, str)
-                    and raw_name.strip()
-                    and not any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_name)
-                    else None
-                )
-                try:
-                    expanded_dir = Path(raw_dir).expanduser()
-                except (RuntimeError, ValueError, OSError):
-                    continue
-                candidates.append((expanded_dir, reg_name))
-    except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError, ValueError):
-        pass
-
-    vms_root = reims_data_dir() / "vms"
-    if vms_root.is_dir():
+        registry_path: Path | None = reims_config_dir() / "vms.toml"
+    except (RuntimeError, OSError):
+        registry_path = None
+    if registry_path is not None:
         try:
+            reg_bytes = _read_bounded_regular_bytes(registry_path, _MAX_TOML_BYTES)
+            reg_doc = tomllib.loads(reg_bytes.decode("utf-8"))
+            raw_vms = reg_doc.get("vm", [])
+            if isinstance(raw_vms, list):
+                for item in raw_vms:
+                    if not isinstance(item, dict):
+                        continue
+                    raw_dir = item.get("dir")
+                    if not isinstance(raw_dir, str) or not raw_dir.strip():
+                        continue
+                    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_dir):
+                        continue
+                    raw_name = item.get("name")
+                    reg_name = (
+                        raw_name.strip()
+                        if isinstance(raw_name, str)
+                        and raw_name.strip()
+                        and not any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_name)
+                        else None
+                    )
+                    try:
+                        expanded_dir = Path(raw_dir).expanduser()
+                    except (RuntimeError, ValueError, OSError):
+                        continue
+                    candidates.append((expanded_dir, reg_name))
+        except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError, ValueError):
+            pass
+
+    try:
+        vms_root = reims_data_dir() / "vms"
+        if vms_root.is_dir():
             for entry in sorted(vms_root.iterdir()):
                 candidates.append((entry, None))
-        except OSError:
-            pass
+    except (RuntimeError, OSError):
+        pass
 
     deduped: list[tuple[Path, str | None]] = []
     seen_resolved: set[Path] = set()
@@ -1042,12 +1046,11 @@ def _check_vm_storage() -> CheckResult:
             confirmed_nocomp += 1
         else:
             vm_name = doc.get("name")
-            if isinstance(vm_name, str) and vm_name.strip():
-                vm_label = vm_name.strip()
-            elif reg_name:
-                vm_label = reg_name
-            else:
-                vm_label = entry.name
+            fallback_label = reg_name if reg_name else entry.name
+            vm_label = _safe_display_label(
+                vm_name if isinstance(vm_name, str) else "",
+                fallback_label,
+            )
             if nocomp is False:
                 unoptimized.append(vm_label)
             else:
@@ -1118,7 +1121,7 @@ def _read_source_manifest_tb_size(
     if isinstance(engine_status, _EngineStatusUnsetType):
         try:
             status: EngineStatus | None = get_engine_status(paths)
-        except (OSError, ValueError):
+        except (OSError, ValueError, RuntimeError):
             return None
     else:
         status = engine_status
@@ -1128,6 +1131,37 @@ def _read_source_manifest_tb_size(
     if isinstance(tb_size, int) and not isinstance(tb_size, bool) and 0 < tb_size <= 1_048_576:
         return tb_size
     return None
+
+
+def _escape_control_chars(text: str) -> str:
+    out: list[str] = []
+    for ch in text:
+        code = ord(ch)
+        if code < 0x20 or code == 0x7F or 0x80 <= code <= 0x9F:
+            if ch == "\n":
+                out.append("\\n")
+            elif ch == "\r":
+                out.append("\\r")
+            elif ch == "\t":
+                out.append("\\t")
+            else:
+                out.append(f"\\x{code:02x}")
+        elif code in (0x2028, 0x2029):
+            out.append(f"\\u{code:04x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _safe_display_label(raw_label: str, fallback: str) -> str:
+    """Return a single-line printable display label with control characters escaped."""
+    stripped = raw_label.strip()
+    if stripped:
+        return _escape_control_chars(stripped)
+    fallback_stripped = fallback.strip()
+    if fallback_stripped:
+        return _escape_control_chars(fallback_stripped)
+    return "<unnamed>"
 
 
 def _valid_optimize_vm_name(reg_name: str | None) -> str | None:
@@ -1156,12 +1190,11 @@ def _check_arm64_tcg(
         if doc.get("profile") != "vmapple-arm64":
             continue
         vm_name = doc.get("name")
-        if isinstance(vm_name, str) and vm_name.strip():
-            vm_label = vm_name.strip()
-        elif reg_name:
-            vm_label = reg_name
-        else:
-            vm_label = entry.name
+        fallback_label = reg_name if reg_name else entry.name
+        vm_label = _safe_display_label(
+            vm_name if isinstance(vm_name, str) else "",
+            fallback_label,
+        )
         arm64_vms.append((vm_label, reg_name, doc))
 
     if not arm64_vms:
@@ -1176,7 +1209,7 @@ def _check_arm64_tcg(
     if not is_arm64 and isinstance(resolved_status, _EngineStatusUnsetType):
         try:
             resolved_status = get_engine_status(paths)
-        except (OSError, ValueError):
+        except (OSError, ValueError, RuntimeError):
             resolved_status = None
     tb_size_mb = (
         _read_source_manifest_tb_size(paths, engine_status=resolved_status)
@@ -1185,28 +1218,52 @@ def _check_arm64_tcg(
     )
 
     net_disabled_vms: list[tuple[str, str | None]] = []
+    malformed_net_table_vms: list[tuple[str, str | None]] = []
+    malformed_net_enabled_vms: list[tuple[str, str | None]] = []
     high_cpu_vms: list[tuple[str, str | None, int]] = []
     out_of_range_cpu_vms: list[tuple[str, str | None]] = []
+    malformed_cpu_vms: list[tuple[str, str | None]] = []
     for vm_label, reg_name, doc in arm64_vms:
-        net_tbl = doc.get("network")
-        if isinstance(net_tbl, dict) and net_tbl.get("enabled") is False:
-            net_disabled_vms.append((vm_label, reg_name))
-        raw_cpus = doc.get("cpus")
-        if isinstance(raw_cpus, int) and not isinstance(raw_cpus, bool):
-            if raw_cpus <= 0 or raw_cpus > MAX_VM_CPUS:
+        if "network" in doc:
+            net_tbl = doc["network"]
+            if not isinstance(net_tbl, dict):
+                malformed_net_table_vms.append((vm_label, reg_name))
+            elif "enabled" in net_tbl:
+                raw_enabled = net_tbl["enabled"]
+                if not isinstance(raw_enabled, bool):
+                    malformed_net_enabled_vms.append((vm_label, reg_name))
+                elif raw_enabled is False:
+                    net_disabled_vms.append((vm_label, reg_name))
+        if "cpus" in doc:
+            raw_cpus = doc["cpus"]
+            if isinstance(raw_cpus, bool) or not isinstance(raw_cpus, int):
+                malformed_cpu_vms.append((vm_label, reg_name))
+            elif raw_cpus <= 0 or raw_cpus > MAX_VM_CPUS:
                 out_of_range_cpu_vms.append((vm_label, reg_name))
             elif not is_arm64 and raw_cpus > 4:
                 high_cpu_vms.append((vm_label, reg_name, raw_cpus))
 
-    if net_disabled_vms or high_cpu_vms or out_of_range_cpu_vms:
+    if (
+        net_disabled_vms
+        or malformed_net_table_vms
+        or malformed_net_enabled_vms
+        or high_cpu_vms
+        or out_of_range_cpu_vms
+        or malformed_cpu_vms
+    ):
         summary_parts: list[str] = []
         detail_parts: list[str] = []
         hint_parts: list[str] = []
+
+        def _add_hint(hint: str) -> None:
+            if hint not in hint_parts:
+                hint_parts.append(hint)
+
         if net_disabled_vms:
             if isinstance(resolved_status, _EngineStatusUnsetType):
                 try:
                     reims_ctl_path = find_reims_ctl(paths)
-                except (OSError, ValueError):
+                except (OSError, ValueError, RuntimeError):
                     reims_ctl_path = None
             elif resolved_status is not None:
                 reims_ctl_path = resolved_status.reims_ctl
@@ -1225,17 +1282,26 @@ def _check_arm64_tcg(
                 and target_reg_name is not None
                 and not target_reg_name.startswith("-")
             ):
-                hint_parts.append(
+                _add_hint(
                     f"{shlex.quote(str(reims_ctl_path))} set "
                     f"{shlex.quote(target_reg_name)} --network true"
                 )
             elif reims_ctl_path is not None:
-                hint_parts.append("Set [network] enabled = true in the VM's vm.toml")
+                _add_hint("Set [network] enabled = true in the VM's vm.toml")
             else:
-                hint_parts.append(
+                _add_hint(
                     "Install the engine ('simbox engine install') or set "
                     "[network] enabled = true in the VM's vm.toml"
                 )
+        if malformed_net_table_vms:
+            malformed_tbl_desc = ", ".join(label for label, _ in malformed_net_table_vms)
+            summary_parts.append(f"malformed [network] table on {malformed_tbl_desc}")
+        if malformed_net_enabled_vms:
+            malformed_en_desc = ", ".join(label for label, _ in malformed_net_enabled_vms)
+            summary_parts.append(f"malformed network.enabled setting on {malformed_en_desc}")
+        if malformed_net_table_vms or malformed_net_enabled_vms:
+            detail_parts.append("Configured [network] must be a table with boolean enabled = true.")
+            _add_hint("Set [network] enabled = true in the VM's vm.toml")
         if high_cpu_vms:
             cpu_desc = ", ".join(f"{name} ({cnt} vCPUs)" for name, _, cnt in high_cpu_vms)
             summary_parts.append(f"cpus > 4 on {cpu_desc}")
@@ -1245,21 +1311,25 @@ def _check_arm64_tcg(
             )
             target_cpu_name = _valid_optimize_vm_name(high_cpu_vms[0][1])
             if target_cpu_name is not None:
-                hint_parts.append(f"simbox vm optimize {shlex.quote(target_cpu_name)} --cpus 4")
+                _add_hint(f"simbox vm optimize {shlex.quote(target_cpu_name)} --cpus 4")
             else:
-                hint_parts.append("Set cpus = 4 in the VM's vm.toml")
+                _add_hint("Set cpus = 4 in the VM's vm.toml")
         if out_of_range_cpu_vms:
             oor_desc = ", ".join(
                 f"{name} (out-of-range vCPU count)" for name, _ in out_of_range_cpu_vms
             )
             summary_parts.append(f"invalid cpus on {oor_desc}")
             detail_parts.append(f"Configured vCPU count must be between 1 and {MAX_VM_CPUS}.")
-            if not high_cpu_vms:
-                target_oor_name = _valid_optimize_vm_name(out_of_range_cpu_vms[0][1])
-                if target_oor_name is not None:
-                    hint_parts.append(f"simbox vm optimize {shlex.quote(target_oor_name)} --cpus 4")
-                else:
-                    hint_parts.append("Set cpus = 4 in the VM's vm.toml")
+            target_oor_name = _valid_optimize_vm_name(out_of_range_cpu_vms[0][1])
+            if target_oor_name is not None:
+                _add_hint(f"simbox vm optimize {shlex.quote(target_oor_name)} --cpus 4")
+            else:
+                _add_hint("Set cpus = 4 in the VM's vm.toml")
+        if malformed_cpu_vms:
+            malformed_cpu_desc = ", ".join(label for label, _ in malformed_cpu_vms)
+            summary_parts.append(f"malformed cpus setting on {malformed_cpu_desc}")
+            detail_parts.append(f"Configured cpus must be an integer between 1 and {MAX_VM_CPUS}.")
+            _add_hint("Set cpus = 4 in the VM's vm.toml")
         if tb_size_mb is not None:
             detail_parts.append(f"Source build configured with tb-size={tb_size_mb}.")
         summary_prefix = "ARM64 vmapple issue(s)" if is_arm64 else "ARM64 TCG issue(s)"

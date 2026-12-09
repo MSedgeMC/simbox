@@ -931,13 +931,13 @@ def _resolve_vm_toml_file_path(
         return None, False
     if _has_control_chars(raw_value):
         raise VmError(f"Invalid {label} path in {toml_path}: {raw_value!r}")
+    if raw_value.endswith("/") or (os.sep != "/" and raw_value.endswith(os.sep)):
+        raise VmError(f"Invalid {label} path in {toml_path}: {raw_value!r} must refer to a file")
     raw_p = Path(raw_value)
-    raw_stripped = raw_value.rstrip("/")
     if (
-        not raw_stripped
-        or raw_p.name in {"", ".", ".."}
-        or raw_stripped in {".", ".."}
-        or raw_stripped.endswith(("/.", "/.."))
+        raw_p.name in {"", ".", ".."}
+        or raw_value in {".", ".."}
+        or raw_value.endswith(("/.", "/.."))
     ):
         raise VmError(f"Invalid {label} path in {toml_path}: {raw_value!r} must refer to a file")
     if raw_p.is_absolute():

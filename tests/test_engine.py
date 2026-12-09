@@ -2826,8 +2826,8 @@ esac
             assert st_bad.source is None
             assert st_bad.tcg_tb_size_mb is None
 
-        # Matching reims_ctl digest with missing/mismatched QEMU digest keeps reims-ctl
-        # metadata (tcg_tb_size_mb) while withholding unverified QEMU settings.
+        # Matching reims_ctl digest with missing/mismatched QEMU digest withholds all
+        # QEMU-coupled metadata (including tcg_tb_size_mb) while still attaching source status.
         atomic_write_json(
             manifest_path,
             {
@@ -2845,7 +2845,7 @@ esac
         )
         st_split = get_engine_status(paths)
         assert st_split.source == "source"
-        assert st_split.tcg_tb_size_mb == 2048
+        assert st_split.tcg_tb_size_mb is None
         assert st_split.qemu_native_march is None
         assert st_split.qom_cast_debug_disabled is None
         assert st_split.io_uring_enabled is None
@@ -3419,9 +3419,9 @@ esac
         assert st_missing_root.manifest_path is None
         assert st_missing_root.tcg_tb_size_mb is None
 
-        # 3. Finding 5a: Hashing qemu-system-aarch64 fails at install time -> QEMU settings
-        #    withheld in manifest & status while reims-ctl metadata (tcg_tb_size_mb,
-        #    rust_native_cpu) is preserved!
+        # 3. Finding 5a & Round 4 #3: Hashing qemu-system-aarch64 fails at install time ->
+        #    QEMU settings AND tcg_tb_size_mb withheld in manifest & status while
+        #    rust_native_cpu (pure reims-ctl build flag) is preserved.
         monkeypatch.delenv("CARGO_INSTALL_ROOT", raising=False)
         paths_qfail = SimboxPaths(home=tmp_path / "simbox_qemu_hash_fail")
         (paths_qfail.engine_source_dir / ".git").mkdir(parents=True, exist_ok=True)
@@ -3481,10 +3481,10 @@ esac
         assert manifest_qfail["qom_cast_debug_disabled"] is None
         assert manifest_qfail["io_uring_enabled"] is None
         assert manifest_qfail["io_uring_state"] is None
-        assert manifest_qfail["tcg_tb_size_mb"] == 2048
+        assert manifest_qfail["tcg_tb_size_mb"] is None
         assert manifest_qfail["rust_native_cpu"] is True
         assert manifest_qfail["native_cpu"] is None
-        assert st_qfail.tcg_tb_size_mb == 2048
+        assert st_qfail.tcg_tb_size_mb is None
         assert st_qfail.rust_native_cpu is True
         assert st_qfail.qemu_native_march is None
         assert st_qfail.qom_cast_debug_disabled is None
@@ -3492,10 +3492,9 @@ esac
         assert st_qfail.io_uring_state is None
         assert st_qfail.native_cpu is None
 
-        # 4. Finding 5b & 5c: Linux/aarch64-only host with only qemu_aarch64 present (no
-        #    qemu_x86_64) succeeds AND verifies QEMU settings; later replacing qemu_aarch64
-        #    while keeping reims-ctl unchanged withholds QEMU settings while preserving
-        #    tcg_tb_size_mb!
+        # 4. Finding 5b & 5c & Round 4 #3: Linux/aarch64-only host with only qemu_aarch64
+        #    present succeeds AND verifies QEMU settings; later replacing qemu_aarch64
+        #    while keeping reims-ctl unchanged withholds QEMU settings AND tcg_tb_size_mb!
         paths_arm_only = SimboxPaths(home=tmp_path / "simbox_arm_only_r3")
         (paths_arm_only.engine_source_dir / ".git").mkdir(parents=True, exist_ok=True)
         (paths_arm_only.engine_source_dir / "scripts").mkdir(parents=True, exist_ok=True)
@@ -3542,7 +3541,7 @@ esac
         _make_exec(qemu_arm, content="#!/bin/sh\n# replaced-stock-qemu\nexit 0\n")
         st_arm_replaced = get_engine_status(paths_arm_only)
         assert st_arm_replaced.source == "source"
-        assert st_arm_replaced.tcg_tb_size_mb == 2048
+        assert st_arm_replaced.tcg_tb_size_mb is None
         assert st_arm_replaced.rust_native_cpu is True
         assert st_arm_replaced.qemu_native_march is None
         assert st_arm_replaced.qom_cast_debug_disabled is None
@@ -3650,10 +3649,10 @@ esac
         assert manifest_partial["io_uring_enabled"] is None
         assert manifest_partial["io_uring_state"] is None
         assert manifest_partial["native_cpu"] is None
-        assert manifest_partial["tcg_tb_size_mb"] == 2048
+        assert manifest_partial["tcg_tb_size_mb"] is None
         assert manifest_partial["rust_native_cpu"] is True
         assert st_partial.source == "source"
-        assert st_partial.tcg_tb_size_mb == 2048
+        assert st_partial.tcg_tb_size_mb is None
         assert st_partial.rust_native_cpu is True
         assert st_partial.qemu_native_march is None
         assert st_partial.qom_cast_debug_disabled is None
@@ -3692,17 +3691,46 @@ esac
             content="#!/bin/sh\n# from-global-env\nexit 0\n",
         )
         monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(global_reims_dir))
-        # Passed env has XDG_DATA_HOME (with padding whitespace) and NO REIMS_CTL_DATA_DIR ->
+        # Passed env has exact XDG_DATA_HOME and NO REIMS_CTL_DATA_DIR ->
         # MUST ignore global os.environ REIMS_CTL_DATA_DIR and find xdg_qemu!
+        assert (
+            _resolve_source_installed_qemu_binary(
+                "aarch64",
+                {"XDG_DATA_HOME": str(xdg_env_dir), "HOME": str(fake_home)},
+            )
+            == xdg_qemu
+        )
+        # Leading whitespace in XDG_DATA_HOME does NOT match Bash [[ "$XDG_DATA_HOME" == /* ]],
+        # so it must fall back to $HOME/.local/share rather than stripping whitespace.
         assert (
             _resolve_source_installed_qemu_binary(
                 "aarch64",
                 {"XDG_DATA_HOME": f"  {xdg_env_dir}  ", "HOME": str(fake_home)},
             )
-            == xdg_qemu
+            is None
         )
-        # When both REIMS_CTL_DATA_DIR and XDG_DATA_HOME are set, BOTH helpers agree that
-        # REIMS_CTL_DATA_DIR takes precedence over XDG_DATA_HOME.
+        home_fallback_qemu = _make_exec(
+            fake_home
+            / ".local"
+            / "share"
+            / "reims-ctl"
+            / "qemu"
+            / "current"
+            / "bin"
+            / "qemu-system-aarch64",
+            content="#!/bin/sh\n# from-home-fallback\nexit 0\n",
+        )
+        assert (
+            _resolve_source_installed_qemu_binary(
+                "aarch64",
+                {"XDG_DATA_HOME": f"  {xdg_env_dir}", "HOME": str(fake_home)},
+            )
+            == home_fallback_qemu
+        )
+        home_fallback_qemu.unlink()
+        # When both REIMS_CTL_DATA_DIR and XDG_DATA_HOME are set, install-ctl.sh installs
+        # ONLY into XDG_DATA_HOME/reims-ctl (ignoring REIMS_CTL_DATA_DIR), while runtime
+        # find_qemu_binary() still honors REIMS_CTL_DATA_DIR first.
         monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(reims_env_dir))
         monkeypatch.setenv("XDG_DATA_HOME", str(xdg_env_dir))
         assert (
@@ -3714,7 +3742,7 @@ esac
                     "HOME": str(fake_home),
                 },
             )
-            == reims_qemu
+            == xdg_qemu
         )
         assert find_qemu_binary("aarch64", SimboxPaths(home=tmp_path / "simbox_prec")) == reims_qemu
 
@@ -3789,30 +3817,36 @@ esac
         assert proto_blk is not None
         assert "--disable-spice --enable-spice-protocol" in proto_blk.group(2)
 
-        #    (c) REIMS_CTL_DATA_DIR with ~//foo (extra slashes after ~/) resolves under HOME
-        #        (matching paths._safe_expanduser("~//foo")), NEVER /foo.
+        #    (c) REIMS_CTL_DATA_DIR with ~//foo resolves under HOME via paths._safe_expanduser
+        #        at runtime (NEVER /foo), while _resolve_source_installed_qemu_binary ignores
+        #        REIMS_CTL_DATA_DIR and falls back to $HOME/.local/share/reims-ctl on relative
+        #        XDG_DATA_HOME (matching install-ctl.sh's `[[ $v == /* ]]`).
         tilde_dbl_home = tmp_path / "home_tilde_dbl"
         tilde_dbl_qemu = _make_exec(
             tilde_dbl_home / "custom_reims" / "qemu" / "current" / "bin" / "qemu-system-aarch64",
             content="#!/bin/sh\n# from-tilde-dbl\nexit 0\n",
         )
-        tilde_root_qemu = _make_exec(
-            tilde_dbl_home / "qemu" / "current" / "bin" / "qemu-system-aarch64",
-            content="#!/bin/sh\n# from-tilde-root\nexit 0\n",
+        home_default_qemu = _make_exec(
+            tilde_dbl_home
+            / ".local"
+            / "share"
+            / "reims-ctl"
+            / "qemu"
+            / "current"
+            / "bin"
+            / "qemu-system-aarch64",
+            content="#!/bin/sh\n# from-home-default\nexit 0\n",
         )
         assert (
             _resolve_source_installed_qemu_binary(
                 "aarch64",
-                {"REIMS_CTL_DATA_DIR": "~//custom_reims", "HOME": str(tilde_dbl_home)},
+                {
+                    "REIMS_CTL_DATA_DIR": "~//custom_reims",
+                    "XDG_DATA_HOME": "rel/data",
+                    "HOME": str(tilde_dbl_home),
+                },
             )
-            == tilde_dbl_qemu
-        )
-        assert (
-            _resolve_source_installed_qemu_binary(
-                "aarch64",
-                {"REIMS_CTL_DATA_DIR": "~///", "HOME": str(tilde_dbl_home)},
-            )
-            == tilde_root_qemu
+            == home_default_qemu
         )
         monkeypatch.setenv("HOME", str(tilde_dbl_home))
         monkeypatch.setenv("REIMS_CTL_DATA_DIR", "~//custom_reims")
@@ -3878,4 +3912,540 @@ esac
         assert _patch_install_ctl_disable_spice(patched_qcp, host_key="Linux/x86_64") == (
             patched_qcp,
             False,
+        )
+
+    def test_wave3_round4_spice_spans_cargo_root_pin_qemu_output_dir_and_tilde_cwd(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from simbox.paths import find_qemu_binary
+
+        # 1. Finding 4: _patch_install_ctl_disable_spice replaces ONLY standalone
+        #    --enable-spice array elements and preserves --with-pkgversion='... --enable-spice ...'
+        pkgver_script = """\
+#!/bin/bash
+case "$OS/$ARCH" in
+  Linux/x86_64)
+    QEMU_CONFIGURE=(
+      --enable-kvm
+      --enable-spice
+      --with-pkgversion='custom --enable-spice build'
+      --enable-gnutls
+    )
+    ;;
+esac
+"""
+        patched_pkg, changed_pkg = _patch_install_ctl_disable_spice(
+            pkgver_script, host_key="Linux/x86_64"
+        )
+        assert changed_pkg is True
+        pkg_blk = _find_qemu_configure_block(patched_pkg, host_key="Linux/x86_64")
+        assert pkg_blk is not None
+        assert "--with-pkgversion='custom --enable-spice build'" in pkg_blk.group(2)
+        pkg_tokens = _tokenize_configure_block(pkg_blk.group(2))
+        assert _configure_tri_state_flag(pkg_tokens, "--disable-spice", "--enable-spice") is True
+        assert "--enable-spice-protocol" in pkg_tokens
+        assert "--with-pkgversion=custom --enable-spice build" in pkg_tokens
+        assert _patch_install_ctl_disable_spice(patched_pkg, host_key="Linux/x86_64") == (
+            patched_pkg,
+            False,
+        )
+
+        # Multiple standalone --enable-spice elements (including single-quoted) do not duplicate
+        # --enable-spice-protocol and preserve comments verbatim.
+        multi_spice_script = """\
+#!/bin/bash
+case "$OS/$ARCH" in
+  Linux/x86_64)
+    QEMU_CONFIGURE=(
+      --enable-kvm
+      # --enable-spice
+      '--enable-spice'
+      "--enable-spice"
+      --with-pkgversion="keep --enable-spice here"
+    )
+    ;;
+esac
+"""
+        patched_multi, changed_multi = _patch_install_ctl_disable_spice(
+            multi_spice_script, host_key="Linux/x86_64"
+        )
+        assert changed_multi is True
+        multi_blk = _find_qemu_configure_block(patched_multi, host_key="Linux/x86_64")
+        assert multi_blk is not None
+        assert "# --enable-spice" in multi_blk.group(2)
+        assert '--with-pkgversion="keep --enable-spice here"' in multi_blk.group(2)
+        multi_tokens = _tokenize_configure_block(multi_blk.group(2))
+        assert _configure_tri_state_flag(multi_tokens, "--disable-spice", "--enable-spice") is True
+        assert multi_tokens.count("--enable-spice-protocol") == 1
+        assert _patch_install_ctl_disable_spice(patched_multi, host_key="Linux/x86_64") == (
+            patched_multi,
+            False,
+        )
+
+        # 2. Finding 5: install_engine_from_source explicitly pins CARGO_INSTALL_ROOT in
+        #    build_env when unset (defaulting to CARGO_HOME, else HOME/.cargo) so .cargo/config.toml
+        #    [install] root cannot redirect Cargo away from the hashed binary.
+        fake_home = tmp_path / "home_r4"
+        fake_xdg = tmp_path / "xdg_r4"
+        custom_cargo_home = tmp_path / "cargo_home_r4"
+        monkeypatch.setenv("HOME", str(fake_home))
+        monkeypatch.setenv("XDG_DATA_HOME", str(fake_xdg))
+        monkeypatch.delenv("CARGO_INSTALL_ROOT", raising=False)
+        monkeypatch.setenv("CARGO_HOME", str(custom_cargo_home))
+        monkeypatch.delenv("REIMS_CTL_DATA_DIR", raising=False)
+        monkeypatch.delenv("RUSTFLAGS", raising=False)
+        monkeypatch.delenv("CARGO_ENCODED_RUSTFLAGS", raising=False)
+
+        upstream_layout = """\
+#!/bin/bash
+case "$OS/$ARCH" in
+  Linux/x86_64)
+    QEMU_CONFIGURE=(--enable-kvm --enable-spice --enable-gnutls)
+    ;;
+esac
+"""
+        host_rs_text = '    (Profile::VmappleArm64, "tcg") => "tcg,thread=multi",\n'
+        meminfo = tmp_path / "meminfo_16g_r4"
+        meminfo.write_text("MemTotal:       16777216 kB\n", encoding="utf-8")
+        monkeypatch.setattr("simbox.engine._PROC_MEMINFO", meminfo)
+
+        def _prep_source(p: SimboxPaths) -> None:
+            (p.engine_source_dir / ".git").mkdir(parents=True, exist_ok=True)
+            (p.engine_source_dir / "scripts").mkdir(parents=True, exist_ok=True)
+            (p.engine_source_dir / "scripts" / "install-ctl.sh").write_text(
+                upstream_layout, encoding="utf-8"
+            )
+            (p.engine_source_dir / "crates" / "reims-ctl" / "src").mkdir(
+                parents=True, exist_ok=True
+            )
+            (p.engine_source_dir / "crates" / "reims-ctl" / "src" / "host.rs").write_text(
+                host_rs_text, encoding="utf-8"
+            )
+
+        observed_envs: list[dict[str, str]] = []
+
+        def fake_cargo_env_run(
+            cmd: list[str],
+            *,
+            cwd: Path | None = None,
+            env: dict[str, str] | None = None,
+            timeout: float = 300.0,
+        ) -> subprocess.CompletedProcess[str]:
+            if cmd[0].endswith("bash"):
+                assert env is not None
+                observed_envs.append(dict(env))
+                root_str = env.get("CARGO_INSTALL_ROOT")
+                if root_str:
+                    _make_exec(
+                        Path(root_str) / "bin" / "reims-ctl",
+                        content="#!/bin/sh\n# cargo-pinned-ctl\nexit 0\n",
+                    )
+                _make_exec(
+                    fake_xdg / "reims-ctl" / "qemu" / "current" / "bin" / "qemu-system-aarch64",
+                    content="#!/bin/sh\n# xdg-built-qemu\nexit 0\n",
+                )
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        paths_cargo_home = SimboxPaths(home=tmp_path / "simbox_cargo_home_pin")
+        _prep_source(paths_cargo_home)
+        with (
+            patch("simbox.engine.platform.system", return_value="Linux"),
+            patch("simbox.engine.platform.machine", return_value="x86_64"),
+            patch("simbox.engine._ensure_free_disk_space"),
+            patch(
+                "simbox.engine.shutil.which",
+                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
+            ),
+            patch("simbox.engine._pkg_config_exists", return_value=False),
+            patch("simbox.engine._run_checked", side_effect=fake_cargo_env_run),
+        ):
+            install_engine_from_source(paths_cargo_home, ref="master", optimize_tcg=True)
+        assert observed_envs[-1]["CARGO_INSTALL_ROOT"] == str(custom_cargo_home)
+
+        # When CARGO_HOME is also unset, CARGO_INSTALL_ROOT pins to HOME/.cargo
+        monkeypatch.delenv("CARGO_HOME", raising=False)
+        paths_home_pin = SimboxPaths(home=tmp_path / "simbox_home_pin")
+        _prep_source(paths_home_pin)
+        with (
+            patch("simbox.engine.platform.system", return_value="Linux"),
+            patch("simbox.engine.platform.machine", return_value="x86_64"),
+            patch("simbox.engine._ensure_free_disk_space"),
+            patch(
+                "simbox.engine.shutil.which",
+                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
+            ),
+            patch("simbox.engine._pkg_config_exists", return_value=False),
+            patch("simbox.engine._run_checked", side_effect=fake_cargo_env_run),
+        ):
+            install_engine_from_source(paths_home_pin, ref="master", optimize_tcg=True)
+        assert observed_envs[-1]["CARGO_INSTALL_ROOT"] == str(fake_home / ".cargo")
+
+        # When CARGO_INSTALL_ROOT, CARGO_HOME, HOME are all missing AND Path.home() fails:
+        # no install root can be resolved -> do not set CARGO_INSTALL_ROOT and withhold
+        # reims_ctl digest and control-binary tuning metadata (rust_native_cpu, tcg_tb_size_mb).
+        monkeypatch.delenv("HOME", raising=False)
+        paths_no_root = SimboxPaths(home=tmp_path / "simbox_no_cargo_root")
+        _prep_source(paths_no_root)
+        with (
+            patch("simbox.engine.platform.system", return_value="Linux"),
+            patch("simbox.engine.platform.machine", return_value="x86_64"),
+            patch("simbox.engine._ensure_free_disk_space"),
+            patch(
+                "simbox.engine.shutil.which",
+                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
+            ),
+            patch("simbox.engine._pkg_config_exists", return_value=False),
+            patch("simbox.engine.Path.home", side_effect=RuntimeError("no home")),
+            patch("simbox.paths.Path.home", side_effect=RuntimeError("no home")),
+            patch("simbox.engine._run_checked", side_effect=fake_cargo_env_run),
+        ):
+            st_no_root = install_engine_from_source(
+                paths_no_root, ref="master", optimize_tcg=True, native_cpu=True
+            )
+        assert st_no_root.installed is False
+        assert st_no_root.tcg_tb_size_mb is None
+        assert "CARGO_INSTALL_ROOT" not in observed_envs[-1]
+        manifest_no_root = json.loads(
+            (paths_no_root.engine_dir / "source-manifest.json").read_text(encoding="utf-8")
+        )
+        assert "reims_ctl" not in manifest_no_root["binary_sha256"]
+        assert manifest_no_root["rust_native_cpu"] is None
+        assert manifest_no_root["tcg_tb_size_mb"] is None
+
+        # 3. Finding 6: install_engine_from_source with REIMS_CTL_DATA_DIR pointing at an
+        #    older QEMU binary and XDG_DATA_HOME receiving the newly built QEMU binary hashes
+        #    the XDG_DATA_HOME binary (NOT REIMS_CTL_DATA_DIR); subsequent get_engine_status()
+        #    with REIMS_CTL_DATA_DIR set withholds all new QEMU settings + tcg_tb_size_mb!
+        monkeypatch.setenv("HOME", str(fake_home))
+        old_reims_data = tmp_path / "old_reims_data_r4"
+        old_qemu_arm = _make_exec(
+            old_reims_data / "qemu" / "current" / "bin" / "qemu-system-aarch64",
+            content="#!/bin/sh\n# older-reims-data-qemu\nexit 0\n",
+        )
+        new_xdg_data = tmp_path / "new_xdg_data_r4"
+        new_qemu_arm = (
+            new_xdg_data / "reims-ctl" / "qemu" / "current" / "bin" / "qemu-system-aarch64"
+        )
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(old_reims_data))
+        monkeypatch.setenv("XDG_DATA_HOME", str(new_xdg_data))
+
+        paths_xdg_vs_reims = SimboxPaths(home=tmp_path / "simbox_xdg_vs_reims")
+        _prep_source(paths_xdg_vs_reims)
+
+        def fake_xdg_build_run(
+            cmd: list[str],
+            *,
+            cwd: Path | None = None,
+            env: dict[str, str] | None = None,
+            timeout: float = 300.0,
+        ) -> subprocess.CompletedProcess[str]:
+            if cmd[0].endswith("bash"):
+                _make_exec(
+                    fake_home / ".cargo" / "bin" / "reims-ctl",
+                    content="#!/bin/sh\n# fresh-ctl-r4\nexit 0\n",
+                )
+                _make_exec(
+                    new_qemu_arm,
+                    content="#!/bin/sh\n# fresh-xdg-qemu-r4\nexit 0\n",
+                )
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        with (
+            patch("simbox.engine.platform.system", return_value="Linux"),
+            patch("simbox.engine.platform.machine", return_value="x86_64"),
+            patch("simbox.engine._ensure_free_disk_space"),
+            patch(
+                "simbox.engine.shutil.which",
+                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
+            ),
+            patch("simbox.engine._pkg_config_exists", return_value=True),
+            patch("simbox.engine._run_checked", side_effect=fake_xdg_build_run),
+        ):
+            st_with_override = install_engine_from_source(
+                paths_xdg_vs_reims,
+                ref="master",
+                disable_spice=True,
+                optimize_tcg=True,
+                native_cpu=True,
+            )
+
+        manifest_xvr = json.loads(
+            (paths_xdg_vs_reims.engine_dir / "source-manifest.json").read_text(encoding="utf-8")
+        )
+        new_qemu_hash = _hash_regular_file_sha256(new_qemu_arm)
+        old_qemu_hash = _hash_regular_file_sha256(old_qemu_arm)
+        assert new_qemu_hash is not None and old_qemu_hash is not None
+        assert new_qemu_hash != old_qemu_hash
+        assert manifest_xvr["binary_sha256"]["qemu_aarch64"] == new_qemu_hash
+        # Runtime discovery still picks old_qemu_arm via REIMS_CTL_DATA_DIR -> mismatch ->
+        # all QEMU-coupled settings (including tcg_tb_size_mb) are cleanly withheld!
+        assert st_with_override.qemu_aarch64 == old_qemu_arm
+        assert st_with_override.source == "source"
+        assert st_with_override.tcg_tb_size_mb is None
+        assert st_with_override.qemu_native_march is None
+        assert st_with_override.qom_cast_debug_disabled is None
+        assert st_with_override.io_uring_enabled is None
+        assert st_with_override.io_uring_state is None
+        assert st_with_override.native_cpu is None
+        assert st_with_override.rust_native_cpu is True
+
+        # Unsetting REIMS_CTL_DATA_DIR discovers new_qemu_arm and verifies all QEMU metadata
+        monkeypatch.delenv("REIMS_CTL_DATA_DIR", raising=False)
+        st_without_override = get_engine_status(paths_xdg_vs_reims)
+        assert st_without_override.qemu_aarch64 == new_qemu_arm
+        assert st_without_override.tcg_tb_size_mb == 2048
+        assert st_without_override.qemu_native_march is True
+        assert st_without_override.qom_cast_debug_disabled is True
+        assert st_without_override.io_uring_enabled is True
+        assert st_without_override.io_uring_state == "enabled"
+        assert st_without_override.native_cpu is True
+
+        # 4. Finding 8: REIMS_CTL_DATA_DIR=~nonexistent_user/data MUST NOT resolve CWD-relative
+        #    ./~nonexistent_user/data/qemu/current/bin/qemu-system-aarch64
+        cwd_trap = tmp_path / "cwd_trap_engine"
+        cwd_trap.mkdir()
+        _make_exec(
+            cwd_trap
+            / "~simbox_nonexistent_user_999999"
+            / "data"
+            / "qemu"
+            / "current"
+            / "bin"
+            / "qemu-system-aarch64",
+            content="#!/bin/sh\n# cwd-trap-qemu\nexit 0\n",
+        )
+        monkeypatch.chdir(cwd_trap)
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", "~simbox_nonexistent_user_999999/data")
+        monkeypatch.setenv("XDG_DATA_HOME", str(new_xdg_data))
+        assert (
+            find_qemu_binary("aarch64", SimboxPaths(home=tmp_path / "simbox_tilde_cwd"))
+            == new_qemu_arm
+        )
+
+    def test_wave3_round4_extra_configure_scanner_tb_gate_and_relative_cargo_root(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from simbox.engine import (
+            _resolve_cargo_install_root,
+            _scan_configure_block_spans,
+        )
+
+        # 1. Finding 1: standalone \<newline> before # comment, line-continued tokens, and
+        #    mid-word # are handled identically by _scan_configure_block_spans and
+        #    _tokenize_configure_block.
+        cont_comment_script = (
+            "#!/bin/bash\n"
+            'case "$OS/$ARCH" in\n'
+            "  Linux/x86_64)\n"
+            "    QEMU_CONFIGURE=(\n"
+            "      --enable-kvm \\\n"
+            "# --enable-spice\n"
+            "      --enable-spice\n"
+            "    )\n"
+            "    ;;\n"
+            "esac\n"
+        )
+        blk_cc = _find_qemu_configure_block(cont_comment_script, host_key="Linux/x86_64")
+        assert blk_cc is not None
+        spans_cc = _scan_configure_block_spans(blk_cc.group(2))
+        assert spans_cc is not None
+        assert [val for _, _, val in spans_cc] == ["--enable-kvm", "--enable-spice"]
+        assert _tokenize_configure_block(blk_cc.group(2)) == ["--enable-kvm", "--enable-spice"]
+
+        patched_cc, changed_cc = _patch_install_ctl_disable_spice(
+            cont_comment_script, host_key="Linux/x86_64"
+        )
+        assert changed_cc is True
+        assert "# --enable-spice\n" in patched_cc
+        blk_cc_after = _find_qemu_configure_block(patched_cc, host_key="Linux/x86_64")
+        assert blk_cc_after is not None
+        assert _tokenize_configure_block(blk_cc_after.group(2)) == [
+            "--enable-kvm",
+            "--disable-spice",
+            "--enable-spice-protocol",
+        ]
+        assert _patch_install_ctl_disable_spice(patched_cc, host_key="Linux/x86_64") == (
+            patched_cc,
+            False,
+        )
+
+        # Line-continued unquoted and double-quoted tokens:
+        # --enable-\<nl>spice and "--enable-\<nl>spice"
+        line_cont_script = (
+            "#!/bin/bash\n"
+            'case "$OS/$ARCH" in\n'
+            "  Linux/x86_64)\n"
+            "    QEMU_CONFIGURE=(\n"
+            "      --enable-kvm\n"
+            "      --enable-\\\n"
+            "spice\n"
+            '      "--enable-\\\n'
+            'spice"\n'
+            "    )\n"
+            "    ;;\n"
+            "esac\n"
+        )
+        blk_lc = _find_qemu_configure_block(line_cont_script, host_key="Linux/x86_64")
+        assert blk_lc is not None
+        assert _tokenize_configure_block(blk_lc.group(2)) == [
+            "--enable-kvm",
+            "--enable-spice",
+            "--enable-spice",
+        ]
+        patched_lc, changed_lc = _patch_install_ctl_disable_spice(
+            line_cont_script, host_key="Linux/x86_64"
+        )
+        assert changed_lc is True
+        blk_lc_after = _find_qemu_configure_block(patched_lc, host_key="Linux/x86_64")
+        assert blk_lc_after is not None
+        lc_tokens = _tokenize_configure_block(blk_lc_after.group(2))
+        assert _configure_tri_state_flag(lc_tokens, "--disable-spice", "--enable-spice") is True
+        assert lc_tokens.count("--enable-spice-protocol") == 1
+        assert _patch_install_ctl_disable_spice(patched_lc, host_key="Linux/x86_64") == (
+            patched_lc,
+            False,
+        )
+
+        # Mid-word # is NOT a comment in Bash: --with-pkgversion=foo#bar --enable-spice
+        mid_hash_script = """\
+#!/bin/bash
+case "$OS/$ARCH" in
+  Linux/x86_64)
+    QEMU_CONFIGURE=(--with-pkgversion=foo#bar --enable-spice)
+    ;;
+esac
+"""
+        blk_mh = _find_qemu_configure_block(mid_hash_script, host_key="Linux/x86_64")
+        assert blk_mh is not None
+        assert _tokenize_configure_block(blk_mh.group(2)) == [
+            "--with-pkgversion=foo#bar",
+            "--enable-spice",
+        ]
+        patched_mh, changed_mh = _patch_install_ctl_disable_spice(
+            mid_hash_script, host_key="Linux/x86_64"
+        )
+        assert changed_mh is True
+        blk_mh_after = _find_qemu_configure_block(patched_mh, host_key="Linux/x86_64")
+        assert blk_mh_after is not None
+        assert _tokenize_configure_block(blk_mh_after.group(2)) == [
+            "--with-pkgversion=foo#bar",
+            "--disable-spice",
+            "--enable-spice-protocol",
+        ]
+        assert _patch_install_ctl_disable_spice(patched_mh, host_key="Linux/x86_64") == (
+            patched_mh,
+            False,
+        )
+
+        # 2. Finding 3: On Linux/x86_64, if qemu-system-x86_64 is present and qemu-system-aarch64
+        #    is absent, tcg_tb_size_mb MUST be None (gated on qemu_aarch64 verification).
+        fake_home = tmp_path / "home_r4e"
+        fake_xdg = tmp_path / "xdg_r4e"
+        monkeypatch.setenv("HOME", str(fake_home))
+        monkeypatch.setenv("XDG_DATA_HOME", str(fake_xdg))
+        monkeypatch.delenv("REIMS_CTL_DATA_DIR", raising=False)
+        monkeypatch.delenv("CARGO_INSTALL_ROOT", raising=False)
+        monkeypatch.delenv("CARGO_HOME", raising=False)
+
+        upstream_layout = """\
+#!/bin/bash
+case "$OS/$ARCH" in
+  Linux/x86_64)
+    QEMU_CONFIGURE=(--enable-kvm --enable-spice --enable-gnutls)
+    ;;
+esac
+"""
+        host_rs_text = '    (Profile::VmappleArm64, "tcg") => "tcg,thread=multi",\n'
+        meminfo = tmp_path / "meminfo_16g_r4e"
+        meminfo.write_text("MemTotal:       16777216 kB\n", encoding="utf-8")
+        monkeypatch.setattr("simbox.engine._PROC_MEMINFO", meminfo)
+
+        paths_x64_only = SimboxPaths(home=tmp_path / "simbox_x64_only")
+        (paths_x64_only.engine_source_dir / ".git").mkdir(parents=True, exist_ok=True)
+        (paths_x64_only.engine_source_dir / "scripts").mkdir(parents=True, exist_ok=True)
+        (paths_x64_only.engine_source_dir / "scripts" / "install-ctl.sh").write_text(
+            upstream_layout, encoding="utf-8"
+        )
+        (paths_x64_only.engine_source_dir / "crates" / "reims-ctl" / "src").mkdir(
+            parents=True, exist_ok=True
+        )
+        (paths_x64_only.engine_source_dir / "crates" / "reims-ctl" / "src" / "host.rs").write_text(
+            host_rs_text, encoding="utf-8"
+        )
+
+        def fake_x64_only_run(
+            cmd: list[str],
+            *,
+            cwd: Path | None = None,
+            env: dict[str, str] | None = None,
+            timeout: float = 300.0,
+        ) -> subprocess.CompletedProcess[str]:
+            if cmd[0].endswith("bash"):
+                _make_exec(
+                    fake_home / ".cargo" / "bin" / "reims-ctl",
+                    content="#!/bin/sh\n# x64-only-ctl\nexit 0\n",
+                )
+                _make_exec(
+                    fake_xdg / "reims-ctl" / "qemu" / "current" / "bin" / "qemu-system-x86_64",
+                    content="#!/bin/sh\n# x64-only-qemu\nexit 0\n",
+                )
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        with (
+            patch("simbox.engine.platform.system", return_value="Linux"),
+            patch("simbox.engine.platform.machine", return_value="x86_64"),
+            patch("simbox.engine._ensure_free_disk_space"),
+            patch(
+                "simbox.engine.shutil.which",
+                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
+            ),
+            patch("simbox.engine._pkg_config_exists", return_value=False),
+            patch("simbox.engine._run_checked", side_effect=fake_x64_only_run),
+        ):
+            st_x64_only = install_engine_from_source(
+                paths_x64_only, ref="master", optimize_tcg=True
+            )
+        manifest_x64 = json.loads(
+            (paths_x64_only.engine_dir / "source-manifest.json").read_text(encoding="utf-8")
+        )
+        assert "qemu_x86_64" in manifest_x64["binary_sha256"]
+        assert "qemu_aarch64" not in manifest_x64["binary_sha256"]
+        assert manifest_x64["tcg_tb_size_mb"] is None
+        assert st_x64_only.tcg_tb_size_mb is None
+        assert st_x64_only.qom_cast_debug_disabled is True
+
+        # Even if a manifest claims tcg_tb_size_mb=2048 with only qemu_x86_64 hashed,
+        # get_engine_status() withholds tcg_tb_size_mb while still trusting x86_64 flags.
+        manifest_x64["tcg_tb_size_mb"] = 2048
+        (paths_x64_only.engine_dir / "source-manifest.json").write_text(
+            json.dumps(manifest_x64), encoding="utf-8"
+        )
+        st_x64_forged = get_engine_status(paths_x64_only)
+        assert st_x64_forged.tcg_tb_size_mb is None
+        assert st_x64_forged.qom_cast_debug_disabled is True
+
+        # 3. Finding 4: Relative src_dir + relative CARGO_HOME produces an absolute, idempotent
+        #    install root and never double-prepends src_dir.
+        rel_work = tmp_path / "rel_cargo_work"
+        rel_work.mkdir()
+        monkeypatch.chdir(rel_work)
+        rel_src_dir = Path("simbox_rel/engine/src/reims-vgpu")
+        resolved_root = _resolve_cargo_install_root({"CARGO_HOME": "cargo_rel"}, rel_src_dir)
+        assert resolved_root is not None
+        assert resolved_root.is_absolute()
+        assert resolved_root == (
+            rel_work / "simbox_rel" / "engine" / "src" / "reims-vgpu" / "cargo_rel"
+        )
+        # Calling again with CARGO_INSTALL_ROOT set to the first result must be idempotent
+        assert (
+            _resolve_cargo_install_root({"CARGO_INSTALL_ROOT": str(resolved_root)}, rel_src_dir)
+            == resolved_root
+        )
+        # Same for relative HOME
+        resolved_home_root = _resolve_cargo_install_root({"HOME": "home_rel"}, rel_src_dir)
+        assert resolved_home_root is not None
+        assert resolved_home_root.is_absolute()
+        assert (
+            resolved_home_root
+            == rel_work / "simbox_rel" / "engine" / "src" / "reims-vgpu" / "home_rel" / ".cargo"
         )
