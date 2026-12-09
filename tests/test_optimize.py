@@ -1246,11 +1246,40 @@ class TestWave3Arm64Optimize:
             optimize_vm(mgr, "secarm", mounts_path=mounts, proc_root=tmp_path / "p")
         (vm_dir / "aux.img").unlink()
 
-        # 4. Symlink at aux.img.trimmed escaping VM directory rejected
+        # 4. Symlink at aux.img.trimmed escaping VM directory is refused in btrfs_aux_compression
+        #    WITHOUT blocking aux.img tuning or --cpus 4 (report.ok is False).
         (vm_dir / "aux.img").write_bytes(b"aux")
         (vm_dir / "aux.img.trimmed").symlink_to(outside)
-        with pytest.raises(VmError, match="escaping VM directory"):
-            optimize_vm(mgr, "secarm", mounts_path=mounts, proc_root=tmp_path / "p")
+        escape_targets: list[Path] = []
+        with (
+            patch("simbox.optimize.detect_btrfs_nocomp", return_value=False),
+            patch(
+                "simbox.optimize.set_btrfs_compression_none",
+                side_effect=lambda p: escape_targets.append(p) or True,
+            ),
+            patch.object(VmManager, "set_vm_options", return_value="ok") as mock_escape_opts,
+        ):
+            rep_escape = optimize_vm(
+                mgr, "secarm", cpus=4, mounts_path=mounts, proc_root=tmp_path / "p"
+            )
+        assert rep_escape.ok is False
+        assert escape_targets == [vm_dir / "disk.img", vm_dir / "aux.img"]
+        mock_escape_opts.assert_called_once_with(
+            "secarm",
+            cpus=4,
+            memory_gb=None,
+            disk_controller=None,
+            log_level=OPTIMAL_REIMS_VGPU_LOG_LEVEL,
+            env_vars={"MESA_SHADER_CACHE_MAX_SIZE": RECOMMENDED_MESA_SHADER_CACHE_MAX_SIZE},
+        )
+        esc_steps = {s.name: s for s in rep_escape.steps}
+        assert esc_steps["btrfs_aux_compression"].status == "failed"
+        assert "aux.img.trimmed" in esc_steps["btrfs_aux_compression"].detail
+        assert "escaping VM directory" in esc_steps["btrfs_aux_compression"].detail
+        assert "applied: aux.img" in esc_steps["btrfs_aux_compression"].detail
+        assert esc_steps["vm_settings"].status == "applied"
+        assert "cpus=4" in esc_steps["vm_settings"].detail
+        assert any("aux.img.trimmed" in note for note in rep_escape.notes)
         (vm_dir / "aux.img.trimmed").unlink()
 
         # 5. In-dir symlink at aux.img.trimmed is skipped (not passed to set_btrfs_compression_none)
@@ -1430,3 +1459,221 @@ class TestWave3Arm64Optimize:
         assert "cpus=4" in step_map_rev["vm_settings"].detail
         assert report_rev.ok is False
         assert any("aux.img (EACCES on aux.img)" in note for note in report_rev.notes)
+
+    def test_vmapple_pre_first_boot_missing_trimmed_aux_reports_deferred_note(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path / "simbox")
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(tmp_path / "reims"))
+        mgr = VmManager(paths)
+        vm_dir = mgr.vm_dir("fresh27")
+        vm_dir.mkdir(parents=True)
+
+        disk = vm_dir / "disk.img"
+        aux = vm_dir / "aux.img"
+        disk.write_bytes(b"disk")
+        aux.write_bytes(b"aux")
+        # aux.img.trimmed intentionally absent (pre-first-boot VM)
+        (vm_dir / "vm.toml").write_text(
+            'name = "fresh27"\nprofile = "vmapple-arm64"\ncpus = 4\nmemory_mib = 8192\n'
+            'disk = "disk.img"\n'
+            f'[logs]\nlevel = "{OPTIMAL_REIMS_VGPU_LOG_LEVEL}"\n'
+            "[extra_env]\n"
+            f'MESA_SHADER_CACHE_MAX_SIZE = "{RECOMMENDED_MESA_SHADER_CACHE_MAX_SIZE}"\n'
+            '[vmapple]\naux = "aux.img"\n',
+            encoding="utf-8",
+        )
+        mounts = tmp_path / "mounts"
+        mounts.write_text(f"/dev/nvme0n1p2 {tmp_path.resolve()} btrfs rw 0 0\n", encoding="utf-8")
+
+        applied_paths: list[Path] = []
+        with (
+            patch("simbox.optimize.platform.machine", return_value="x86_64"),
+            patch("simbox.optimize.detect_btrfs_nocomp", return_value=False),
+            patch(
+                "simbox.optimize.set_btrfs_compression_none",
+                side_effect=lambda p: applied_paths.append(p) or True,
+            ),
+        ):
+            report_applied = optimize_vm(
+                mgr, "fresh27", mounts_path=mounts, proc_root=tmp_path / "p"
+            )
+
+        assert report_applied.ok is True
+        assert applied_paths == [disk, aux]
+        step_applied = {s.name: s for s in report_applied.steps}["btrfs_aux_compression"]
+        assert step_applied.status == "applied"
+        assert "aux.img.trimmed not yet created; rerun after first start" in step_applied.detail
+        assert any(
+            "aux.img.trimmed does not exist yet" in note
+            and "simbox vm optimize fresh27" in note
+            and "after first start" in note
+            for note in report_applied.notes
+        )
+
+        # Already-optimal aux.img with absent aux.img.trimmed also reports deferred note
+        with (
+            patch("simbox.optimize.platform.machine", return_value="x86_64"),
+            patch("simbox.optimize.detect_btrfs_nocomp", return_value=True),
+        ):
+            report_opt = optimize_vm(mgr, "fresh27", mounts_path=mounts, proc_root=tmp_path / "p")
+
+        assert report_opt.ok is True
+        step_opt = {s.name: s for s in report_opt.steps}["btrfs_aux_compression"]
+        assert step_opt.status == "already_optimal"
+        assert "aux.img.trimmed not yet created; rerun after first start" in step_opt.detail
+        assert any(
+            "aux.img.trimmed does not exist yet" in note and "simbox vm optimize fresh27" in note
+            for note in report_opt.notes
+        )
+
+        # Non-btrfs aux.img with missing aux.img.trimmed emits neither btrfs_aux_compression
+        # nor deferred btrfs rerun advice.
+        ext4_mounts = tmp_path / "mounts_ext4"
+        ext4_mounts.write_text(
+            f"/dev/nvme0n1p2 {tmp_path.resolve()} ext4 rw 0 0\n",
+            encoding="utf-8",
+        )
+        with patch("simbox.optimize.platform.machine", return_value="x86_64"):
+            report_ext4 = optimize_vm(
+                mgr, "fresh27", mounts_path=ext4_mounts, proc_root=tmp_path / "p"
+            )
+        assert report_ext4.ok is True
+        assert all(s.name != "btrfs_aux_compression" for s in report_ext4.steps)
+        assert not any("aux.img.trimmed" in note for note in report_ext4.notes)
+
+    def test_vmapple_trimmed_aux_symlink_loop_dangling_escape_fifo_and_lstat_permission_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path / "simbox")
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(tmp_path / "reims"))
+        mgr = VmManager(paths)
+        vm_dir = mgr.vm_dir("trimedge")
+        vm_dir.mkdir(parents=True)
+
+        disk = vm_dir / "disk.img"
+        aux = vm_dir / "aux.img"
+        trimmed = vm_dir / "aux.img.trimmed"
+        disk.write_bytes(b"disk")
+        aux.write_bytes(b"aux")
+        (vm_dir / "vm.toml").write_text(
+            'name = "trimedge"\nprofile = "vmapple-arm64"\ncpus = 8\nmemory_mib = 8192\n'
+            'disk = "disk.img"\n'
+            f'[logs]\nlevel = "{OPTIMAL_REIMS_VGPU_LOG_LEVEL}"\n'
+            "[extra_env]\n"
+            f'MESA_SHADER_CACHE_MAX_SIZE = "{RECOMMENDED_MESA_SHADER_CACHE_MAX_SIZE}"\n'
+            '[vmapple]\naux = "aux.img"\n',
+            encoding="utf-8",
+        )
+        mounts = tmp_path / "mounts"
+        mounts.write_text(f"/dev/nvme0n1p2 {tmp_path.resolve()} btrfs rw 0 0\n", encoding="utf-8")
+
+        # 1. Self-loop symlink at aux.img.trimmed is caught (ELOOP) and recorded in aux_failed
+        trimmed.symlink_to(trimmed)
+        loop_targets: list[Path] = []
+        with (
+            patch("simbox.optimize.platform.machine", return_value="x86_64"),
+            patch("simbox.optimize.detect_btrfs_nocomp", return_value=False),
+            patch(
+                "simbox.optimize.set_btrfs_compression_none",
+                side_effect=lambda p: loop_targets.append(p) or True,
+            ),
+            patch.object(VmManager, "set_vm_options", return_value="ok") as mock_loop_opts,
+        ):
+            rep_loop = optimize_vm(
+                mgr, "trimedge", cpus=4, mounts_path=mounts, proc_root=tmp_path / "p"
+            )
+        assert rep_loop.ok is False
+        assert loop_targets == [disk, aux]
+        mock_loop_opts.assert_called_once()
+        loop_steps = {s.name: s for s in rep_loop.steps}
+        assert loop_steps["btrfs_aux_compression"].status == "failed"
+        assert "cannot resolve symlink" in loop_steps["btrfs_aux_compression"].detail
+        assert "aux.img.trimmed" in loop_steps["btrfs_aux_compression"].detail
+        assert loop_steps["vm_settings"].status == "applied"
+        trimmed.unlink()
+
+        # 2. Dangling escaping symlink at aux.img.trimmed is refused and recorded in aux_failed
+        trimmed.symlink_to(tmp_path / "does-not-exist-outside.img")
+        dangling_targets: list[Path] = []
+        with (
+            patch("simbox.optimize.platform.machine", return_value="x86_64"),
+            patch("simbox.optimize.detect_btrfs_nocomp", return_value=False),
+            patch(
+                "simbox.optimize.set_btrfs_compression_none",
+                side_effect=lambda p: dangling_targets.append(p) or True,
+            ),
+            patch.object(VmManager, "set_vm_options", return_value="ok") as mock_dangling_opts,
+        ):
+            rep_dangling = optimize_vm(
+                mgr, "trimedge", cpus=4, mounts_path=mounts, proc_root=tmp_path / "p"
+            )
+        assert rep_dangling.ok is False
+        assert dangling_targets == [disk, aux]
+        mock_dangling_opts.assert_called_once()
+        dangling_steps = {s.name: s for s in rep_dangling.steps}
+        assert dangling_steps["btrfs_aux_compression"].status == "failed"
+        assert "escaping VM directory" in dangling_steps["btrfs_aux_compression"].detail
+        assert dangling_steps["vm_settings"].status == "applied"
+        trimmed.unlink()
+
+        # 3. FIFO at aux.img.trimmed is skipped cleanly without blocking
+        os.mkfifo(trimmed)
+        fifo_targets: list[Path] = []
+        with (
+            patch("simbox.optimize.platform.machine", return_value="x86_64"),
+            patch("simbox.optimize.detect_btrfs_nocomp", return_value=False),
+            patch(
+                "simbox.optimize.set_btrfs_compression_none",
+                side_effect=lambda p: fifo_targets.append(p) or True,
+            ),
+            patch.object(VmManager, "set_vm_options", return_value="ok"),
+        ):
+            rep_fifo = optimize_vm(
+                mgr, "trimedge", cpus=4, mounts_path=mounts, proc_root=tmp_path / "p"
+            )
+        assert rep_fifo.ok is True
+        assert fifo_targets == [disk, aux]
+        fifo_steps = {s.name: s for s in rep_fifo.steps}
+        assert fifo_steps["btrfs_aux_compression"].status == "applied"
+        trimmed.unlink()
+
+        # 4. PermissionError on os.lstat(trimmed_candidate) is recorded in aux_failed while
+        #    --cpus 4 still runs (report.ok is False).
+        real_lstat = os.lstat
+
+        def flaky_lstat(path: object, *args: object, **kwargs: object) -> os.stat_result:
+            if Path(os.fspath(path)) == trimmed:  # type: ignore[arg-type]
+                raise PermissionError(13, "Permission denied", str(trimmed))
+            return real_lstat(path, *args, **kwargs)  # type: ignore[arg-type]
+
+        perm_targets: list[Path] = []
+        with (
+            patch("simbox.optimize.platform.machine", return_value="x86_64"),
+            patch("simbox.optimize.detect_btrfs_nocomp", return_value=False),
+            patch(
+                "simbox.optimize.set_btrfs_compression_none",
+                side_effect=lambda p: perm_targets.append(p) or True,
+            ),
+            patch("simbox.optimize.os.lstat", side_effect=flaky_lstat),
+            patch.object(VmManager, "set_vm_options", return_value="ok") as mock_perm_opts,
+        ):
+            rep_perm = optimize_vm(
+                mgr, "trimedge", cpus=4, mounts_path=mounts, proc_root=tmp_path / "p"
+            )
+        assert rep_perm.ok is False
+        assert perm_targets == [disk, aux]
+        mock_perm_opts.assert_called_once_with(
+            "trimedge",
+            cpus=4,
+            memory_gb=None,
+            disk_controller=None,
+            log_level=None,
+            env_vars=None,
+        )
+        perm_steps = {s.name: s for s in rep_perm.steps}
+        assert perm_steps["btrfs_aux_compression"].status == "failed"
+        assert "aux.img.trimmed" in perm_steps["btrfs_aux_compression"].detail
+        assert "Permission denied" in perm_steps["btrfs_aux_compression"].detail
+        assert perm_steps["vm_settings"].status == "applied"
+        assert "cpus=4" in perm_steps["vm_settings"].detail

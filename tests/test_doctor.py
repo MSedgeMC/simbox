@@ -815,7 +815,9 @@ class TestArm64TcgDoctorCheck:
         assert res_net.severity is Severity.WARN
         assert "network.enabled=false" in res_net.summary
         assert "00:05.0" in res_net.detail and "00:04.0" in res_net.detail
-        assert "--network true" in res_net.fix_hint
+        assert "simbox engine install" in res_net.fix_hint
+        assert "vm.toml" in res_net.fix_hint
+        assert "reims-ctl set" not in res_net.fix_hint
 
         # 2. Add a second VM with cpus = 8 -> warns on both
         vm_cpu = reims_data / "vms" / "fast27"
@@ -1119,7 +1121,8 @@ class TestArm64TcgDoctorCheck:
         assert arm64_check.severity is Severity.OK
         assert "tb-size=2048" in arm64_check.summary
 
-        # 4. run_doctor still succeeds if get_engine_status raises OSError or ValueError
+        # 4. run_doctor still succeeds if get_engine_status raises OSError or ValueError,
+        #    and calls get_engine_status ONCE total (does NOT retry in _check_arm64_tcg).
         for exc in (OSError("I/O error"), ValueError("bad manifest")):
             with (
                 patch("simbox.doctor.platform.release", return_value="7.2.15-4-omarchy"),
@@ -1141,9 +1144,159 @@ class TestArm64TcgDoctorCheck:
                         name="shared_libs", severity=Severity.OK, summary="mocked libs ok"
                     ),
                 ),
-                patch("simbox.doctor.get_engine_status", side_effect=exc),
+                patch("simbox.doctor.get_engine_status", side_effect=exc) as mock_err_status,
             ):
                 rep_err = run_doctor(paths)
+            mock_err_status.assert_called_once_with(paths)
             arm64_err = next(c for c in rep_err.checks if c.name == "arm64_tcg")
             assert arm64_err.severity is Severity.OK
             assert "tb-size=" not in arm64_err.summary
+
+        # 5. Deeply nested JSON array in source-manifest.json does not crash with RecursionError
+        #    (both real payload under the 256 KiB cap and deterministic json.loads mock)
+        manifest_path.write_text("[" * 100_000 + "]" * 100_000, encoding="utf-8")
+        with patch("simbox.doctor.platform.machine", return_value="x86_64"):
+            res_nested = _check_arm64_tcg(paths)
+        assert res_nested.severity is Severity.OK
+        assert "tb-size=" not in res_nested.summary
+
+        manifest_path.write_text('{"source": "source", "tcg_tb_size_mb": 2048}', encoding="utf-8")
+        with (
+            patch("simbox.doctor.platform.machine", return_value="x86_64"),
+            patch("simbox.engine.json.loads", side_effect=RecursionError("max recursion depth")),
+        ):
+            res_nested_mock = _check_arm64_tcg(paths)
+        assert res_nested_mock.severity is Severity.OK
+        assert "tb-size=" not in res_nested_mock.summary
+
+    def test_check_arm64_tcg_network_fix_hint_uses_discovered_reims_ctl_or_install_guidance(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import shlex
+
+        from simbox.doctor import _check_arm64_tcg
+
+        reims_data = tmp_path / "reims_net_hint"
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(reims_data))
+        vm_dir = reims_data / "vms" / "offline27"
+        vm_dir.mkdir(parents=True)
+        (vm_dir / "vm.toml").write_text(
+            'name = "offline 27"\nprofile = "vmapple-arm64"\ncpus = 4\n'
+            "[network]\nenabled = false\n",
+            encoding="utf-8",
+        )
+
+        # 1. No reims-ctl installed -> guidance to install engine or edit vm.toml (no bare cmd)
+        empty_paths = SimboxPaths(home=tmp_path / "simbox empty")
+        with patch("simbox.doctor.platform.machine", return_value="x86_64"):
+            res_missing = _check_arm64_tcg(empty_paths)
+        assert res_missing.severity is Severity.WARN
+        assert "simbox engine install" in res_missing.fix_hint
+        assert "vm.toml" in res_missing.fix_hint
+        assert "reims-ctl set" not in res_missing.fix_hint
+
+        # 2. Managed reims-ctl path containing spaces -> shell-quoted path + shell-quoted VM name
+        spaced_paths = SimboxPaths(home=tmp_path / "simbox with spaces")
+        rel_dir = spaced_paths.engine_releases_dir / "1.2.3"
+        (rel_dir / "bin").mkdir(parents=True, exist_ok=True)
+        managed_ctl = rel_dir / "bin" / "reims-ctl"
+        managed_ctl.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        managed_ctl.chmod(0o755)
+        os.symlink(Path("releases") / "1.2.3", spaced_paths.engine_current_link)
+
+        expected_cmd = (
+            f"{shlex.quote(str(spaced_paths.engine_current_link / 'bin' / 'reims-ctl'))} "
+            f"set {shlex.quote('offline 27')} --network true"
+        )
+        with patch("simbox.doctor.platform.machine", return_value="x86_64"):
+            res_managed = _check_arm64_tcg(spaced_paths)
+        assert res_managed.severity is Severity.WARN
+        assert expected_cmd in res_managed.fix_hint
+
+    def test_doctor_does_not_repeat_find_reims_ctl_on_failed_engine_status_and_guards_standalone(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from simbox.doctor import _check_arm64_tcg
+
+        paths = SimboxPaths(home=tmp_path / "simbox_err_guard")
+        reims_data = tmp_path / "reims_err_guard"
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(reims_data))
+        vm_dir = reims_data / "vms" / "offline27"
+        vm_dir.mkdir(parents=True)
+        (vm_dir / "vm.toml").write_text(
+            'name = "offline27"\nprofile = "vmapple-arm64"\ncpus = 4\n[network]\nenabled = false\n',
+            encoding="utf-8",
+        )
+
+        fake_kvm = tmp_path / "dev_kvm_err"
+        fake_udmabuf = tmp_path / "dev_udmabuf_err"
+        fake_meminfo = tmp_path / "proc_meminfo_err"
+        fake_mounts = tmp_path / "proc_mounts_err"
+        fake_kvm.write_text("", encoding="utf-8")
+        fake_udmabuf.write_text("", encoding="utf-8")
+        fake_meminfo.write_text(
+            "MemTotal:       16777216 kB\nSwapTotal:       8388608 kB\n", encoding="utf-8"
+        )
+        fake_mounts.write_text("/dev/root / ext4 rw 0 0\n", encoding="utf-8")
+        monkeypatch.setattr("simbox.doctor._DEV_KVM", fake_kvm)
+        monkeypatch.setattr("simbox.doctor._DEV_UDMABUF", fake_udmabuf)
+        monkeypatch.setattr("simbox.doctor._PROC_MEMINFO", fake_meminfo)
+        monkeypatch.setattr("simbox.doctor._PROC_MOUNTS", fake_mounts)
+        disk_ok = type("Usage", (), {"total": 500 * 1024**3, "used": 0, "free": 250 * 1024**3})()
+
+        # 1. network.enabled = false when get_engine_status raises OSError in run_doctor:
+        #    neither _check_engine nor _check_arm64_tcg re-runs find_reims_ctl / binary discovery.
+        with (
+            patch("simbox.doctor.platform.release", return_value="7.2.15-4-omarchy"),
+            patch("simbox.doctor.platform.machine", return_value="x86_64"),
+            patch("simbox.doctor.os.cpu_count", return_value=8),
+            patch("simbox.doctor.shutil.disk_usage", return_value=disk_ok),
+            patch(
+                "simbox.doctor._check_vulkan",
+                return_value=(
+                    CheckResult(name="vulkan", severity=Severity.OK, summary="mocked vulkan ok"),
+                    ({"id": "GPU0", "device_name": "Mock GPU"},),
+                ),
+            ),
+            patch(
+                "simbox.doctor._check_host_libs",
+                return_value=CheckResult(
+                    name="shared_libs", severity=Severity.OK, summary="mocked libs ok"
+                ),
+            ),
+            patch("simbox.doctor.get_engine_status", side_effect=OSError("stat failed")),
+            patch("simbox.doctor.find_reims_ctl") as mock_find_ctl,
+            patch("simbox.doctor.find_qemu_binary") as mock_find_qemu,
+            patch("simbox.doctor.find_engine_tool") as mock_find_tool,
+        ):
+            report = run_doctor(paths)
+
+        mock_find_ctl.assert_not_called()
+        mock_find_qemu.assert_not_called()
+        mock_find_tool.assert_not_called()
+        engine_chk = next(c for c in report.checks if c.name == "engine")
+        assert engine_chk.severity is Severity.WARN
+        arm64_chk = next(c for c in report.checks if c.name == "arm64_tcg")
+        assert arm64_chk.severity is Severity.WARN
+        assert "simbox engine install" in arm64_chk.fix_hint
+        assert "vm.toml" in arm64_chk.fix_hint
+        assert "reims-ctl set" not in arm64_chk.fix_hint
+
+        # 2. Standalone _check_arm64_tcg when find_reims_ctl raises OSError (native arm64 host
+        #    where resolved_status stays _ENGINE_STATUS_UNSET) falls back gracefully.
+        with (
+            patch("simbox.doctor.platform.machine", return_value="aarch64"),
+            patch("simbox.doctor.find_reims_ctl", side_effect=OSError("permission denied")),
+        ):
+            res_standalone_arm = _check_arm64_tcg(paths)
+        assert res_standalone_arm.severity is Severity.WARN
+        assert "simbox engine install" in res_standalone_arm.fix_hint
+        assert "vm.toml" in res_standalone_arm.fix_hint
+        assert "reims-ctl set" not in res_standalone_arm.fix_hint
+
+        # 3. Standalone _check_engine when binary discovery raises OSError/ValueError returns WARN.
+        for exc in (OSError("EACCES"), ValueError("embedded NUL")):
+            with patch("simbox.doctor.find_reims_ctl", side_effect=exc):
+                res_eng = _check_engine(paths)
+            assert res_eng.severity is Severity.WARN
+            assert res_eng.name == "engine"

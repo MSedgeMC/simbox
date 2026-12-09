@@ -1301,16 +1301,41 @@ class TestWave3CliCommands:
         assert "no (QEMU: unknown, Rust: non-native)" in out_r_false
         assert "partial (" not in out_r_false
 
-        # (True, None) and (None, True) render "partial (...)" even if native_cpu=True/False
-        out_q_true = _format_engine_status(
-            _mk_status(native_cpu=True, qemu_native_march=True, rust_native_cpu=None)
-        )
+        # (True, None) and (None, True) render "partial (...)" AND to_dict() reports native_cpu=None
+        st_q_true = _mk_status(native_cpu=True, qemu_native_march=True, rust_native_cpu=None)
+        out_q_true = _format_engine_status(st_q_true)
         assert "partial (QEMU: native, Rust: unknown)" in out_q_true
+        assert st_q_true.to_dict()["native_cpu"] is None
 
-        out_r_true = _format_engine_status(
-            _mk_status(native_cpu=False, qemu_native_march=None, rust_native_cpu=True)
-        )
+        st_r_true = _mk_status(native_cpu=False, qemu_native_march=None, rust_native_cpu=True)
+        out_r_true = _format_engine_status(st_r_true)
         assert "partial (QEMU: unknown, Rust: native)" in out_r_true
+        assert st_r_true.to_dict()["native_cpu"] is None
+
+        # Exhaustive 9-combination matrix: text and JSON to_dict() always agree
+        expected_matrix: dict[tuple[bool | None, bool | None], tuple[bool | None, str]] = {
+            (True, True): (True, "yes"),
+            (False, False): (False, "no"),
+            (True, False): (False, "partial (QEMU: native, Rust: non-native)"),
+            (False, True): (False, "partial (QEMU: non-native, Rust: native)"),
+            (True, None): (None, "partial (QEMU: native, Rust: unknown)"),
+            (None, True): (None, "partial (QEMU: unknown, Rust: native)"),
+            (False, None): (False, "no (QEMU: non-native, Rust: unknown)"),
+            (None, False): (False, "no (QEMU: unknown, Rust: non-native)"),
+            (None, None): (True, "yes"),
+        }
+        for (q_flag, r_flag), (exp_json, exp_text) in expected_matrix.items():
+            st_case = _mk_status(
+                native_cpu=True,
+                qemu_native_march=q_flag,
+                rust_native_cpu=r_flag,
+            )
+            assert st_case.to_dict()["native_cpu"] is exp_json
+            formatted_case = _format_engine_status(st_case)
+            native_line = next(
+                line for line in formatted_case.splitlines() if "Native CPU:" in line
+            )
+            assert native_line.strip().endswith(exp_text)
 
         # Legacy fallback when both component fields are None
         assert "Native CPU:" in _format_engine_status(_mk_status(native_cpu=True))

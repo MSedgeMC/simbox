@@ -72,7 +72,7 @@ logger = logging.getLogger(__name__)
 
 _SHA256_CHUNK_SIZE = 1024 * 1024  # 1 MiB
 _DOWNLOAD_CHUNK_SIZE = 256 * 1024  # 256 KiB
-_HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}\Z")
 _SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _GIT_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
 _FULL_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$")
@@ -98,8 +98,9 @@ _SPICE_LIB_CANDIDATES: tuple[Path, ...] = (
     Path("/usr/lib/libspice-server.so"),
     Path("/usr/lib/libspice-server.so.1"),
 )
+_CASE_ARM_BODY_RE = r"(?:(?!;;|;&|^[ \t]*esac(?:\s|;|#|$)).)*?"
 _LINUX_X64_CASE_RE = re.compile(
-    r"(Linux/x86_64\)(?:(?!;;).)*?^[ \t]*QEMU_CONFIGURE=)(\([^)]*\))",
+    rf"(^[ \t]*Linux/x86_64\){_CASE_ARM_BODY_RE}^[ \t]*QEMU_CONFIGURE=)(\([^)]*\))",
     flags=re.DOTALL | re.MULTILINE,
 )
 _ENABLE_SPICE_FLAG_RE = re.compile(r"(?<=[\s(])--enable-spice(?=\s|\)|$)")
@@ -116,6 +117,8 @@ _COMBINED_TARGET_CPU_PREFIXES: tuple[str, ...] = (
 )
 _MAX_SOURCE_PATCH_FILE_BYTES = 2 * 1024 * 1024  # 2 MiB
 _MAX_MANIFEST_BYTES = 256 * 1024  # 256 KiB
+_BINARY_HASH_CHUNK_SIZE = 64 * 1024  # 64 KiB
+_MAX_BINARY_HASH_BYTES = 512 * 1024 * 1024  # 512 MiB
 _MAX_TCG_TB_SIZE_MB = 1_048_576
 _PKG_CONFIG_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}\Z")
 _MEMTOTAL_RE = re.compile(r"^MemTotal:\s+([0-9]+)\s*kB\s*$")
@@ -197,6 +200,11 @@ class EngineStatus:
     warnings: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
+        effective_native_cpu = (
+            _derive_native_cpu(self.qemu_native_march, self.rust_native_cpu)
+            if (self.qemu_native_march is not None or self.rust_native_cpu is not None)
+            else self.native_cpu
+        )
         return {
             "installed": self.installed,
             "version": self.version,
@@ -211,7 +219,7 @@ class EngineStatus:
             "sha256": self.sha256,
             "installed_at": self.installed_at,
             "tcg_tb_size_mb": self.tcg_tb_size_mb,
-            "native_cpu": self.native_cpu,
+            "native_cpu": effective_native_cpu,
             "qemu_native_march": self.qemu_native_march,
             "rust_native_cpu": self.rust_native_cpu,
             "qom_cast_debug_disabled": self.qom_cast_debug_disabled,
@@ -816,12 +824,17 @@ def should_disable_spice_for_source_build() -> bool:
     return detect_spice_openssl_mismatch(f"{proc.stdout}\n{proc.stderr}")
 
 
-def _patch_install_ctl_disable_spice(script_text: str) -> tuple[str, bool]:
-    """Patch Linux/x86_64 QEMU_CONFIGURE in scripts/install-ctl.sh to disable SPICE server."""
-    match = _LINUX_X64_CASE_RE.search(script_text)
+def _patch_install_ctl_disable_spice(
+    script_text: str,
+    *,
+    host_key: str | None = "Linux/x86_64",
+) -> tuple[str, bool]:
+    """Patch host_key's QEMU_CONFIGURE in scripts/install-ctl.sh to disable SPICE server."""
+    target_label = host_key or f"{platform.system()}/{platform.machine()}"
+    match = _find_qemu_configure_block(script_text, host_key=host_key)
     if match is None:
         raise EngineInstallError(
-            "Could not locate Linux/x86_64 QEMU_CONFIGURE=(...) block in scripts/install-ctl.sh",
+            f"Could not locate {target_label} QEMU_CONFIGURE=(...) block in scripts/install-ctl.sh",
             hint="Upstream reims-vgpu scripts/install-ctl.sh format may have changed.",
         )
 
@@ -831,7 +844,7 @@ def _patch_install_ctl_disable_spice(script_text: str) -> tuple[str, bool]:
     has_disable = bool(_DISABLE_SPICE_FLAG_RE.search(configure_block))
     if not has_enable and not has_disable:
         raise EngineInstallError(
-            "Linux/x86_64 QEMU_CONFIGURE=(...) block in scripts/install-ctl.sh contains "
+            f"{target_label} QEMU_CONFIGURE=(...) block in scripts/install-ctl.sh contains "
             "neither --enable-spice nor --disable-spice",
             hint="Upstream reims-vgpu scripts/install-ctl.sh format may have changed.",
         )
@@ -943,14 +956,45 @@ def _configure_has_march(tokens: Sequence[str], *, native_only: bool = False) ->
     return last_march is not None
 
 
+def _detect_install_ctl_host_key() -> str | None:
+    """Map the current build host (OS, arch) to its scripts/install-ctl.sh case label."""
+    system = platform.system()
+    machine = platform.machine().lower()
+    if system == "Linux":
+        if machine in ("x86_64", "amd64"):
+            return "Linux/x86_64"
+        if machine in ("aarch64", "arm64"):
+            return "Linux/aarch64"
+    elif system == "Darwin" and machine in ("arm64", "aarch64"):
+        return "Darwin/arm64"
+    return None
+
+
+def _find_qemu_configure_block(
+    script_text: str,
+    host_key: str | None = "Linux/x86_64",
+) -> re.Match[str] | None:
+    """Locate the QEMU_CONFIGURE=(...) block for host_key in scripts/install-ctl.sh."""
+    if not host_key:
+        return None
+    if host_key == "Linux/x86_64":
+        return _LINUX_X64_CASE_RE.search(script_text)
+    pattern = re.compile(
+        rf"(^[ \t]*{re.escape(host_key)}\){_CASE_ARM_BODY_RE}^[ \t]*QEMU_CONFIGURE=)(\([^)]*\))",
+        flags=re.DOTALL | re.MULTILINE,
+    )
+    return pattern.search(script_text)
+
+
 def _patch_install_ctl_perf_flags(
     script_text: str,
     *,
     disable_qom_cast_debug: bool = True,
     enable_io_uring: bool = False,
     native_march: bool = False,
+    host_key: str | None = "Linux/x86_64",
 ) -> tuple[str, bool]:
-    """Inject missing performance configure flags into Linux/x86_64 QEMU_CONFIGURE=(...)."""
+    """Inject missing performance configure flags into the host's QEMU_CONFIGURE=(...)."""
     if not isinstance(disable_qom_cast_debug, bool):
         raise EngineInstallError(
             f"disable_qom_cast_debug must be a bool, got {disable_qom_cast_debug!r}"
@@ -963,7 +1007,7 @@ def _patch_install_ctl_perf_flags(
     if not (disable_qom_cast_debug or enable_io_uring or native_march):
         return script_text, False
 
-    match = _LINUX_X64_CASE_RE.search(script_text)
+    match = _find_qemu_configure_block(script_text, host_key=host_key)
     if match is None:
         return script_text, False
 
@@ -1090,14 +1134,34 @@ def _extract_target_cpu_from_tokens(tokens: Sequence[str]) -> str | None:
     return last_cpu
 
 
-def _rust_env_targets_native_cpu(env: Mapping[str, str]) -> bool:
-    """Return True iff the effective Cargo/rustc build env targets target-cpu=native."""
+def _derive_native_cpu(
+    qemu_native_march: bool | None,
+    rust_native_cpu: bool | None,
+) -> bool | None:
+    """Derive aggregate native_cpu from component flags without contradicting partial states."""
+    if qemu_native_march is True and rust_native_cpu is True:
+        return True
+    if qemu_native_march is False or rust_native_cpu is False:
+        return False
+    return None
+
+
+def _rust_env_targets_native_cpu(env: Mapping[str, str]) -> bool | None:
+    """Return True/False if Cargo env flags deterministically control target-cpu, else None.
+
+    Cargo ignores ``RUSTFLAGS`` and ``.cargo/config.toml`` whenever
+    ``CARGO_ENCODED_RUSTFLAGS`` is present (even if empty). A non-empty ``RUSTFLAGS`` also
+    overrides config files. When neither overrides config, Cargo may still read
+    ``[build].rustflags`` from config, so return ``None`` (unknown).
+    """
     if "CARGO_ENCODED_RUSTFLAGS" in env:
         encoded = env["CARGO_ENCODED_RUSTFLAGS"]
         tokens = encoded.split("\x1f") if encoded else []
-    else:
-        tokens = (env.get("RUSTFLAGS") or "").split()
-    return _extract_target_cpu_from_tokens(tokens) == "native"
+        return _extract_target_cpu_from_tokens(tokens) == "native"
+    rustflags = env.get("RUSTFLAGS")
+    if rustflags is not None and rustflags.strip():
+        return _extract_target_cpu_from_tokens(rustflags.split()) == "native"
+    return None
 
 
 def _append_native_encoded_rustflags(existing: str) -> str:
@@ -1302,9 +1366,67 @@ def _load_manifest_file(manifest_path: Path) -> tuple[Path | None, dict[str, Any
         data = json.loads(raw.decode("utf-8"))
         if isinstance(data, dict):
             return manifest_path, data
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
         pass
     return manifest_path, {}
+
+
+def _hash_regular_file_sha256(
+    path: Path,
+    *,
+    max_bytes: int = _MAX_BINARY_HASH_BYTES,
+) -> str | None:
+    """Compute SHA-256 of a regular file without blocking on FIFOs or device nodes."""
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    fd = -1
+    try:
+        fd = os.open(path, flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            return None
+        hasher = hashlib.sha256()
+        total = 0
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            while True:
+                chunk = handle.read(_BINARY_HASH_CHUNK_SIZE)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    return None
+                hasher.update(chunk)
+        return hasher.hexdigest()
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def _source_manifest_matches_binaries(
+    manifest: Mapping[str, Any],
+    discovered: Mapping[str, Path | None],
+) -> bool:
+    """Return True if a source manifest's recorded binary SHA-256 digests match discovered files."""
+    if "binary_sha256" not in manifest:
+        return True
+    raw_hashes = manifest["binary_sha256"]
+    if not isinstance(raw_hashes, dict) or not raw_hashes or "reims_ctl" not in raw_hashes:
+        return False
+    for key, expected_hash in raw_hashes.items():
+        if not isinstance(key, str) or key not in discovered:
+            return False
+        if not isinstance(expected_hash, str) or not _HEX64_RE.match(expected_hash):
+            return False
+        bin_path = discovered[key]
+        if bin_path is None:
+            return False
+        actual_hash = _hash_regular_file_sha256(bin_path)
+        if actual_hash is None or not hmac.compare_digest(actual_hash, expected_hash.lower()):
+            return False
+    return True
 
 
 def _load_manifest(engine_root: Path | None) -> tuple[Path | None, dict[str, Any]]:
@@ -1351,7 +1473,18 @@ def get_engine_status(paths: SimboxPaths) -> EngineStatus:
     manifest_path, manifest = _load_manifest(engine_root)
     if not manifest and reims_ctl is not None and not reims_under_current:
         src_manifest_path, src_manifest = _load_manifest_file(_source_manifest_path(paths))
-        if src_manifest_path is not None:
+        if (
+            src_manifest_path is not None
+            and src_manifest
+            and _source_manifest_matches_binaries(
+                src_manifest,
+                {
+                    "reims_ctl": reims_ctl,
+                    "qemu_x86_64": qemu_x64,
+                    "qemu_aarch64": qemu_arm64,
+                },
+            )
+        ):
             manifest_path, manifest = src_manifest_path, src_manifest
             try:
                 if engine_root is None and paths.engine_source_dir.is_dir():
@@ -1373,12 +1506,11 @@ def get_engine_status(paths: SimboxPaths) -> EngineStatus:
     qemu_native_march = raw_qemu_march if isinstance(raw_qemu_march, bool) else None
     raw_rust_native = manifest.get("rust_native_cpu")
     rust_native_cpu = raw_rust_native if isinstance(raw_rust_native, bool) else None
-    raw_native = manifest.get("native_cpu")
-    native_cpu = raw_native if isinstance(raw_native, bool) else None
-    if qemu_native_march is False or rust_native_cpu is False:
-        native_cpu = False
-    elif qemu_native_march is True and rust_native_cpu is True:
-        native_cpu = True
+    if qemu_native_march is not None or rust_native_cpu is not None:
+        native_cpu = _derive_native_cpu(qemu_native_march, rust_native_cpu)
+    else:
+        raw_native = manifest.get("native_cpu")
+        native_cpu = raw_native if isinstance(raw_native, bool) else None
     raw_qom = manifest.get("qom_cast_debug_disabled")
     qom_cast_debug_disabled = raw_qom if isinstance(raw_qom, bool) else None
     raw_uring = manifest.get("io_uring_enabled")
@@ -2068,7 +2200,9 @@ def install_engine_from_source(
             should_disable_spice_for_source_build() if disable_spice is None else disable_spice
         )
         want_disable_qom_cast_debug = optimize_tcg
-        want_io_uring = optimize_tcg and _pkg_config_exists("liburing")
+        want_io_uring = (
+            optimize_tcg and platform.system() == "Linux" and _pkg_config_exists("liburing")
+        )
         host_ram_bytes = _detect_host_ram_bytes() if optimize_tcg else None
         want_tcg_tb_2g = (
             optimize_tcg
@@ -2087,7 +2221,8 @@ def install_engine_from_source(
         qom_cast_debug_disabled: bool | None = None
         io_uring_enabled: bool | None = None
         io_uring_state: str | None = None
-        qemu_native_march = False
+        qemu_native_march: bool | None = None
+        host_key = _detect_install_ctl_host_key()
 
         env = dict(os.environ)
         env["REIMS_INSTALL_SKIP_HOST_CHECKS"] = "1"
@@ -2105,7 +2240,10 @@ def install_engine_from_source(
 
             working_script = original_script
             if effective_disable_spice:
-                working_script, _ = _patch_install_ctl_disable_spice(working_script)
+                working_script, _ = _patch_install_ctl_disable_spice(
+                    working_script,
+                    host_key=host_key,
+                )
 
             if want_disable_qom_cast_debug or want_io_uring or native_cpu:
                 working_script, _ = _patch_install_ctl_perf_flags(
@@ -2113,6 +2251,7 @@ def install_engine_from_source(
                     disable_qom_cast_debug=want_disable_qom_cast_debug,
                     enable_io_uring=want_io_uring,
                     native_march=native_cpu,
+                    host_key=host_key,
                 )
 
             if working_script != original_script:
@@ -2125,7 +2264,7 @@ def install_engine_from_source(
                         hint="Check write permissions on the cloned reims-vgpu source directory.",
                     ) from exc
 
-            final_match = _LINUX_X64_CASE_RE.search(working_script)
+            final_match = _find_qemu_configure_block(working_script, host_key=host_key)
             if final_match is not None:
                 final_tokens = _tokenize_configure_block(final_match.group(2))
                 qom_cast_debug_disabled = (
@@ -2147,10 +2286,19 @@ def install_engine_from_source(
                     else ("disabled" if io_uring_enabled is False else "auto")
                 )
                 qemu_native_march = _configure_has_march(final_tokens, native_only=True)
-            elif native_cpu:
+            elif host_key is None:
                 logger.warning(
-                    "Could not locate Linux/x86_64 QEMU_CONFIGURE=(...) block in %s; "
-                    "QEMU will be built without -march=native",
+                    "Unsupported build host %s/%s for scripts/install-ctl.sh QEMU_CONFIGURE=(...) "
+                    "in %s; QEMU build flags will not be modified or recorded",
+                    platform.system(),
+                    platform.machine(),
+                    install_script,
+                )
+            else:
+                logger.warning(
+                    "Could not locate %s QEMU_CONFIGURE=(...) block in %s; "
+                    "QEMU build flags will not be modified or recorded",
+                    host_key,
                     install_script,
                 )
 
@@ -2226,6 +2374,17 @@ def install_engine_from_source(
         if os.path.lexists(paths.engine_current_link):
             _remove_path_force(paths.engine_current_link)
 
+        binary_sha256: dict[str, str] = {}
+        for bin_key, bin_path in (
+            ("reims_ctl", find_reims_ctl(paths)),
+            ("qemu_x86_64", find_qemu_binary("x86_64", paths)),
+            ("qemu_aarch64", find_qemu_binary("aarch64", paths)),
+        ):
+            if bin_path is not None:
+                digest = _hash_regular_file_sha256(bin_path)
+                if digest is not None:
+                    binary_sha256[bin_key] = digest
+
         atomic_write_json(
             _source_manifest_path(paths),
             {
@@ -2234,12 +2393,13 @@ def install_engine_from_source(
                 "version": None,
                 "spice_disabled": effective_disable_spice,
                 "tcg_tb_size_mb": applied_tcg_tb_size_mb,
-                "native_cpu": qemu_native_march and rust_native_cpu,
+                "native_cpu": _derive_native_cpu(qemu_native_march, rust_native_cpu),
                 "qemu_native_march": qemu_native_march,
                 "rust_native_cpu": rust_native_cpu,
                 "qom_cast_debug_disabled": qom_cast_debug_disabled,
                 "io_uring_enabled": io_uring_enabled,
                 "io_uring_state": io_uring_state,
+                "binary_sha256": binary_sha256,
                 "installed_at": datetime.now(UTC).isoformat(),
             },
         )

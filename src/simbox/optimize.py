@@ -1150,32 +1150,13 @@ def optimize_vm(
         doc.get("disk"), vm_dir, resolved_vm_dir, toml_path, "disk"
     )
 
-    aux_candidates: list[Path] = []
+    aux_path: Path | None = None
+    aux_is_relative = False
     if profile == "vmapple-arm64":
         vmapple_tbl = doc.get("vmapple") if isinstance(doc.get("vmapple"), dict) else {}
         aux_path, aux_is_relative = _resolve_vm_toml_file_path(
             vmapple_tbl.get("aux"), vm_dir, resolved_vm_dir, toml_path, "aux"
         )
-        if aux_path is not None:
-            aux_candidates.append(aux_path)
-            trimmed_candidate = aux_path.with_name(f"{aux_path.name}.trimmed")
-            if os.path.lexists(trimmed_candidate):
-                if aux_is_relative:
-                    try:
-                        resolved_trimmed = trimmed_candidate.resolve()
-                    except OSError as exc:
-                        raise VmError(
-                            f"Cannot resolve trimmed aux path {trimmed_candidate}: {exc}"
-                        ) from exc
-                    if (
-                        not resolved_trimmed.is_relative_to(resolved_vm_dir)
-                        or resolved_trimmed == resolved_vm_dir
-                    ):
-                        raise VmError(
-                            f"Refusing relative trimmed aux path escaping VM directory "
-                            f"{resolved_vm_dir}: {trimmed_candidate.name!r}"
-                        )
-                aux_candidates.append(trimmed_candidate)
 
     logs_tbl = doc.get("logs") if isinstance(doc.get("logs"), dict) else {}
     cur_log_level = logs_tbl.get("level")
@@ -1279,20 +1260,17 @@ def optimize_vm(
                 )
 
     # Step 1b: vmapple-arm64 auxiliary image(s) (aux.img / aux.img.trimmed) btrfs compression=none.
-    if profile == "vmapple-arm64" and aux_candidates:
+    if profile == "vmapple-arm64" and aux_path is not None:
         aux_applied: list[str] = []
         aux_optimal: list[str] = []
         aux_unverified: list[str] = []
         aux_failed: list[str] = []
-        for aux_file in aux_candidates:
-            try:
-                aux_st = os.lstat(aux_file)
-            except OSError:
-                continue
-            if stat.S_ISLNK(aux_st.st_mode) or not stat.S_ISREG(aux_st.st_mode):
-                continue
+        aux_on_btrfs = False
+        trimmed_deferred: str | None = None
+
+        def _tune_regular_aux(aux_file: Path) -> bool:
             if _detect_path_fstype(aux_file, mounts_path) != "btrfs":
-                continue
+                return False
             aux_nocomp = detect_btrfs_nocomp(aux_file)
             if aux_nocomp is True:
                 aux_optimal.append(aux_file.name)
@@ -1305,6 +1283,56 @@ def optimize_vm(
                     aux_applied.append(aux_file.name)
             else:
                 aux_unverified.append(aux_file.name)
+            return True
+
+        try:
+            aux_st = os.lstat(aux_path)
+        except OSError:
+            aux_st = None
+        if aux_st is not None and not stat.S_ISLNK(aux_st.st_mode) and stat.S_ISREG(aux_st.st_mode):
+            aux_on_btrfs = _tune_regular_aux(aux_path)
+
+        trimmed_candidate = aux_path.with_name(f"{aux_path.name}.trimmed")
+        try:
+            trimmed_st = os.lstat(trimmed_candidate)
+        except FileNotFoundError:
+            trimmed_st = None
+            if aux_on_btrfs:
+                trimmed_deferred = trimmed_candidate.name
+        except OSError as exc:
+            trimmed_st = None
+            aux_failed.append(f"{trimmed_candidate.name} ({exc})")
+
+        if trimmed_st is not None:
+            if stat.S_ISLNK(trimmed_st.st_mode):
+                if aux_is_relative:
+                    try:
+                        try:
+                            resolved_trimmed = trimmed_candidate.resolve(strict=True)
+                        except FileNotFoundError:
+                            resolved_trimmed = trimmed_candidate.resolve(strict=False)
+                    except OSError as exc:
+                        aux_failed.append(
+                            f"{trimmed_candidate.name} (cannot resolve symlink: {exc})"
+                        )
+                    else:
+                        if (
+                            not resolved_trimmed.is_relative_to(resolved_vm_dir)
+                            or resolved_trimmed == resolved_vm_dir
+                        ):
+                            aux_failed.append(
+                                f"{trimmed_candidate.name} "
+                                f"(refusing relative trimmed aux path escaping VM directory "
+                                f"{resolved_vm_dir})"
+                            )
+            elif stat.S_ISREG(trimmed_st.st_mode):
+                _tune_regular_aux(trimmed_candidate)
+
+        deferred_suffix = (
+            f" ({trimmed_deferred} not yet created; rerun after first start)"
+            if trimmed_deferred is not None
+            else ""
+        )
 
         if aux_failed:
             detail_parts = [f"Failed to set btrfs compression=none on {', '.join(aux_failed)}"]
@@ -1318,7 +1346,7 @@ def optimize_vm(
                 OptimizeStep(
                     name="btrfs_aux_compression",
                     status="failed",
-                    detail="; ".join(detail_parts),
+                    detail="; ".join(detail_parts) + deferred_suffix,
                 )
             )
             notes.append(
@@ -1335,7 +1363,7 @@ def optimize_vm(
                 OptimizeStep(
                     name="btrfs_aux_compression",
                     status="applied",
-                    detail="; ".join(detail_parts),
+                    detail="; ".join(detail_parts) + deferred_suffix,
                 )
             )
         elif aux_optimal and not aux_unverified:
@@ -1343,7 +1371,10 @@ def optimize_vm(
                 OptimizeStep(
                     name="btrfs_aux_compression",
                     status="already_optimal",
-                    detail=f"{', '.join(aux_optimal)} already has btrfs compression=none",
+                    detail=(
+                        f"{', '.join(aux_optimal)} already has btrfs compression=none"
+                        + deferred_suffix
+                    ),
                 )
             )
         elif aux_optimal or aux_unverified:
@@ -1358,8 +1389,14 @@ def optimize_vm(
                 OptimizeStep(
                     name="btrfs_aux_compression",
                     status="skipped",
-                    detail="; ".join(detail_parts),
+                    detail="; ".join(detail_parts) + deferred_suffix,
                 )
+            )
+
+        if trimmed_deferred is not None:
+            notes.append(
+                f"{trimmed_deferred} does not exist yet; run 'simbox vm optimize {clean_name}' "
+                "after first start to apply btrfs compression=none once created."
             )
 
     # Step 2: Optional btrfs defragmentation (stopped only).

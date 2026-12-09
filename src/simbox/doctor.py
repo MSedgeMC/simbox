@@ -701,26 +701,50 @@ def _check_host_libs() -> CheckResult:
     )
 
 
+class _EngineStatusUnsetType:
+    pass
+
+
+_ENGINE_STATUS_UNSET = _EngineStatusUnsetType()
+
+
 def _check_engine(
     paths: SimboxPaths,
     profile: VmProfile | None = None,
     *,
-    engine_status: EngineStatus | None = None,
+    engine_status: EngineStatus | None | _EngineStatusUnsetType = _ENGINE_STATUS_UNSET,
 ) -> CheckResult:
-    if engine_status is not None:
+    if engine_status is None:
+        return CheckResult(
+            name="engine",
+            severity=Severity.WARN,
+            summary="Could not inspect reims-vgpu engine installation",
+            detail="Engine status lookup failed due to a filesystem or path error.",
+            fix_hint="Run 'simbox engine status' or check permissions under SIMBOX_HOME.",
+        )
+    if isinstance(engine_status, _EngineStatusUnsetType):
+        try:
+            reims_ctl = find_reims_ctl(paths)
+            qemu_x64 = find_qemu_binary("x86_64", paths)
+            qemu_arm64 = find_qemu_binary("aarch64", paths)
+            companions = {
+                tool: find_engine_tool(tool, paths)
+                for tool in ("reims-vgpu-compile", "reims-restore", "reims-util")
+            }
+        except (OSError, ValueError) as exc:
+            return CheckResult(
+                name="engine",
+                severity=Severity.WARN,
+                summary="Could not inspect reims-vgpu engine installation",
+                detail=f"Engine binary discovery failed: {exc}",
+                fix_hint="Run 'simbox engine status' or check permissions under SIMBOX_HOME.",
+            )
+    else:
         reims_ctl = engine_status.reims_ctl
         qemu_x64 = engine_status.qemu_x86_64
         qemu_arm64 = engine_status.qemu_aarch64
         companions = {
             tool: engine_status.tools.get(tool)
-            for tool in ("reims-vgpu-compile", "reims-restore", "reims-util")
-        }
-    else:
-        reims_ctl = find_reims_ctl(paths)
-        qemu_x64 = find_qemu_binary("x86_64", paths)
-        qemu_arm64 = find_qemu_binary("aarch64", paths)
-        companions = {
-            tool: find_engine_tool(tool, paths)
             for tool in ("reims-vgpu-compile", "reims-restore", "reims-util")
         }
 
@@ -1079,16 +1103,16 @@ def _check_vm_storage() -> CheckResult:
 
 def _read_source_manifest_tb_size(
     paths: SimboxPaths,
-    engine_status: EngineStatus | None = None,
+    engine_status: EngineStatus | None | _EngineStatusUnsetType = _ENGINE_STATUS_UNSET,
 ) -> int | None:
-    if engine_status is None:
+    if isinstance(engine_status, _EngineStatusUnsetType):
         try:
-            status = get_engine_status(paths)
+            status: EngineStatus | None = get_engine_status(paths)
         except (OSError, ValueError):
             return None
     else:
         status = engine_status
-    if not status.installed or status.source != "source":
+    if status is None or not status.installed or status.source != "source":
         return None
     tb_size = status.tcg_tb_size_mb
     if isinstance(tb_size, int) and not isinstance(tb_size, bool) and 0 < tb_size <= 1_048_576:
@@ -1098,7 +1122,7 @@ def _read_source_manifest_tb_size(
 
 def _check_arm64_tcg(
     paths: SimboxPaths,
-    engine_status: EngineStatus | None = None,
+    engine_status: EngineStatus | None | _EngineStatusUnsetType = _ENGINE_STATUS_UNSET,
 ) -> CheckResult:
     vm_dirs = _collect_reims_vm_dirs()
     arm64_vms: list[tuple[str, dict[str, Any]]] = []
@@ -1128,8 +1152,16 @@ def _check_arm64_tcg(
         )
 
     is_arm64 = platform.machine().lower() in {"aarch64", "arm64"}
+    resolved_status: EngineStatus | None | _EngineStatusUnsetType = engine_status
+    if not is_arm64 and isinstance(resolved_status, _EngineStatusUnsetType):
+        try:
+            resolved_status = get_engine_status(paths)
+        except (OSError, ValueError):
+            resolved_status = None
     tb_size_mb = (
-        _read_source_manifest_tb_size(paths, engine_status=engine_status) if not is_arm64 else None
+        _read_source_manifest_tb_size(paths, engine_status=resolved_status)
+        if not is_arm64
+        else None
     )
 
     net_disabled_vms: list[str] = []
@@ -1148,12 +1180,30 @@ def _check_arm64_tcg(
         detail_parts: list[str] = []
         hint_parts: list[str] = []
         if net_disabled_vms:
+            if isinstance(resolved_status, _EngineStatusUnsetType):
+                try:
+                    reims_ctl_path = find_reims_ctl(paths)
+                except (OSError, ValueError):
+                    reims_ctl_path = None
+            elif resolved_status is not None:
+                reims_ctl_path = resolved_status.reims_ctl
+            else:
+                reims_ctl_path = None
             summary_parts.append(f"network.enabled=false on {', '.join(net_disabled_vms)}")
             detail_parts.append(
                 "Disabling networking on vmapple-arm64 shifts reims-graphics-pci from "
                 "PCI slot 00:05.0 to 00:04.0 and can hang macOS 27 boot at 50%."
             )
-            hint_parts.append(f"reims-ctl set {shlex.quote(net_disabled_vms[0])} --network true")
+            if reims_ctl_path is not None:
+                hint_parts.append(
+                    f"{shlex.quote(str(reims_ctl_path))} set "
+                    f"{shlex.quote(net_disabled_vms[0])} --network true"
+                )
+            else:
+                hint_parts.append(
+                    "Install the engine ('simbox engine install') or set "
+                    "[network] enabled = true in the VM's vm.toml"
+                )
         if high_cpu_vms:
             cpu_desc = ", ".join(f"{name} ({cnt} vCPUs)" for name, cnt in high_cpu_vms)
             summary_parts.append(f"cpus > 4 on {cpu_desc}")

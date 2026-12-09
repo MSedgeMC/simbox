@@ -24,9 +24,12 @@ from simbox.engine import (
     _configure_has_march,
     _configure_tri_state_flag,
     _detect_host_ram_bytes,
+    _detect_install_ctl_host_key,
     _download_to_file,
     _extract_target_cpu_from_tokens,
     _fetch_releases,
+    _find_qemu_configure_block,
+    _hash_regular_file_sha256,
     _normalize_extracted_release,
     _parse_ldconfig_spice_path,
     _patch_install_ctl_disable_spice,
@@ -1862,7 +1865,7 @@ esac
         assert "'--extra-cflags=-march=native'" in active_lines
 
         # 3. Missing QEMU_CONFIGURE block with native_cpu=True logs warning and records truthful
-        #    manifest metadata (qemu_native_march=False, native_cpu=False)
+        #    manifest metadata (qemu_native_march=None, native_cpu=None)
         fake_home = tmp_path / "home_noblock"
         monkeypatch.setenv("HOME", str(fake_home))
         monkeypatch.delenv("RUSTFLAGS", raising=False)
@@ -1901,22 +1904,23 @@ esac
             )
 
         assert any("QEMU_CONFIGURE" in rec.message for rec in caplog.records)
-        assert st.native_cpu is False
-        assert st.qemu_native_march is False
+        assert st.native_cpu is None
+        assert st.qemu_native_march is None
         assert st.rust_native_cpu is True
         assert st.qom_cast_debug_disabled is None
         assert st.io_uring_enabled is None
         assert st.io_uring_state is None
         manifest = json.loads((paths.engine_dir / "source-manifest.json").read_text("utf-8"))
-        assert manifest["qemu_native_march"] is False
+        assert manifest["qemu_native_march"] is None
         assert manifest["rust_native_cpu"] is True
-        assert manifest["native_cpu"] is False
+        assert manifest["native_cpu"] is None
         assert manifest["qom_cast_debug_disabled"] is None
         assert manifest["io_uring_enabled"] is None
         assert manifest["io_uring_state"] is None
         from simbox.cli import _format_engine_status
 
         formatted_noblock = _format_engine_status(st)
+        assert "partial (QEMU: unknown, Rust: native)" in formatted_noblock
         assert "QOM Cast Debug:" not in formatted_noblock
         assert "Linux io_uring:" not in formatted_noblock
 
@@ -2638,3 +2642,511 @@ esac
         ):
             install_engine_from_source(src_sym_paths, ref="master")
         mock_git_leaf.assert_not_called()
+
+    def test_wave3_review_round2_native_matrix_rust_config_recursion_binary_hash_and_host_arch(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from simbox.cli import _format_engine_status
+        from simbox.doctor import _check_arm64_tcg
+
+        fake_home = tmp_path / "home_r2"
+        monkeypatch.setenv("HOME", str(fake_home))
+        monkeypatch.delenv("RUSTFLAGS", raising=False)
+        monkeypatch.delenv("CARGO_ENCODED_RUSTFLAGS", raising=False)
+        reims_ctl = fake_home / ".cargo" / "bin" / "reims-ctl"
+        _make_exec(reims_ctl)
+        paths = SimboxPaths(home=tmp_path / "simbox_r2")
+        paths.engine_dir.mkdir(parents=True, exist_ok=True)
+        manifest_path = paths.engine_dir / "source-manifest.json"
+
+        # 1. Finding 1: All 9 (qemu_native_march, rust_native_cpu) combinations agree between
+        #    get_engine_status().to_dict() and CLI text rendering (even with legacy native_cpu=True)
+        matrix: dict[tuple[bool | None, bool | None], tuple[bool | None, str]] = {
+            (True, True): (True, "yes"),
+            (False, False): (False, "no"),
+            (True, False): (False, "partial (QEMU: native, Rust: non-native)"),
+            (False, True): (False, "partial (QEMU: non-native, Rust: native)"),
+            (True, None): (None, "partial (QEMU: native, Rust: unknown)"),
+            (None, True): (None, "partial (QEMU: unknown, Rust: native)"),
+            (False, None): (False, "no (QEMU: non-native, Rust: unknown)"),
+            (None, False): (False, "no (QEMU: unknown, Rust: non-native)"),
+            (None, None): (True, "yes"),
+        }
+        for (q_flag, r_flag), (exp_json, exp_text) in matrix.items():
+            atomic_write_json(
+                manifest_path,
+                {
+                    "source": "source",
+                    "native_cpu": True,
+                    "qemu_native_march": q_flag,
+                    "rust_native_cpu": r_flag,
+                },
+            )
+            st = get_engine_status(paths)
+            assert st.native_cpu is exp_json
+            assert st.to_dict()["native_cpu"] is exp_json
+            native_line = next(
+                line for line in _format_engine_status(st).splitlines() if "Native CPU:" in line
+            )
+            assert native_line.strip().endswith(exp_text)
+
+        # 2. Finding 4: _rust_env_targets_native_cpu returns None when Cargo can read config
+        assert _rust_env_targets_native_cpu({}) is None
+        assert _rust_env_targets_native_cpu({"RUSTFLAGS": ""}) is None
+        assert _rust_env_targets_native_cpu({"RUSTFLAGS": "   "}) is None
+        assert _rust_env_targets_native_cpu({"RUSTFLAGS": "-C opt-level=2"}) is False
+        assert _rust_env_targets_native_cpu({"RUSTFLAGS": "-C target-cpu=native"}) is True
+        assert _rust_env_targets_native_cpu({"CARGO_ENCODED_RUSTFLAGS": ""}) is False
+        assert (
+            _rust_env_targets_native_cpu({"CARGO_ENCODED_RUSTFLAGS": "-C\x1fopt-level=2"}) is False
+        )
+        assert (
+            _rust_env_targets_native_cpu({"CARGO_ENCODED_RUSTFLAGS": "-C\x1ftarget-cpu=native"})
+            is True
+        )
+
+        # 3. Finding 5: Deeply nested JSON array does not crash with RecursionError
+        #    (both real payload under the 256 KiB cap and deterministic json.loads mock)
+        manifest_path.write_text("[" * 100_000 + "]" * 100_000, encoding="utf-8")
+        st_rec = get_engine_status(paths)
+        assert st_rec.installed is True
+        assert st_rec.manifest_path is None
+        assert st_rec.source is None
+        assert st_rec.tcg_tb_size_mb is None
+
+        manifest_path.write_text('{"source": "source", "tcg_tb_size_mb": 2048}', encoding="utf-8")
+        with patch("simbox.engine.json.loads", side_effect=RecursionError("max recursion depth")):
+            st_rec_mock = get_engine_status(paths)
+        assert st_rec_mock.installed is True
+        assert st_rec_mock.manifest_path is None
+        assert st_rec_mock.source is None
+        assert st_rec_mock.tcg_tb_size_mb is None
+
+        # 4. Finding 6: FIFO hash returns None without hanging; malformed binary_sha256 rejected
+        fifo_bin = tmp_path / "fifo-bin"
+        os.mkfifo(fifo_bin)
+        assert _hash_regular_file_sha256(fifo_bin) is None
+
+        # Oversized file returns None from _hash_regular_file_sha256
+        oversized_bin = tmp_path / "oversized-bin"
+        oversized_bin.write_bytes(b"0123456789")
+        assert _hash_regular_file_sha256(oversized_bin, max_bytes=4) is None
+        assert _hash_regular_file_sha256(oversized_bin, max_bytes=10) is not None
+
+        reims_ctl_hash = _hash_regular_file_sha256(reims_ctl)
+        assert reims_ctl_hash is not None
+        for bad_hashes in (
+            "not-a-dict",
+            {},
+            {"reims_ctl": 123},
+            {"reims_ctl": "not-hex"},
+            {"reims_ctl": f"{reims_ctl_hash}\n"},
+            {"reims_ctl": reims_ctl_hash, "unknown_bin": reims_ctl_hash},
+            {"reims_ctl": reims_ctl_hash, "qemu_x86_64": reims_ctl_hash},
+            {"qemu_aarch64": reims_ctl_hash},
+        ):
+            atomic_write_json(
+                manifest_path,
+                {"source": "source", "tcg_tb_size_mb": 2048, "binary_sha256": bad_hashes},
+            )
+            st_bad = get_engine_status(paths)
+            assert st_bad.manifest_path is None
+            assert st_bad.source is None
+            assert st_bad.tcg_tb_size_mb is None
+
+        # Corrupt or empty source-manifest.json does not attach manifest_path or engine_source_dir
+        paths.engine_source_dir.mkdir(parents=True, exist_ok=True)
+        for corrupt_body in ("{not valid json", "{}", "[]"):
+            manifest_path.write_text(corrupt_body, encoding="utf-8")
+            st_corrupt = get_engine_status(paths)
+            assert st_corrupt.installed is True
+            assert st_corrupt.manifest_path is None
+            assert st_corrupt.source is None
+            assert st_corrupt.engine_root != paths.engine_source_dir
+
+        # Multi-SIMBOX_HOME scenario: tuned build under SIMBOX_HOME_1, untuned overwrite under
+        # SIMBOX_HOME_2 sharing ~/.cargo/bin/reims-ctl and symlinked qemu/current/bin/qemu-*
+        paths_1 = SimboxPaths(home=tmp_path / "simbox_home_1")
+        paths_2 = SimboxPaths(home=tmp_path / "simbox_home_2")
+        reims_data = tmp_path / "reims_multi_home"
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(reims_data))
+        monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg_data_multi"))
+        vm_dir = reims_data / "vms" / "macos27"
+        vm_dir.mkdir(parents=True)
+        (vm_dir / "vm.toml").write_text(
+            'name = "macos27"\nprofile = "vmapple-arm64"\ncpus = 4\n[network]\nenabled = true\n',
+            encoding="utf-8",
+        )
+
+        multi_script = (
+            '#!/bin/bash\ncase "$OS/$ARCH" in\n'
+            "  Linux/x86_64)\n"
+            "    QEMU_CONFIGURE=(--enable-kvm --enable-gnutls)\n"
+            "    ;;\n"
+            "  Linux/aarch64)\n"
+            "    QEMU_CONFIGURE=(--enable-kvm --disable-gtk --enable-gnutls)\n"
+            "    ;;\n"
+            "esac\n"
+        )
+        host_rs_text = '    (Profile::VmappleArm64, "tcg") => "tcg,thread=multi",\n'
+        meminfo = tmp_path / "meminfo_16g_r2"
+        meminfo.write_text("MemTotal:       16777216 kB\n", encoding="utf-8")
+        monkeypatch.setattr("simbox.engine._PROC_MEMINFO", meminfo)
+
+        def _setup_src(p: SimboxPaths) -> None:
+            (p.engine_source_dir / ".git").mkdir(parents=True, exist_ok=True)
+            s_path = p.engine_source_dir / "scripts" / "install-ctl.sh"
+            s_path.parent.mkdir(parents=True, exist_ok=True)
+            s_path.write_text(multi_script, encoding="utf-8")
+            h_path = p.engine_source_dir / "crates" / "reims-ctl" / "src" / "host.rs"
+            h_path.parent.mkdir(parents=True, exist_ok=True)
+            h_path.write_text(host_rs_text, encoding="utf-8")
+
+        _setup_src(paths_1)
+        _setup_src(paths_2)
+        build_tag = ["tuned-build-v1"]
+        qemu_real_dir = tmp_path / "xdg_data_multi" / "reims-ctl" / "qemu" / "build-1" / "bin"
+        qemu_real_dir.mkdir(parents=True, exist_ok=True)
+        qemu_link = tmp_path / "xdg_data_multi" / "reims-ctl" / "qemu" / "current"
+        os.symlink("build-1", qemu_link)
+
+        def fake_multi_run(
+            cmd: list[str],
+            *,
+            cwd: Path | None = None,
+            env: dict[str, str] | None = None,
+            timeout: float = 300.0,
+        ) -> subprocess.CompletedProcess[str]:
+            if cmd[0].endswith("bash"):
+                reims_ctl.write_text(f"#!/bin/sh\n# {build_tag[0]}\nexit 0\n", encoding="utf-8")
+                reims_ctl.chmod(0o755)
+                q_arm = qemu_real_dir / "qemu-system-aarch64"
+                q_arm.write_text(f"#!/bin/sh\n# {build_tag[0]}\nexit 0\n", encoding="utf-8")
+                q_arm.chmod(0o755)
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        with (
+            patch("simbox.engine.platform.system", return_value="Linux"),
+            patch("simbox.engine.platform.machine", return_value="x86_64"),
+            patch("simbox.engine._ensure_free_disk_space"),
+            patch(
+                "simbox.engine.shutil.which",
+                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
+            ),
+            patch("simbox.engine._pkg_config_exists", return_value=False),
+            patch("simbox.engine._run_checked", side_effect=fake_multi_run),
+        ):
+            st_1 = install_engine_from_source(
+                paths_1, ref="master", optimize_tcg=True, native_cpu=False
+            )
+            assert st_1.tcg_tb_size_mb == 2048
+            assert st_1.qemu_native_march is False
+            assert st_1.rust_native_cpu is None
+            assert st_1.native_cpu is False
+            assert "no (QEMU: non-native, Rust: unknown)" in _format_engine_status(st_1)
+
+            # Overwrite shared ~/.cargo/bin/reims-ctl via SIMBOX_HOME_2 with untuned build
+            build_tag[0] = "untuned-build-v2"
+            st_2 = install_engine_from_source(
+                paths_2, ref="master", optimize_tcg=False, native_cpu=False
+            )
+            assert st_2.tcg_tb_size_mb is None
+
+        # SIMBOX_HOME_1 must NOT report stale tb-size=2048 after binary changed!
+        st_1_after = get_engine_status(paths_1)
+        assert st_1_after.installed is True
+        assert st_1_after.manifest_path is None
+        assert st_1_after.source is None
+        assert st_1_after.tcg_tb_size_mb is None
+        with patch("simbox.doctor.platform.machine", return_value="x86_64"):
+            doc_1 = _check_arm64_tcg(paths_1)
+        assert "tb-size=2048" not in doc_1.summary
+
+        # SIMBOX_HOME_2 still matches the active binaries
+        st_2_after = get_engine_status(paths_2)
+        assert st_2_after.source == "source"
+        assert st_2_after.tcg_tb_size_mb is None
+
+        # 5. Finding 7: Linux/aarch64 patches & reads Linux/aarch64) only (not Linux/x86_64)
+        paths_arm = SimboxPaths(home=tmp_path / "simbox_arm_host")
+        _setup_src(paths_arm)
+        observed_arm_script: list[str] = []
+
+        def fake_arm_run(
+            cmd: list[str],
+            *,
+            cwd: Path | None = None,
+            env: dict[str, str] | None = None,
+            timeout: float = 300.0,
+        ) -> subprocess.CompletedProcess[str]:
+            if cmd[0].endswith("bash"):
+                observed_arm_script.append(Path(cmd[1]).read_text(encoding="utf-8"))
+                reims_ctl.write_text("#!/bin/sh\n# arm64-build\nexit 0\n", encoding="utf-8")
+                reims_ctl.chmod(0o755)
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        with (
+            patch("simbox.engine.platform.system", return_value="Linux"),
+            patch("simbox.engine.platform.machine", return_value="aarch64"),
+            patch("simbox.engine._ensure_free_disk_space"),
+            patch(
+                "simbox.engine.shutil.which",
+                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
+            ),
+            patch("simbox.engine._pkg_config_exists", return_value=True),
+            patch("simbox.engine._run_checked", side_effect=fake_arm_run),
+        ):
+            assert _detect_install_ctl_host_key() == "Linux/aarch64"
+            st_arm = install_engine_from_source(
+                paths_arm, ref="master", optimize_tcg=True, native_cpu=True
+            )
+
+        assert len(observed_arm_script) == 1
+        x64_match = _find_qemu_configure_block(observed_arm_script[0], host_key="Linux/x86_64")
+        arm_match = _find_qemu_configure_block(observed_arm_script[0], host_key="Linux/aarch64")
+        assert x64_match is not None and arm_match is not None
+        assert "--disable-qom-cast-debug" not in x64_match.group(2)
+        assert "-march=native" not in x64_match.group(2)
+        assert "--disable-qom-cast-debug" in arm_match.group(2)
+        assert "--enable-linux-io-uring" in arm_match.group(2)
+        assert "'--extra-cflags=-march=native'" in arm_match.group(2)
+        assert st_arm.qemu_native_march is True
+        assert st_arm.rust_native_cpu is True
+        assert st_arm.native_cpu is True
+        assert st_arm.qom_cast_debug_disabled is True
+        assert st_arm.io_uring_enabled is True
+
+        # 6. Finding 7: Unsupported host (Linux/riscv64) leaves Linux/x86_64 untouched, warns,
+        #    and records None for all QEMU flags (never reading the unused Linux/x86_64 block)
+        paths_rv = SimboxPaths(home=tmp_path / "simbox_rv_host")
+        (paths_rv.engine_source_dir / ".git").mkdir(parents=True, exist_ok=True)
+        rv_script = (
+            '#!/bin/bash\ncase "$OS/$ARCH" in\n'
+            "  Linux/x86_64)\n"
+            "    QEMU_CONFIGURE=(--enable-kvm --disable-qom-cast-debug "
+            "--enable-linux-io-uring '--extra-cflags=-march=native')\n"
+            "    ;;\n"
+            "esac\n"
+        )
+        rv_script_path = paths_rv.engine_source_dir / "scripts" / "install-ctl.sh"
+        rv_script_path.parent.mkdir(parents=True, exist_ok=True)
+        rv_script_path.write_text(rv_script, encoding="utf-8")
+        observed_rv_script: list[str] = []
+
+        def fake_rv_run(
+            cmd: list[str],
+            *,
+            cwd: Path | None = None,
+            env: dict[str, str] | None = None,
+            timeout: float = 300.0,
+        ) -> subprocess.CompletedProcess[str]:
+            if cmd[0].endswith("bash"):
+                observed_rv_script.append(Path(cmd[1]).read_text(encoding="utf-8"))
+                reims_ctl.write_text("#!/bin/sh\n# rv64-build\nexit 0\n", encoding="utf-8")
+                reims_ctl.chmod(0o755)
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        caplog.clear()
+        with (
+            caplog.at_level("WARNING", logger="simbox.engine"),
+            patch("simbox.engine.platform.system", return_value="Linux"),
+            patch("simbox.engine.platform.machine", return_value="riscv64"),
+            patch("simbox.engine._ensure_free_disk_space"),
+            patch(
+                "simbox.engine.shutil.which",
+                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
+            ),
+            patch("simbox.engine._pkg_config_exists", return_value=True),
+            patch("simbox.engine._run_checked", side_effect=fake_rv_run),
+        ):
+            assert _detect_install_ctl_host_key() is None
+            st_rv = install_engine_from_source(
+                paths_rv, ref="master", optimize_tcg=True, native_cpu=False
+            )
+
+        assert observed_rv_script == [rv_script]
+        assert any("Linux/riscv64" in rec.message for rec in caplog.records)
+        assert st_rv.qemu_native_march is None
+        assert st_rv.rust_native_cpu is None
+        assert st_rv.native_cpu is None
+        assert st_rv.qom_cast_debug_disabled is None
+        assert st_rv.io_uring_enabled is None
+        assert st_rv.io_uring_state is None
+
+    def test_case_arm_regex_boundaries_and_disable_spice_host_key_and_darwin_io_uring(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # 1. Preceding case arm omitting optional POSIX ';;' before 'esac' (and ';&' fallthrough)
+        #    must never bleed into a later case statement's QEMU_CONFIGURE=(...) block.
+        script_esac_bleed = """\
+#!/bin/bash
+case "$OS/$ARCH" in
+  Linux/x86_64)
+    PLATFORM=linux-x86_64
+    ;;
+  Linux/aarch64)
+    PLATFORM=linux-aarch64
+esac
+
+case "$OS/$ARCH" in
+  Linux/x86_64)
+    QEMU_CONFIGURE=(--enable-kvm --enable-spice)
+    ;;
+esac
+"""
+        assert _find_qemu_configure_block(script_esac_bleed, host_key="Linux/aarch64") is None
+        x64_only = _find_qemu_configure_block(script_esac_bleed, host_key="Linux/x86_64")
+        assert x64_only is not None
+        assert "--enable-spice" in x64_only.group(2)
+
+        script_fallthrough = """\
+#!/bin/bash
+case "$OS/$ARCH" in
+  Linux/x86_64)
+    EXTRA_FLAG=1
+    ;&
+  Linux/aarch64)
+    QEMU_CONFIGURE=(--enable-kvm --enable-spice)
+    ;;
+esac
+"""
+        assert _find_qemu_configure_block(script_fallthrough, host_key="Linux/x86_64") is None
+        arm_ft = _find_qemu_configure_block(script_fallthrough, host_key="Linux/aarch64")
+        assert arm_ft is not None
+
+        # 2. _patch_install_ctl_disable_spice honors host_key (patches Linux/aarch64 without
+        #    touching Linux/x86_64, and includes host_key in drift errors).
+        multi_arch_spice = """\
+#!/bin/bash
+case "$OS/$ARCH" in
+  Linux/x86_64)
+    QEMU_CONFIGURE=(--enable-kvm --enable-spice --enable-gnutls)
+    ;;
+  Linux/aarch64)
+    QEMU_CONFIGURE=(--enable-kvm --enable-spice --disable-gtk)
+    ;;
+esac
+"""
+        patched_arm, changed_arm = _patch_install_ctl_disable_spice(
+            multi_arch_spice, host_key="Linux/aarch64"
+        )
+        assert changed_arm is True
+        x64_after = _find_qemu_configure_block(patched_arm, host_key="Linux/x86_64")
+        arm_after = _find_qemu_configure_block(patched_arm, host_key="Linux/aarch64")
+        assert x64_after is not None and arm_after is not None
+        assert "--enable-spice" in x64_after.group(2)
+        assert "--disable-spice" not in x64_after.group(2)
+        assert "--disable-spice --enable-spice-protocol" in arm_after.group(2)
+
+        with pytest.raises(EngineInstallError, match=r"Could not locate Linux/aarch64"):
+            _patch_install_ctl_disable_spice(script_esac_bleed, host_key="Linux/aarch64")
+
+        no_spice_arm = """\
+case "$OS/$ARCH" in
+  Linux/aarch64)
+    QEMU_CONFIGURE=(--enable-kvm --enable-gnutls)
+    ;;
+esac
+"""
+        with pytest.raises(
+            EngineInstallError,
+            match=r"Linux/aarch64 QEMU_CONFIGURE=.*neither --enable-spice nor --disable-spice",
+        ):
+            _patch_install_ctl_disable_spice(no_spice_arm, host_key="Linux/aarch64")
+
+        # End-to-end install_engine_from_source(disable_spice=True) on Linux/aarch64 patches
+        # Linux/aarch64) only.
+        fake_home = tmp_path / "home_arm_spice"
+        monkeypatch.setenv("HOME", str(fake_home))
+        reims_ctl = fake_home / ".cargo" / "bin" / "reims-ctl"
+        paths_arm = SimboxPaths(home=tmp_path / "simbox_arm_spice")
+        (paths_arm.engine_source_dir / ".git").mkdir(parents=True, exist_ok=True)
+        script_path = paths_arm.engine_source_dir / "scripts" / "install-ctl.sh"
+        script_path.parent.mkdir(parents=True, exist_ok=True)
+        script_path.write_text(multi_arch_spice, encoding="utf-8")
+        observed_scripts: list[str] = []
+
+        def fake_arm_spice_run(
+            cmd: list[str],
+            *,
+            cwd: Path | None = None,
+            env: dict[str, str] | None = None,
+            timeout: float = 300.0,
+        ) -> subprocess.CompletedProcess[str]:
+            if cmd[0].endswith("bash"):
+                observed_scripts.append(Path(cmd[1]).read_text(encoding="utf-8"))
+                _make_exec(reims_ctl)
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        with (
+            patch("simbox.engine.platform.system", return_value="Linux"),
+            patch("simbox.engine.platform.machine", return_value="aarch64"),
+            patch("simbox.engine._ensure_free_disk_space"),
+            patch(
+                "simbox.engine.shutil.which",
+                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
+            ),
+            patch("simbox.engine._pkg_config_exists", return_value=False),
+            patch("simbox.engine._detect_host_ram_bytes", return_value=None),
+            patch("simbox.engine._run_checked", side_effect=fake_arm_spice_run),
+        ):
+            install_engine_from_source(
+                paths_arm, ref="master", disable_spice=True, optimize_tcg=False
+            )
+
+        assert len(observed_scripts) == 1
+        x64_obs = _find_qemu_configure_block(observed_scripts[0], host_key="Linux/x86_64")
+        arm_obs = _find_qemu_configure_block(observed_scripts[0], host_key="Linux/aarch64")
+        assert x64_obs is not None and arm_obs is not None
+        assert "--enable-spice" in x64_obs.group(2)
+        assert "--disable-spice" in arm_obs.group(2)
+
+        # 3. Non-Linux host (Darwin/arm64) gates want_io_uring on platform.system() == "Linux"
+        darwin_script = """\
+#!/bin/bash
+case "$OS/$ARCH" in
+  Darwin/arm64)
+    QEMU_CONFIGURE=(--enable-hvf --enable-gnutls)
+    ;;
+esac
+"""
+        paths_darwin = SimboxPaths(home=tmp_path / "simbox_darwin_uring")
+        (paths_darwin.engine_source_dir / ".git").mkdir(parents=True, exist_ok=True)
+        d_script_path = paths_darwin.engine_source_dir / "scripts" / "install-ctl.sh"
+        d_script_path.parent.mkdir(parents=True, exist_ok=True)
+        d_script_path.write_text(darwin_script, encoding="utf-8")
+        observed_darwin: list[str] = []
+
+        def fake_darwin_run(
+            cmd: list[str],
+            *,
+            cwd: Path | None = None,
+            env: dict[str, str] | None = None,
+            timeout: float = 300.0,
+        ) -> subprocess.CompletedProcess[str]:
+            if cmd[0].endswith("bash"):
+                observed_darwin.append(Path(cmd[1]).read_text(encoding="utf-8"))
+                _make_exec(reims_ctl)
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        with (
+            patch("simbox.engine.platform.system", return_value="Darwin"),
+            patch("simbox.engine.platform.machine", return_value="arm64"),
+            patch("simbox.engine._ensure_free_disk_space"),
+            patch(
+                "simbox.engine.shutil.which",
+                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
+            ),
+            patch("simbox.engine._pkg_config_exists", return_value=True) as mock_pkg_cfg,
+            patch("simbox.engine._detect_host_ram_bytes", return_value=None),
+            patch("simbox.engine._run_checked", side_effect=fake_darwin_run),
+        ):
+            st_darwin = install_engine_from_source(
+                paths_darwin, ref="master", disable_spice=False, optimize_tcg=True
+            )
+
+        mock_pkg_cfg.assert_not_called()
+        assert len(observed_darwin) == 1
+        assert "--enable-linux-io-uring" not in observed_darwin[0]
+        assert "--disable-qom-cast-debug" in observed_darwin[0]
+        assert st_darwin.io_uring_enabled is None
