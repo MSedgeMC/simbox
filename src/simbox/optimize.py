@@ -4,7 +4,6 @@ import contextlib
 import ctypes
 import errno
 import fcntl
-import importlib.resources
 import json
 import math
 import os
@@ -16,7 +15,7 @@ import struct
 import subprocess
 import sys
 import tomllib
-from collections.abc import Iterator, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -68,10 +67,63 @@ _TOML_CPU_FLAGS_LINE_RE = re.compile(
     r"([ \t]*(?:#.*)?)\Z"
 )
 _CPU_FLAG_TOKEN_RE = re.compile(r"^(?:[+-][A-Za-z0-9_.-]+|[A-Za-z0-9_.-]+(?:=[A-Za-z0-9_.-]+)?)\Z")
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}\Z")
+
+_JEMALLOC_SONAME = "libjemalloc.so.2"
+_JEMALLOC_MACHINE_ABI_QUALIFIER: dict[str, str] = {
+    "x86_64": "x86-64",
+    "amd64": "x86-64",
+    "aarch64": "aarch64",
+    "arm64": "aarch64",
+}
+_JEMALLOC_ELF_MACHINE: dict[str, int] = {
+    "x86_64": 62,  # EM_X86_64
+    "amd64": 62,  # EM_X86_64
+    "aarch64": 183,  # EM_AARCH64
+    "arm64": 183,  # EM_AARCH64
+}
+_JEMALLOC_LDCONFIG_LEFT_RE = re.compile(r"^\s*([^\s(]+)\s*\(([^)]*)\)\s*$")
+_JEMALLOC_LDCONFIG_FALLBACK_PATHS: tuple[Path, ...] = (
+    Path("/sbin/ldconfig"),
+    Path("/usr/sbin/ldconfig"),
+)
+_JEMALLOC_FALLBACK_CANDIDATES_BY_ARCH: dict[str, tuple[Path, ...]] = {
+    "x86_64": (
+        Path("/usr/lib64/libjemalloc.so.2"),
+        Path("/usr/lib/x86_64-linux-gnu/libjemalloc.so.2"),
+        Path("/usr/lib/libjemalloc.so.2"),
+    ),
+    "amd64": (
+        Path("/usr/lib64/libjemalloc.so.2"),
+        Path("/usr/lib/x86_64-linux-gnu/libjemalloc.so.2"),
+        Path("/usr/lib/libjemalloc.so.2"),
+    ),
+    "aarch64": (
+        Path("/usr/lib64/libjemalloc.so.2"),
+        Path("/usr/lib/aarch64-linux-gnu/libjemalloc.so.2"),
+        Path("/usr/lib/libjemalloc.so.2"),
+    ),
+    "arm64": (
+        Path("/usr/lib64/libjemalloc.so.2"),
+        Path("/usr/lib/aarch64-linux-gnu/libjemalloc.so.2"),
+        Path("/usr/lib/libjemalloc.so.2"),
+    ),
+}
+_JEMALLOC_FALLBACK_CANDIDATES: tuple[Path, ...] | None = None
+_TRUSTED_SYSTEM_LIB_ROOTS: tuple[Path, ...] = (
+    Path("/usr/lib"),
+    Path("/usr/lib64"),
+    Path("/lib"),
+    Path("/lib64"),
+)
 
 
 def _has_control_chars(value: str) -> bool:
     return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
+def _has_surrogates(value: str) -> bool:
+    return any(0xD800 <= ord(ch) <= 0xDFFF for ch in value)
 
 
 def _validate_path_value(path: Path | str, label: str) -> Path:
@@ -727,20 +779,410 @@ def _advance_toml_state(
     return multiline_delim, bracket_depth
 
 
-def _classify_toml_table_header(body: str) -> tuple[bool, bool]:
-    """Return (is_table_header, is_q35_table) for a top-level TOML line."""
+def _classify_toml_table_header_name(body: str) -> tuple[bool, str | None]:
+    """Return (is_table_header, single_table_name_or_None) for a top-level TOML line."""
     stripped = body.lstrip(" \t")
     if not stripped.startswith("["):
-        return False, False
+        return False, None
     if stripped.startswith("[["):
-        return True, False
+        return True, None
     try:
         parsed = tomllib.loads(f"{body}\n")
     except (tomllib.TOMLDecodeError, ValueError, RecursionError):
-        return False, False
+        return False, None
     if not isinstance(parsed, dict) or len(parsed) != 1:
-        return False, False
-    return True, parsed == {"q35": {}}
+        return False, None
+    key, val = next(iter(parsed.items()))
+    if val == {}:
+        return True, key
+    return True, None
+
+
+def _classify_toml_table_header(body: str) -> tuple[bool, bool]:
+    """Return (is_table_header, is_q35_table) for a top-level TOML line."""
+    is_header, table_name = _classify_toml_table_header_name(body)
+    return is_header, (is_header and table_name == "q35")
+
+
+def _parse_ldconfig_jemalloc_paths(output: str, *, machine: str | None = None) -> list[Path]:
+    """Extract native 64-bit libjemalloc.so.2 candidate paths from `ldconfig -p` output."""
+    arch = (machine if machine is not None else platform.machine()).strip().lower()
+    required_abi = _JEMALLOC_MACHINE_ABI_QUALIFIER.get(arch)
+    paths: list[Path] = []
+    seen: set[str] = set()
+    for line in output.splitlines():
+        if "=>" not in line:
+            continue
+        left, right = line.split("=>", 1)
+        lib_path = right.strip()
+        if not lib_path or "/lib32/" in lib_path or "/i386-linux-gnu/" in lib_path:
+            continue
+        match = _JEMALLOC_LDCONFIG_LEFT_RE.match(left)
+        if not match:
+            continue
+        soname = match.group(1)
+        if soname != _JEMALLOC_SONAME:
+            continue
+        abi_tokens = {token.strip().lower() for token in match.group(2).split(",")}
+        if required_abi is not None and required_abi not in abi_tokens:
+            continue
+        if lib_path not in seen:
+            seen.add(lib_path)
+            paths.append(Path(lib_path))
+    return paths
+
+
+def _get_jemalloc_fallback_candidates() -> tuple[Path, ...]:
+    if _JEMALLOC_FALLBACK_CANDIDATES is not None:
+        return _JEMALLOC_FALLBACK_CANDIDATES
+    return _JEMALLOC_FALLBACK_CANDIDATES_BY_ARCH.get(platform.machine().lower(), ())
+
+
+def _read_exact_fd(fd: int, size: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < size:
+        chunk = os.read(fd, size - len(buf))
+        if not chunk:
+            break
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _verify_trusted_shared_lib(
+    candidate: Path,
+    *,
+    trusted_roots: Sequence[Path],
+) -> Path | None:
+    """Verify candidate is a readable native 64-bit ET_DYN ELF under trusted system roots."""
+    expected_machine = _JEMALLOC_ELF_MACHINE.get(platform.machine().lower())
+    if expected_machine is None or not trusted_roots:
+        return None
+    raw = str(candidate)
+    if not raw or _has_control_chars(raw):
+        return None
+    try:
+        resolved = candidate.resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if _has_control_chars(str(resolved)):
+        return None
+
+    in_trusted_root = False
+    for root in trusted_roots:
+        try:
+            if resolved.is_relative_to(root):
+                in_trusted_root = True
+                break
+        except ValueError:
+            pass
+        try:
+            resolved_root = root.resolve(strict=False)
+            if resolved.is_relative_to(resolved_root):
+                in_trusted_root = True
+                break
+        except (OSError, RuntimeError, ValueError):
+            continue
+    if not in_trusted_root:
+        return None
+
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = -1
+    try:
+        fd = os.open(resolved, open_flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        if (st.st_mode & 0o002) != 0:
+            return None
+        hdr = _read_exact_fd(fd, 20)
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+    if len(hdr) < 20 or hdr[:4] != b"\x7fELF":
+        return None
+    if hdr[4] != 2 or hdr[5] != 1:  # ELFCLASS64, ELFDATA2LSB
+        return None
+    e_type, e_machine = struct.unpack_from("<HH", hdr, 16)
+    if e_type != 3 or e_machine != expected_machine:  # ET_DYN, native machine
+        return None
+    return resolved
+
+
+def detect_host_jemalloc() -> Path | None:
+    """Probe native 64-bit libjemalloc.so.2 under trusted system library roots on Linux."""
+    if not sys.platform.startswith("linux"):
+        return None
+    if _JEMALLOC_ELF_MACHINE.get(platform.machine().lower()) is None:
+        return None
+    if not _TRUSTED_SYSTEM_LIB_ROOTS:
+        return None
+
+    ldconfig_bin = shutil.which("ldconfig")
+    if ldconfig_bin is None:
+        for fallback in _JEMALLOC_LDCONFIG_FALLBACK_PATHS:
+            try:
+                if fallback.is_file():
+                    ldconfig_bin = str(fallback)
+                    break
+            except OSError:
+                continue
+
+    if ldconfig_bin is not None:
+        try:
+            proc = subprocess.run(
+                [ldconfig_bin, "-p"],
+                capture_output=True,
+                text=True,
+                env={**os.environ, "LC_ALL": "C"},
+                timeout=15,
+                check=False,
+            )
+            if proc.returncode == 0:
+                for cand in _parse_ldconfig_jemalloc_paths(proc.stdout):
+                    verified = _verify_trusted_shared_lib(
+                        cand, trusted_roots=_TRUSTED_SYSTEM_LIB_ROOTS
+                    )
+                    if verified is not None:
+                        return verified
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    for candidate in _get_jemalloc_fallback_candidates():
+        verified = _verify_trusted_shared_lib(candidate, trusted_roots=_TRUSTED_SYSTEM_LIB_ROOTS)
+        if verified is not None:
+            return verified
+    return None
+
+
+def _is_jemalloc_preload(value: object) -> bool:
+    """Return True if an existing LD_PRELOAD value points strictly to libjemalloc.so*."""
+    if not isinstance(value, str):
+        return False
+    stripped = value.strip()
+    if not stripped:
+        return True
+    if any(ch.isspace() for ch in stripped) or ":" in stripped:
+        return False
+    return Path(stripped).name.startswith("libjemalloc.so")
+
+
+def _update_vm_toml_extra_env_locked(
+    vm_dir: Path,
+    validated_updates: dict[str, str],
+    *,
+    preserve_set: set[str],
+) -> dict[str, str]:
+    toml_path = vm_dir / "vm.toml"
+    try:
+        raw_bytes, toml_mode = _read_bounded_regular_bytes_with_mode(toml_path, _MAX_TOML_BYTES)
+        raw_text = raw_bytes.decode("utf-8")
+        doc = tomllib.loads(raw_text)
+    except (
+        OSError,
+        tomllib.TOMLDecodeError,
+        UnicodeDecodeError,
+        ValueError,
+        RecursionError,
+    ) as exc:
+        raise VmError(f"Failed to read or parse {toml_path}: {exc}") from exc
+
+    raw_extra = doc.get("extra_env")
+    if raw_extra is None:
+        existing_extra: dict[str, Any] = {}
+    elif isinstance(raw_extra, dict):
+        existing_extra = raw_extra
+    else:
+        raise VmError(f"Malformed [extra_env] table in {toml_path}: expected table")
+
+    effective_updates: dict[str, str] = {}
+    for key, val in validated_updates.items():
+        if key in existing_extra:
+            if existing_extra[key] == val:
+                continue
+            if key in preserve_set:
+                continue
+        effective_updates[key] = val
+
+    if not effective_updates:
+        return {}
+
+    key_patterns = {
+        key: re.compile(
+            rf'^([ \t]*(?:{re.escape(key)}|"{re.escape(key)}"|\'{re.escape(key)}\')[ \t]*=[ \t]*)'
+            r'(?:"(?:\\.|[^"\\])*"|\'[^\']*\')'
+            r"([ \t]*(?:#.*)?)\Z"
+        )
+        for key in effective_updates
+    }
+
+    lines = raw_text.splitlines(keepends=True)
+    default_nl = "\r\n" if "\r\n" in raw_text else "\n"
+    in_extra_env = False
+    extra_env_header_idx: int | None = None
+    extra_env_insert_idx: int | None = None
+    replaced_keys: set[str] = set()
+    multiline_delim: str | None = None
+    bracket_depth = 0
+
+    new_lines: list[str] = []
+    for line in lines:
+        line_nl = ""
+        body = line
+        if body.endswith("\r\n"):
+            line_nl = "\r\n"
+            body = body[:-2]
+        elif body.endswith("\n"):
+            line_nl = "\n"
+            body = body[:-1]
+
+        top_level = multiline_delim is None and bracket_depth == 0
+        if top_level:
+            is_header, table_name = _classify_toml_table_header_name(body)
+            if is_header:
+                if in_extra_env and extra_env_insert_idx is None:
+                    extra_env_insert_idx = len(new_lines)
+                in_extra_env = table_name == "extra_env"
+                if in_extra_env and extra_env_header_idx is None:
+                    extra_env_header_idx = len(new_lines)
+                new_lines.append(line)
+                multiline_delim, bracket_depth = _advance_toml_state(
+                    body, multiline_delim, bracket_depth
+                )
+                continue
+
+            if in_extra_env:
+                matched_key: str | None = None
+                for key, pat in key_patterns.items():
+                    if key in replaced_keys:
+                        continue
+                    key_match = pat.match(body)
+                    if key_match:
+                        prefix, suffix = key_match.groups()
+                        encoded = json.dumps(effective_updates[key], ensure_ascii=False)
+                        new_lines.append(f"{prefix}{encoded}{suffix}{line_nl}")
+                        replaced_keys.add(key)
+                        matched_key = key
+                        break
+                if matched_key is not None:
+                    multiline_delim, bracket_depth = _advance_toml_state(
+                        body, multiline_delim, bracket_depth
+                    )
+                    continue
+
+        new_lines.append(line)
+        multiline_delim, bracket_depth = _advance_toml_state(body, multiline_delim, bracket_depth)
+
+    missing_existing = [
+        key for key in effective_updates if key in existing_extra and key not in replaced_keys
+    ]
+    if missing_existing:
+        raise VmError(
+            f"Could not locate single-line [extra_env].{missing_existing[0]} assignment "
+            f"in {toml_path}"
+        )
+
+    to_insert = [
+        f"{key} = {json.dumps(val, ensure_ascii=False)}{default_nl}"
+        for key, val in effective_updates.items()
+        if key not in replaced_keys
+    ]
+    if to_insert:
+        if extra_env_header_idx is not None:
+            insert_at = extra_env_insert_idx if extra_env_insert_idx is not None else len(new_lines)
+            while insert_at > extra_env_header_idx + 1 and not new_lines[insert_at - 1].strip():
+                insert_at -= 1
+            if insert_at > 0 and not new_lines[insert_at - 1].endswith(("\n", "\r\n")):
+                new_lines[insert_at - 1] += default_nl
+            for offset, entry_line in enumerate(to_insert):
+                new_lines.insert(insert_at + offset, entry_line)
+        else:
+            if "extra_env" in doc:
+                raise VmError(
+                    f"Cannot append [extra_env] table to {toml_path}: inline or dotted "
+                    "extra_env definition already exists"
+                )
+            if new_lines and not new_lines[-1].endswith(("\n", "\r\n")):
+                new_lines[-1] += default_nl
+            if new_lines and new_lines[-1].strip():
+                new_lines.append(default_nl)
+            new_lines.append(f"[extra_env]{default_nl}")
+            new_lines.extend(to_insert)
+
+    new_text = "".join(new_lines)
+    try:
+        reparsed = tomllib.loads(new_text)
+    except (tomllib.TOMLDecodeError, ValueError, RecursionError) as exc:
+        raise VmError(f"Refusing to write invalid TOML to {toml_path}: {exc}") from exc
+
+    reparsed_extra = reparsed.get("extra_env")
+    if not isinstance(reparsed_extra, dict):
+        raise VmError(f"TOML validation mismatch after updating [extra_env] in {toml_path}")
+    for key, val in effective_updates.items():
+        if reparsed_extra.get(key) != val:
+            raise VmError(
+                f"TOML validation mismatch after updating [extra_env].{key} in {toml_path}"
+            )
+    for key, orig_val in existing_extra.items():
+        if key not in effective_updates and reparsed_extra.get(key) != orig_val:
+            raise VmError(f"TOML validation unexpectedly altered [extra_env].{key} in {toml_path}")
+
+    try:
+        atomic_write_text(toml_path, new_text, mode=toml_mode)
+    except OSError as exc:
+        raise VmError(f"Failed to write updated {toml_path}: {exc}") from exc
+
+    return effective_updates
+
+
+def update_vm_toml_extra_env(
+    vm_dir: Path,
+    updates: Mapping[str, str],
+    *,
+    preserve_existing_keys: Collection[str] = (),
+    _locked: bool = False,
+) -> dict[str, str]:
+    """Atomically upsert string entries in `[extra_env]` of `<vm_dir>/vm.toml`.
+
+    Preserves comments, unrelated tables, file mode, and any existing keys listed in
+    ``preserve_existing_keys``. Acquires ``vm_lifecycle_lock(vm_dir)`` unless ``_locked=True``.
+    Returns a dict of keys/values actually written.
+    """
+    if not isinstance(updates, Mapping):
+        raise VmError("updates must be a mapping of environment variable names to strings")
+    if isinstance(preserve_existing_keys, (str, bytes)):
+        raise VmError("preserve_existing_keys must be a collection of key names, not a bare string")
+
+    validated_updates: dict[str, str] = {}
+    for key, val in updates.items():
+        if not isinstance(key, str) or _has_surrogates(key) or not _ENV_KEY_RE.match(key):
+            raise VmError(f"Invalid [extra_env] variable name: {key!r}")
+        if not isinstance(val, str) or _has_control_chars(val):
+            raise VmError(f"Invalid [extra_env] value for {key!r}: control characters not allowed")
+        if _has_surrogates(val):
+            raise VmError(f"Invalid [extra_env] value for {key!r}: lone surrogates not allowed")
+        validated_updates[key] = val
+
+    preserve_set: set[str] = set()
+    for pkey in preserve_existing_keys:
+        if not isinstance(pkey, str) or _has_surrogates(pkey) or not _ENV_KEY_RE.match(pkey):
+            raise VmError(f"Invalid preserve_existing_keys entry: {pkey!r}")
+        preserve_set.add(pkey)
+
+    lock_ctx = (
+        contextlib.nullcontext()
+        if _locked
+        else vm_lifecycle_lock(vm_dir, action=f"update [extra_env] in {vm_dir.name!r}")
+    )
+    with lock_ctx:
+        return _update_vm_toml_extra_env_locked(
+            vm_dir,
+            validated_updates,
+            preserve_set=preserve_set,
+        )
 
 
 def update_vm_toml_cpu_flags(
@@ -1087,6 +1529,8 @@ def _defrag_btrfs_disk(vm_dir: Path, vm_name: str, disk_path: Path, fstype: str 
 
 @contextlib.contextmanager
 def _resolve_debloat_script(vm_manager: VmManager) -> Iterator[Path]:
+    import importlib.resources
+
     override = vm_manager.paths.home / "guest" / "debloat-macos.sh"
     if override.is_file():
         yield override
@@ -1114,6 +1558,8 @@ def optimize_vm(
     cpuid: bool = True,
     tune_log_level: bool = True,
     shader_cache: bool = True,
+    enable_jemalloc: bool = True,
+    disable_legacy_hda: bool = True,
     guest: bool = False,
     minimal_ui: bool = False,
     sim_tune: bool = True,
@@ -1128,6 +1574,10 @@ def optimize_vm(
     from simbox.vm import validate_vm_name
 
     clean_name = validate_vm_name(name)
+    if not isinstance(enable_jemalloc, bool):
+        raise VmError(f"enable_jemalloc must be a bool, got {type(enable_jemalloc).__name__}")
+    if not isinstance(disable_legacy_hda, bool):
+        raise VmError(f"disable_legacy_hda must be a bool, got {type(disable_legacy_hda).__name__}")
     if cpus is not None:
         _validate_bounded_int(cpus, "cpus", minimum=1, maximum=MAX_VM_CPUS)
     if memory_gb is not None:
@@ -1538,10 +1988,24 @@ def optimize_vm(
                 detail=f"Skipped offline vm.toml CPUID flag tuning ({reason})",
             )
         )
+        steps.append(
+            OptimizeStep(
+                name="jemalloc",
+                status="skipped",
+                detail=f"Skipped offline vm.toml jemalloc allocator tuning ({reason})",
+            )
+        )
+        steps.append(
+            OptimizeStep(
+                name="legacy_hda",
+                status="skipped",
+                detail=f"Skipped offline vm.toml legacy HDA tuning ({reason})",
+            )
+        )
         if running:
             notes.append(
                 f"Run 'simbox vm optimize {clean_name}' while stopped to apply offline "
-                "log-level, shader-cache, and CPUID tuning."
+                "log-level, shader-cache, jemalloc, legacy HDA, and CPUID tuning."
             )
     else:
         req_log_level = (
@@ -1664,6 +2128,128 @@ def optimize_vm(
                             detail="All host-supported safe x86_64 CPUID flags already present",
                         )
                     )
+
+        # Step 3b & 3c: Host jemalloc LD_PRELOAD + Legacy HDA opt-out batched under
+        # vm_lifecycle_lock so concurrent start/optimize operations cannot race on vm.toml.
+        jemalloc_path = detect_host_jemalloc() if enable_jemalloc else None
+        need_extra_env_lock = (enable_jemalloc and jemalloc_path is not None) or (
+            disable_legacy_hda and profile == "q35-x86_64"
+        )
+        extra_env_lock_ctx = (
+            vm_lifecycle_lock(vm_dir, action=f"update [extra_env] for VM {clean_name!r}")
+            if need_extra_env_lock
+            else contextlib.nullcontext()
+        )
+        with extra_env_lock_ctx:
+            # Refresh [extra_env] after potential vm_manager.set_vm_options mutations.
+            cur_extra_env = extra_env_tbl
+            try:
+                fresh_toml = _read_bounded_regular_bytes(toml_path, _MAX_TOML_BYTES).decode("utf-8")
+                fresh_doc = tomllib.loads(fresh_toml)
+                if isinstance(fresh_doc.get("extra_env"), dict):
+                    cur_extra_env = fresh_doc["extra_env"]
+            except (
+                OSError,
+                tomllib.TOMLDecodeError,
+                UnicodeDecodeError,
+                ValueError,
+                RecursionError,
+            ):
+                pass
+
+            batched_extra_env: dict[str, str] = {}
+            pending_env_steps: list[OptimizeStep] = []
+
+            if not enable_jemalloc:
+                pending_env_steps.append(
+                    OptimizeStep(
+                        name="jemalloc",
+                        status="skipped",
+                        detail="Disabled via --no-jemalloc",
+                    )
+                )
+            elif jemalloc_path is None:
+                pending_env_steps.append(
+                    OptimizeStep(
+                        name="jemalloc",
+                        status="skipped",
+                        detail="Host libjemalloc.so.2 not found in trusted system library paths",
+                    )
+                )
+            else:
+                jemalloc_str = str(jemalloc_path)
+                cur_ld_preload = cur_extra_env.get("LD_PRELOAD")
+                if cur_ld_preload == jemalloc_str:
+                    pending_env_steps.append(
+                        OptimizeStep(
+                            name="jemalloc",
+                            status="already_optimal",
+                            detail=f"LD_PRELOAD already set to {jemalloc_str}",
+                        )
+                    )
+                elif cur_ld_preload is not None and not _is_jemalloc_preload(cur_ld_preload):
+                    pending_env_steps.append(
+                        OptimizeStep(
+                            name="jemalloc",
+                            status="skipped",
+                            detail=(
+                                f"Preserved existing non-jemalloc LD_PRELOAD={cur_ld_preload!r}"
+                            ),
+                        )
+                    )
+                else:
+                    batched_extra_env["LD_PRELOAD"] = jemalloc_str
+                    pending_env_steps.append(
+                        OptimizeStep(
+                            name="jemalloc",
+                            status="applied",
+                            detail=f"Set LD_PRELOAD={jemalloc_str} in [extra_env]",
+                        )
+                    )
+
+            if not disable_legacy_hda:
+                pending_env_steps.append(
+                    OptimizeStep(
+                        name="legacy_hda",
+                        status="skipped",
+                        detail="Preserved via --keep-legacy-hda",
+                    )
+                )
+            elif profile != "q35-x86_64":
+                pending_env_steps.append(
+                    OptimizeStep(
+                        name="legacy_hda",
+                        status="skipped",
+                        detail=(
+                            f"Legacy HDA opt-out only applies to q35-x86_64 VMs "
+                            f"(profile={profile!r})"
+                        ),
+                    )
+                )
+            elif cur_extra_env.get("REIMS_NO_LEGACY_HDA") == "1":
+                pending_env_steps.append(
+                    OptimizeStep(
+                        name="legacy_hda",
+                        status="already_optimal",
+                        detail="REIMS_NO_LEGACY_HDA=1 already set (virtio-sound-pci active)",
+                    )
+                )
+            else:
+                batched_extra_env["REIMS_NO_LEGACY_HDA"] = "1"
+                pending_env_steps.append(
+                    OptimizeStep(
+                        name="legacy_hda",
+                        status="applied",
+                        detail=(
+                            "Set REIMS_NO_LEGACY_HDA=1 in [extra_env] (virtio-sound-pci preserved)"
+                        ),
+                    )
+                )
+
+            if batched_extra_env:
+                update_vm_toml_extra_env(vm_dir, batched_extra_env, _locked=True)
+
+            steps.extend(pending_env_steps)
 
     # Step 4: Live 1:1 physical-core vCPU pinning.
     if running and pin:

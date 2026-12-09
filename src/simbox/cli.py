@@ -2,60 +2,99 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import importlib.resources
+import importlib
 import json
 import math
 import re
 import sys
 from collections.abc import Iterator, Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from simbox import __version__
-from simbox.benchmark import BenchmarkReport, run_vm_benchmark
-from simbox.doctor import format_doctor_report, run_doctor
-from simbox.drivers import (
-    DriverArtifact,
-    DriverBundleManifest,
-    inspect_reims_guest_drivers,
-    resolve_reims_source_dir,
-    stage_hybrid_driver_overlay,
-)
-from simbox.engine import (
-    EngineStatus,
-    LibCheckResult,
-    check_engine_libs,
-    get_engine_status,
-    install_engine_from_source,
-    install_prebuilt_engine,
-)
 from simbox.errors import DriverError, IphoneBridgeError, SimboxError, SshError, VmError
-from simbox.iphone import (
-    GuestEnvironmentInfo,
-    GuestSshClient,
-    IphoneBridge,
-    SimulatorDevice,
-    SshConfig,
-    render_ssh_config_entry,
-)
-from simbox.macos27 import EacsMonitorResult, orchestrate_eacs_first_boot
-from simbox.optimize import (
-    VALID_DISK_CONTROLLERS,
-    OptimizeReport,
-    PinResult,
-    optimize_vm,
-    pin_vm_threads,
-)
 from simbox.paths import SimboxPaths
-from simbox.profiles import VmProfile, get_profile, list_profiles
-from simbox.smoke import SmokeTestResult, run_iphone_smoke_test
-from simbox.vm import (
-    VmManager,
-    VmWakeResult,
-    get_vm_record,
-    parse_snapshot_list,
-    validate_vm_name,
-)
+
+if TYPE_CHECKING:
+    from simbox.benchmark import BenchmarkReport
+    from simbox.drivers import DriverArtifact, DriverBundleManifest
+    from simbox.engine import EngineStatus, LibCheckResult
+    from simbox.iphone import (
+        GuestEnvironmentInfo,
+        SimulatorDevice,
+        SimulatorDisplay,
+        SshConfig,
+    )
+    from simbox.macos27 import EacsMonitorResult
+    from simbox.optimize import OptimizeReport, PinResult
+    from simbox.profiles import VmProfile
+    from simbox.smoke import SmokeTestResult
+    from simbox.vm import VmWakeResult
+
+_DISK_CONTROLLER_CHOICES: tuple[str, ...] = ("ahci", "nvme", "virtio")
+
+_LAZY_ATTRS: dict[str, tuple[str, str]] = {
+    "BenchmarkReport": ("simbox.benchmark", "BenchmarkReport"),
+    "run_vm_benchmark": ("simbox.benchmark", "run_vm_benchmark"),
+    "format_doctor_report": ("simbox.doctor", "format_doctor_report"),
+    "run_doctor": ("simbox.doctor", "run_doctor"),
+    "DriverArtifact": ("simbox.drivers", "DriverArtifact"),
+    "DriverBundleManifest": ("simbox.drivers", "DriverBundleManifest"),
+    "inspect_reims_guest_drivers": ("simbox.drivers", "inspect_reims_guest_drivers"),
+    "resolve_reims_source_dir": ("simbox.drivers", "resolve_reims_source_dir"),
+    "stage_hybrid_driver_overlay": ("simbox.drivers", "stage_hybrid_driver_overlay"),
+    "EngineStatus": ("simbox.engine", "EngineStatus"),
+    "LibCheckResult": ("simbox.engine", "LibCheckResult"),
+    "check_engine_libs": ("simbox.engine", "check_engine_libs"),
+    "get_engine_status": ("simbox.engine", "get_engine_status"),
+    "install_engine_from_source": ("simbox.engine", "install_engine_from_source"),
+    "install_prebuilt_engine": ("simbox.engine", "install_prebuilt_engine"),
+    "GuestEnvironmentInfo": ("simbox.iphone", "GuestEnvironmentInfo"),
+    "GuestSshClient": ("simbox.iphone", "GuestSshClient"),
+    "IphoneBridge": ("simbox.iphone", "IphoneBridge"),
+    "SimulatorDevice": ("simbox.iphone", "SimulatorDevice"),
+    "SimulatorDisplay": ("simbox.iphone", "SimulatorDisplay"),
+    "SshConfig": ("simbox.iphone", "SshConfig"),
+    "render_ssh_config_entry": ("simbox.iphone", "render_ssh_config_entry"),
+    "EacsMonitorResult": ("simbox.macos27", "EacsMonitorResult"),
+    "orchestrate_eacs_first_boot": ("simbox.macos27", "orchestrate_eacs_first_boot"),
+    "VALID_DISK_CONTROLLERS": ("simbox.optimize", "VALID_DISK_CONTROLLERS"),
+    "OptimizeReport": ("simbox.optimize", "OptimizeReport"),
+    "PinResult": ("simbox.optimize", "PinResult"),
+    "optimize_vm": ("simbox.optimize", "optimize_vm"),
+    "pin_vm_threads": ("simbox.optimize", "pin_vm_threads"),
+    "VmProfile": ("simbox.profiles", "VmProfile"),
+    "get_profile": ("simbox.profiles", "get_profile"),
+    "list_profiles": ("simbox.profiles", "list_profiles"),
+    "SmokeTestResult": ("simbox.smoke", "SmokeTestResult"),
+    "run_iphone_smoke_test": ("simbox.smoke", "run_iphone_smoke_test"),
+    "VmManager": ("simbox.vm", "VmManager"),
+    "VmWakeResult": ("simbox.vm", "VmWakeResult"),
+    "get_vm_record": ("simbox.vm", "get_vm_record"),
+    "parse_snapshot_list": ("simbox.vm", "parse_snapshot_list"),
+    "validate_vm_name": ("simbox.vm", "validate_vm_name"),
+}
+
+
+def _resolve_attr(name: str) -> Any:
+    g = globals()
+    if name in g:
+        return g[name]
+    target = _LAZY_ATTRS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = target
+    module = importlib.import_module(module_name)
+    return getattr(module, attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    return _resolve_attr(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_ATTRS))
+
 
 _SIM_UDID_RE = re.compile(
     r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\Z"
@@ -159,6 +198,23 @@ def _format_engine_status(status: EngineStatus) -> str:
         rows.append(("Linux io_uring", "enabled" if status.io_uring_enabled else "disabled"))
     elif status.io_uring_state == "auto":
         rows.append(("Linux io_uring", "auto"))
+    if status.qemu_storage_tuned is not None:
+        if status.qemu_storage_tuned:
+            storage_parts = ["virtio num-queues=4"]
+            if status.vmapple_iothread_patched:
+                storage_parts.append("vmapple iothread")
+            if status.virtio_io_uring_patched:
+                storage_parts.append("io_uring")
+            rows.append(("QEMU Storage", f"tuned ({', '.join(storage_parts)})"))
+        else:
+            rows.append(("QEMU Storage", "default"))
+    if status.legacy_hda_gated is not None:
+        rows.append(
+            (
+                "Legacy HDA Gate",
+                "enabled (REIMS_NO_LEGACY_HDA)" if status.legacy_hda_gated else "disabled",
+            )
+        )
 
     width = max(len(label) for label, _ in rows) + 1
     lines = [f"reims-vgpu engine: {state}"]
@@ -241,6 +297,26 @@ def _format_simulator_list(devices: Sequence[SimulatorDevice]) -> str:
     for dev in devices:
         avail = "yes" if dev.is_available else "no"
         lines.append(f"{dev.name:<24} {dev.state:<10} {avail:<6} {dev.udid:<38} {dev.runtime}")
+    return "\n".join(lines)
+
+
+def _format_simulator_displays(displays: Sequence[SimulatorDisplay]) -> str:
+    if not displays:
+        return "No connected simulator displays found."
+    lines = [
+        f"{'ID':<6} {'NAME':<12} {'DEVICE':<12} {'TYPE':<12} {'RESOLUTION':<13} "
+        f"{'SCALE':<6} {'ROLE':<8} UNIQUE ID",
+        "-" * 100,
+    ]
+    for disp in displays:
+        res = f"{disp.width}x{disp.height}" if disp.width and disp.height else "-"
+        scale = f"@{disp.scale}x" if disp.scale is not None else "-"
+        role = disp.role or "-"
+        uid = disp.unique_id or "-"
+        lines.append(
+            f"{disp.screen_id:<6} {disp.name:<12} {disp.device_name or '-':<12} "
+            f"{disp.screen_type:<12} {res:<13} {scale:<6} {role:<8} {uid}"
+        )
     return "\n".join(lines)
 
 
@@ -472,13 +548,13 @@ def _build_ssh_config(
     vm_name: str,
     args: argparse.Namespace,
 ) -> SshConfig:
-    clean_name = validate_vm_name(vm_name)
-    record = get_vm_record(paths, clean_name)
+    clean_name = _resolve_attr("validate_vm_name")(vm_name)
+    record = _resolve_attr("get_vm_record")(paths, clean_name)
     user = args.user if args.user is not None else (record.ssh_user if record else "simbox")
     if args.port is not None:
         port = args.port
     else:
-        resolution = VmManager(paths)._resolve_vm_toml_ssh_port(clean_name)
+        resolution = _resolve_attr("VmManager")(paths)._resolve_vm_toml_ssh_port(clean_name)
         if resolution.network_disabled:
             raise SshError(
                 f"VM {clean_name!r} has networking disabled in vm.toml (network.enabled = false)",
@@ -491,7 +567,7 @@ def _build_ssh_config(
         else:
             port = 2222
     identity = _optional_cli_path(args.identity, "--identity", err_cls=SshError)
-    return SshConfig(
+    return _resolve_attr("SshConfig")(
         host="127.0.0.1",
         port=port,
         user=user,
@@ -502,6 +578,8 @@ def _build_ssh_config(
 
 @contextlib.contextmanager
 def _resolve_guest_script(script_name: str, paths: SimboxPaths) -> Iterator[Path]:
+    import importlib.resources
+
     override = paths.home / "guest" / script_name
     if override.is_file():
         yield override
@@ -647,7 +725,7 @@ def _register_vm_parsers(subparsers: argparse._SubParsersAction[argparse.Argumen
     )
     vm_optimize.add_argument(
         "--disk-controller",
-        choices=sorted(VALID_DISK_CONTROLLERS),
+        choices=_DISK_CONTROLLER_CHOICES,
         default=None,
         help="Set x86_64 disk controller (stopped VM).",
     )
@@ -680,6 +758,16 @@ def _register_vm_parsers(subparsers: argparse._SubParsersAction[argparse.Argumen
         "--no-shader-cache",
         action="store_true",
         help="Skip setting MESA_SHADER_CACHE_MAX_SIZE=4G.",
+    )
+    vm_optimize.add_argument(
+        "--no-jemalloc",
+        action="store_true",
+        help="Skip configuring host libjemalloc.so.2 LD_PRELOAD in [extra_env].",
+    )
+    vm_optimize.add_argument(
+        "--keep-legacy-hda",
+        action="store_true",
+        help="Keep legacy ICH9 HDA audio enabled on q35-x86_64 (skip REIMS_NO_LEGACY_HDA=1).",
     )
     vm_optimize.add_argument(
         "--guest",
@@ -887,6 +975,12 @@ def _register_iphone_parsers(
     iphone_launch.add_argument("name", help="VM name.")
     iphone_launch.add_argument("device", help="Simulator UDID, 'booted', or device name.")
     iphone_launch.add_argument("bundle_id", help="App bundle identifier.")
+    iphone_launch.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="Guest simctl launch timeout in seconds (default: 60).",
+    )
     _add_ssh_options(iphone_launch)
 
     iphone_open_url = iphone_sub.add_parser("open-url", help="Open a URL/deep link on simulator.")
@@ -902,8 +996,71 @@ def _register_iphone_parsers(
     iphone_screenshot.add_argument("name", help="VM name.")
     iphone_screenshot.add_argument("device", help="Simulator UDID, 'booted', or device name.")
     iphone_screenshot.add_argument("--out", required=True, help="Local output PNG path.")
+    iphone_screenshot.add_argument(
+        "--display",
+        default=None,
+        help=(
+            "Target display selector (<id|cover|inner|internal|external|all>); "
+            "'all' captures all integrated displays."
+        ),
+    )
+    iphone_screenshot.add_argument(
+        "--timeout",
+        type=float,
+        default=60.0,
+        help="Screenshot timeout in seconds (default: 60).",
+    )
     _add_ssh_options(iphone_screenshot)
     iphone_screenshot.add_argument("--json", action="store_true", help="Output JSON.")
+
+    iphone_displays = iphone_sub.add_parser(
+        "displays",
+        help="List connected screens for an iOS Simulator (including iPhone Duo cover/inner).",
+    )
+    iphone_displays.add_argument("name", help="VM name.")
+    iphone_displays.add_argument("device", help="Simulator UDID, 'booted', or device name.")
+    _add_ssh_options(iphone_displays)
+    iphone_displays.add_argument("--json", action="store_true", help="Output JSON.")
+
+    iphone_display = iphone_sub.add_parser(
+        "display",
+        help="Control simulator display power or foldable posture (folded/unfolded/both).",
+    )
+    iphone_display.add_argument("name", help="VM name.")
+    iphone_display.add_argument("device", help="Simulator UDID, 'booted', or device name.")
+    iphone_display.add_argument(
+        "--posture",
+        choices=("folded", "unfolded", "both"),
+        default=None,
+        help="Set dual-display foldable posture (folded, unfolded, or both).",
+    )
+    iphone_display.add_argument(
+        "--display",
+        default=None,
+        help="Target single display selector (ID, UUID, cover, inner, internal, external).",
+    )
+    iphone_display.add_argument(
+        "--power",
+        choices=("on", "off"),
+        default=None,
+        help="Power state for --display (on or off).",
+    )
+    _add_ssh_options(iphone_display)
+    iphone_display.add_argument("--json", action="store_true", help="Output JSON.")
+
+    iphone_open_ui = iphone_sub.add_parser(
+        "open-ui",
+        help="Open Xcode DeviceHub.app (27.2+) or Simulator.app inside the macOS guest.",
+    )
+    iphone_open_ui.add_argument("name", help="VM name.")
+    iphone_open_ui.add_argument(
+        "device",
+        nargs="?",
+        default=None,
+        help="Optional simulator UDID, 'booted', or device name to focus.",
+    )
+    _add_ssh_options(iphone_open_ui)
+    iphone_open_ui.add_argument("--json", action="store_true", help="Output JSON.")
 
     iphone_ssh_config = iphone_sub.add_parser(
         "ssh-config",
@@ -953,6 +1110,11 @@ def _register_iphone_parsers(
             "Seconds to wait after launching app/URL before capturing screenshot "
             "(0..60, default: 2.0)."
         ),
+    )
+    iphone_smoke.add_argument(
+        "--display",
+        default=None,
+        help="Optional target display selector (e.g. cover, inner, 1, 3) for screenshot.",
     )
     _add_ssh_options(iphone_smoke)
     iphone_smoke.add_argument("--json", action="store_true", help="Output JSON.")
@@ -1091,7 +1253,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _handle_vm_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
-    mgr = VmManager(paths)
+    mgr = _resolve_attr("VmManager")(paths)
 
     if args.vm_cmd == "list":
         vms = mgr.list_vms()
@@ -1205,7 +1367,7 @@ def _handle_vm_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
         return 0
 
     if args.vm_cmd == "pin":
-        pin_res = pin_vm_threads(mgr, args.name)
+        pin_res = _resolve_attr("pin_vm_threads")(mgr, args.name)
         if args.json:
             _print_json({"ok": True, **pin_res.to_dict()})
         else:
@@ -1231,7 +1393,7 @@ def _handle_vm_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
                     hint="Pass --guest to apply guest optimization or SSH connection flags.",
                 )
         ssh_cfg = _build_ssh_config(paths, args.name, args) if args.guest else None
-        opt_report = optimize_vm(
+        opt_report = _resolve_attr("optimize_vm")(
             mgr,
             args.name,
             cpus=args.cpus,
@@ -1243,6 +1405,8 @@ def _handle_vm_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
             cpuid=not args.no_cpuid,
             tune_log_level=not args.keep_log_level,
             shader_cache=not args.no_shader_cache,
+            enable_jemalloc=not args.no_jemalloc,
+            disable_legacy_hda=not args.keep_legacy_hda,
             guest=args.guest,
             minimal_ui=args.minimal_ui,
             sim_tune=not args.no_sim_tune,
@@ -1263,7 +1427,7 @@ def _handle_vm_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
         return 0
 
     if args.vm_cmd == "jit-stats":
-        clean_name = validate_vm_name(args.name)
+        clean_name = _resolve_attr("validate_vm_name")(args.name)
         with mgr.qmp_session(clean_name) as qmp:
             stats = qmp.query_jit_stats()
         if args.json:
@@ -1294,7 +1458,7 @@ def _handle_vm_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
         return 0
 
     if args.vm_cmd == "wait-eacs":
-        mon_result = orchestrate_eacs_first_boot(
+        mon_result = _resolve_attr("orchestrate_eacs_first_boot")(
             mgr,
             args.name,
             max_attempts=args.max_attempts,
@@ -1309,7 +1473,7 @@ def _handle_vm_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
 
     if args.vm_cmd == "benchmark":
         ssh_cfg = _build_ssh_config(paths, args.name, args)
-        report = run_vm_benchmark(
+        report = _resolve_attr("run_vm_benchmark")(
             mgr,
             args.name,
             ssh_config=ssh_cfg,
@@ -1345,7 +1509,7 @@ def _handle_vm_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
                     hint="Provide a hexadecimal iOS Simulator UDID (e.g. A1B2C3D4-...).",
                 )
             script_args.extend(["--sim-udid", args.sim_udid])
-        bridge = IphoneBridge(GuestSshClient(ssh_cfg))
+        bridge = _resolve_attr("IphoneBridge")(_resolve_attr("GuestSshClient")(ssh_cfg))
         with _resolve_guest_script("debloat-macos.sh", paths) as script:
             _print_output(bridge.run_guest_script(script, args=script_args))
         return 0
@@ -1353,7 +1517,7 @@ def _handle_vm_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
     if args.vm_cmd == "bootstrap":
         ssh_cfg = _build_ssh_config(paths, args.name, args)
         script_args = ["--boot"] if args.boot else []
-        bridge = IphoneBridge(GuestSshClient(ssh_cfg))
+        bridge = _resolve_attr("IphoneBridge")(_resolve_attr("GuestSshClient")(ssh_cfg))
         with _resolve_guest_script("bootstrap-simulator.sh", paths) as script:
             _print_output(bridge.run_guest_script(script, args=script_args))
         return 0
@@ -1362,12 +1526,12 @@ def _handle_vm_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
 
 
 def _handle_snapshot_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
-    mgr = VmManager(paths)
+    mgr = _resolve_attr("VmManager")(paths)
 
     if args.snapshot_cmd == "list":
         raw = mgr.snapshot_list(args.name)
         if args.json:
-            _print_json([snap.to_dict() for snap in parse_snapshot_list(raw)])
+            _print_json([snap.to_dict() for snap in _resolve_attr("parse_snapshot_list")(raw)])
         else:
             _print_output(raw)
         return 0
@@ -1391,10 +1555,10 @@ def _handle_iphone_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
     ssh_cfg = _build_ssh_config(paths, args.name, args)
 
     if args.iphone_cmd == "ssh-config":
-        _print_output(render_ssh_config_entry(args.name, ssh_cfg))
+        _print_output(_resolve_attr("render_ssh_config_entry")(args.name, ssh_cfg))
         return 0
 
-    bridge = IphoneBridge(GuestSshClient(ssh_cfg))
+    bridge = _resolve_attr("IphoneBridge")(_resolve_attr("GuestSshClient")(ssh_cfg))
 
     if args.iphone_cmd == "status":
         env = bridge.check_environment()
@@ -1425,7 +1589,10 @@ def _handle_iphone_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
         return 0
 
     if args.iphone_cmd == "launch":
-        _print_output(bridge.launch_app(args.device, args.bundle_id))
+        if args.timeout is not None:
+            _print_output(bridge.launch_app(args.device, args.bundle_id, timeout=args.timeout))
+        else:
+            _print_output(bridge.launch_app(args.device, args.bundle_id))
         return 0
 
     if args.iphone_cmd == "open-url":
@@ -1433,26 +1600,109 @@ def _handle_iphone_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
         return 0
 
     if args.iphone_cmd == "screenshot":
-        saved = bridge.screenshot(args.device, _require_cli_path(args.out, "--out"))
+        out_path = _require_cli_path(args.out, "--out")
+        if args.display is not None and args.display.lower() == "all":
+            captures = bridge.screenshot_all(args.device, out_path, timeout=args.timeout)
+            if args.json:
+                _print_json(
+                    {
+                        "ok": True,
+                        "captures": [
+                            {"display": disp.to_dict(), "path": str(saved_path)}
+                            for disp, saved_path in captures
+                        ],
+                    }
+                )
+            else:
+                for disp, saved_path in captures:
+                    label = disp.role or disp.screen_id
+                    print(f"Saved iOS Simulator screenshot ({label}) to {saved_path}")
+            return 0
+
+        shot_kwargs: dict[str, Any] = {}
+        if args.display is not None:
+            shot_kwargs["display"] = args.display
+        if args.timeout != 60.0:
+            shot_kwargs["timeout"] = args.timeout
+        saved = bridge.screenshot(args.device, out_path, **shot_kwargs)
         if args.json:
-            _print_json({"ok": True, "path": str(saved)})
+            payload: dict[str, Any] = {"ok": True, "path": str(saved)}
+            if args.display is not None:
+                payload["display"] = args.display
+            _print_json(payload)
         else:
             print(f"Saved iOS Simulator screenshot to {saved}")
+        return 0
+
+    if args.iphone_cmd == "displays":
+        displays = bridge.list_displays(args.device)
+        if args.json:
+            _print_json([disp.to_dict() for disp in displays])
+        else:
+            print(_format_simulator_displays(displays))
+        return 0
+
+    if args.iphone_cmd == "display":
+        has_posture = args.posture is not None
+        has_display_or_power = args.display is not None or args.power is not None
+        if has_posture and has_display_or_power:
+            raise IphoneBridgeError(
+                "Cannot combine --posture with --display/--power",
+                hint=(
+                    "Use either --posture <folded|unfolded|both> OR "
+                    "--display <SEL> --power <on|off>."
+                ),
+            )
+        if has_posture:
+            msg = bridge.set_posture(args.device, args.posture)
+            if args.json:
+                _print_json({"ok": True, "posture": args.posture, "message": msg})
+            else:
+                _print_output(msg)
+            return 0
+        if args.display is None or args.power is None:
+            raise IphoneBridgeError(
+                "Must specify either --posture <folded|unfolded|both> or both "
+                "--display <SEL> and --power <on|off>",
+                hint="Example: simbox iphone display ios27 booted --posture unfolded",
+            )
+        power_on = args.power == "on"
+        msg = bridge.set_display_power(args.device, args.display, power_on)
+        if args.json:
+            _print_json(
+                {
+                    "ok": True,
+                    "display": args.display,
+                    "power": args.power,
+                    "message": msg,
+                }
+            )
+        else:
+            _print_output(msg)
+        return 0
+
+    if args.iphone_cmd == "open-ui":
+        msg = bridge.open_ui(args.device)
+        if args.json:
+            _print_json({"ok": True, "message": msg})
+        else:
+            _print_output(msg)
         return 0
 
     if args.iphone_cmd == "smoke-test":
         app_path = _optional_cli_path(args.app, "--app", err_cls=IphoneBridgeError)
         out_path = _optional_cli_path(args.out, "--out", err_cls=IphoneBridgeError)
-        smoke_res = run_iphone_smoke_test(
-            bridge,
-            args.name,
-            device=args.device,
-            test_url=args.url,
-            screenshot_out=out_path,
-            app_bundle=app_path,
-            bundle_id=args.bundle_id,
-            settle_seconds=args.settle,
-        )
+        smoke_kwargs: dict[str, Any] = {
+            "device": args.device,
+            "test_url": args.url,
+            "screenshot_out": out_path,
+            "app_bundle": app_path,
+            "bundle_id": args.bundle_id,
+            "settle_seconds": args.settle,
+        }
+        if args.display is not None:
+            smoke_kwargs["display"] = args.display
+        smoke_res = _resolve_attr("run_iphone_smoke_test")(bridge, args.name, **smoke_kwargs)
         if args.json:
             _print_json(smoke_res.to_dict())
         else:
@@ -1465,8 +1715,8 @@ def _handle_iphone_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
 def _handle_drivers_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
     if args.drivers_cmd == "inspect":
         reims_src = _optional_cli_path(args.reims_src, "--reims-src", err_cls=DriverError)
-        src_dir = resolve_reims_source_dir(paths, reims_src)
-        artifacts = inspect_reims_guest_drivers(src_dir)
+        src_dir = _resolve_attr("resolve_reims_source_dir")(paths, reims_src)
+        artifacts = _resolve_attr("inspect_reims_guest_drivers")(src_dir)
         if args.json:
             _print_json(
                 {
@@ -1481,7 +1731,9 @@ def _handle_drivers_command(paths: SimboxPaths, args: argparse.Namespace) -> int
     if args.drivers_cmd == "stage":
         out_dir = _require_cli_path(args.out, "--out", err_cls=DriverError)
         reims_src = _optional_cli_path(args.reims_src, "--reims-src", err_cls=DriverError)
-        manifest = stage_hybrid_driver_overlay(paths, out_dir, reims_src_dir=reims_src)
+        manifest = _resolve_attr("stage_hybrid_driver_overlay")(
+            paths, out_dir, reims_src_dir=reims_src
+        )
         if args.json:
             _print_json(manifest.to_dict())
         else:
@@ -1499,23 +1751,23 @@ def _handle_command(args: argparse.Namespace) -> int:
         return 0
 
     if args.command == "doctor":
-        report = run_doctor(paths, profile_name=args.profile)
+        report = _resolve_attr("run_doctor")(paths, profile_name=args.profile)
         if args.json:
             _print_json(report.to_dict())
         else:
-            print(format_doctor_report(report))
+            print(_resolve_attr("format_doctor_report")(report))
         return 0 if report.ok else 1
 
     if args.command == "profiles":
         if args.profiles_cmd == "list":
-            profiles = list_profiles()
+            profiles = _resolve_attr("list_profiles")()
             if args.json:
                 _print_json([p.to_dict() for p in profiles])
             else:
                 print(_format_profile_table(profiles))
             return 0
         if args.profiles_cmd == "show":
-            profile = get_profile(args.name)
+            profile = _resolve_attr("get_profile")(args.name)
             if args.json:
                 _print_json(profile.to_dict())
             else:
@@ -1524,7 +1776,7 @@ def _handle_command(args: argparse.Namespace) -> int:
 
     if args.command == "engine":
         if args.engine_cmd == "status":
-            status = get_engine_status(paths)
+            status = _resolve_attr("get_engine_status")(paths)
             if args.json:
                 _print_json(status.to_dict())
             else:
@@ -1555,7 +1807,7 @@ def _handle_command(args: argparse.Namespace) -> int:
                     src_kwargs["native_cpu"] = True
                 if args.no_optimize_tcg:
                     src_kwargs["optimize_tcg"] = False
-                status = install_engine_from_source(paths, **src_kwargs)
+                status = _resolve_attr("install_engine_from_source")(paths, **src_kwargs)
             else:
                 src_only: list[str] = []
                 if args.ref is not None:
@@ -1574,7 +1826,7 @@ def _handle_command(args: argparse.Namespace) -> int:
                             "--no-optimize-tcg, or use --tag <TAG> for a prebuilt release."
                         ),
                     )
-                status = install_prebuilt_engine(
+                status = _resolve_attr("install_prebuilt_engine")(
                     paths,
                     tag=args.tag,
                     force=args.force,
@@ -1587,7 +1839,7 @@ def _handle_command(args: argparse.Namespace) -> int:
             return 0
 
         if args.engine_cmd == "check-libs":
-            results = check_engine_libs(paths)
+            results = _resolve_attr("check_engine_libs")(paths)
             reims_present = any(r.binary_name == "reims-ctl" and r.present for r in results)
             qemu_present = any(
                 r.binary_name.startswith("qemu-system-") and r.present for r in results

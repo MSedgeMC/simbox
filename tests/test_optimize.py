@@ -2333,3 +2333,390 @@ class TestWave3Arm64Optimize:
             and "after first start" in note
             for note in rep2.notes
         )
+
+
+def _make_elf_header(
+    *,
+    ei_class: int = 2,  # ELFCLASS64
+    ei_data: int = 1,  # ELFDATA2LSB
+    e_type: int = 3,  # ET_DYN
+    e_machine: int = 62,  # EM_X86_64
+) -> bytes:
+    return struct.pack(
+        "<4sBBBB8sHH",
+        b"\x7fELF",
+        ei_class,
+        ei_data,
+        1,  # EV_CURRENT
+        0,  # ELFOSABI_NONE
+        b"\x00" * 8,
+        e_type,
+        e_machine,
+    )
+
+
+class TestWave4JemallocAndExtraEnvAndLegacyHda:
+    def test_detect_host_jemalloc_abi_permissions_roots_and_fallback(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from simbox.optimize import _get_jemalloc_fallback_candidates, detect_host_jemalloc
+
+        trusted_lib = tmp_path / "usr" / "lib"
+        untrusted_lib = tmp_path / "tmp_evil"
+        trusted_lib.mkdir(parents=True)
+        untrusted_lib.mkdir(parents=True)
+
+        valid_x64_elf = _make_elf_header(ei_class=2, ei_data=1, e_type=3, e_machine=62)
+        valid_arm64_elf = _make_elf_header(ei_class=2, ei_data=1, e_type=3, e_machine=183)
+        elf32_hdr = _make_elf_header(ei_class=1, ei_data=1, e_type=3, e_machine=3)
+        exec_hdr = _make_elf_header(ei_class=2, ei_data=1, e_type=2, e_machine=62)
+
+        good_so = trusted_lib / "libjemalloc.so.2.5.3"
+        good_so.write_bytes(valid_x64_elf)
+        good_so.chmod(0o644)
+        good_link = trusted_lib / "libjemalloc.so.2"
+        good_link.symlink_to(good_so.name)
+
+        world_writable = trusted_lib / "libjemalloc-ww.so.2"
+        world_writable.write_bytes(valid_x64_elf)
+        world_writable.chmod(0o666)
+
+        evil_so = untrusted_lib / "libjemalloc.so.2"
+        evil_so.write_bytes(valid_x64_elf)
+        evil_so.chmod(0o644)
+        escape_link = trusted_lib / "libjemalloc-escape.so.2"
+        escape_link.symlink_to(evil_so)
+
+        bad_elf32 = trusted_lib / "libjemalloc-32.so.2"
+        bad_elf32.write_bytes(elf32_hdr)
+        bad_elf32.chmod(0o644)
+
+        bad_arm64 = trusted_lib / "libjemalloc-arm64.so.2"
+        bad_arm64.write_bytes(valid_arm64_elf)
+        bad_arm64.chmod(0o644)
+
+        bad_exec = trusted_lib / "libjemalloc-exec.so.2"
+        bad_exec.write_bytes(exec_hdr)
+        bad_exec.chmod(0o644)
+
+        bad_unreadable = trusted_lib / "libjemalloc-unreadable.so.2"
+        bad_unreadable.write_bytes(valid_x64_elf)
+        bad_unreadable.chmod(0o000)
+
+        try:
+            monkeypatch.setattr("simbox.optimize._TRUSTED_SYSTEM_LIB_ROOTS", (trusted_lib,))
+            monkeypatch.setattr("simbox.optimize._JEMALLOC_FALLBACK_CANDIDATES", ())
+
+            # 0. Non-Linux hosts immediately return None without probing ldconfig.
+            with (
+                patch("simbox.optimize.sys.platform", "darwin"),
+                patch("simbox.optimize.subprocess.run") as mock_darwin_run,
+            ):
+                assert detect_host_jemalloc() is None
+            mock_darwin_run.assert_not_called()
+
+            # 0b. Arch-aware fallback list orders /usr/lib64 ahead of /usr/lib and never
+            #     cross-probes foreign multiarch dirs.
+            monkeypatch.setattr("simbox.optimize._JEMALLOC_FALLBACK_CANDIDATES", None)
+            with patch("simbox.optimize.platform.machine", return_value="x86_64"):
+                x64_cands = _get_jemalloc_fallback_candidates()
+            assert x64_cands == (
+                Path("/usr/lib64/libjemalloc.so.2"),
+                Path("/usr/lib/x86_64-linux-gnu/libjemalloc.so.2"),
+                Path("/usr/lib/libjemalloc.so.2"),
+            )
+            assert all("aarch64-linux-gnu" not in str(p) for p in x64_cands)
+
+            with patch("simbox.optimize.platform.machine", return_value="aarch64"):
+                arm_cands = _get_jemalloc_fallback_candidates()
+            assert arm_cands == (
+                Path("/usr/lib64/libjemalloc.so.2"),
+                Path("/usr/lib/aarch64-linux-gnu/libjemalloc.so.2"),
+                Path("/usr/lib/libjemalloc.so.2"),
+            )
+            assert all("x86_64-linux-gnu" not in str(p) for p in arm_cands)
+
+            monkeypatch.setattr("simbox.optimize._JEMALLOC_FALLBACK_CANDIDATES", ())
+
+            # 1. ldconfig -p filters native x86-64 ABI, skips 32-bit, wrong-arch, non-ET_DYN,
+            #    unreadable, untrusted, world-writable, and symlink escape, returning verified
+            #    regular native 64-bit ET_DYN ELF.
+            ldconfig_out = (
+                f"\tlibjemalloc.so.2 (libc6) => {good_link}\n"
+                f"\tlibjemalloc.so.2 (libc6,x86-64) => {bad_elf32}\n"
+                f"\tlibjemalloc.so.2 (libc6,x86-64) => {bad_arm64}\n"
+                f"\tlibjemalloc.so.2 (libc6,x86-64) => {bad_exec}\n"
+                f"\tlibjemalloc.so.2 (libc6,x86-64) => {bad_unreadable}\n"
+                f"\tlibjemalloc.so.2 (libc6,x86-64) => {world_writable}\n"
+                f"\tlibjemalloc.so.2 (libc6,x86-64) => {escape_link}\n"
+                f"\tlibjemalloc.so.2 (libc6,x86-64) => {evil_so}\n"
+                f"\tlibjemalloc.so.2 (libc6,x86-64) => {good_link}\n"
+            )
+            fake_proc = subprocess.CompletedProcess(
+                ["/usr/bin/ldconfig", "-p"], 0, stdout=ldconfig_out, stderr=""
+            )
+            with (
+                patch("simbox.optimize.sys.platform", "linux"),
+                patch("simbox.optimize.platform.machine", return_value="x86_64"),
+                patch("simbox.optimize.shutil.which", return_value="/usr/bin/ldconfig"),
+                patch("simbox.optimize.subprocess.run", return_value=fake_proc) as mock_run,
+            ):
+                found = detect_host_jemalloc()
+            assert found == good_so.resolve()
+            assert mock_run.call_args.kwargs["env"]["LC_ALL"] == "C"
+
+            # 2. When only 32-bit entry exists on x86_64, ldconfig returns None and fallback is
+            #    probed.
+            only_32 = subprocess.CompletedProcess(
+                ["/usr/bin/ldconfig", "-p"],
+                0,
+                stdout=f"\tlibjemalloc.so.2 (libc6) => {good_link}\n",
+                stderr="",
+            )
+            monkeypatch.setattr("simbox.optimize._JEMALLOC_FALLBACK_CANDIDATES", (good_link,))
+            with (
+                patch("simbox.optimize.sys.platform", "linux"),
+                patch("simbox.optimize.platform.machine", return_value="x86_64"),
+                patch("simbox.optimize.shutil.which", return_value="/usr/bin/ldconfig"),
+                patch("simbox.optimize.subprocess.run", return_value=only_32),
+            ):
+                assert detect_host_jemalloc() == good_so.resolve()
+
+            # 3. Negative fallback tests: 32-bit ELF, wrong arch, ET_EXEC, unreadable,
+            #    world-writable, directory, and symlink escape are ALL rejected.
+            dir_cand = trusted_lib / "dir_libjemalloc.so.2"
+            dir_cand.mkdir()
+            neg_candidates = [
+                bad_elf32,
+                bad_arm64,
+                bad_exec,
+                world_writable,
+                dir_cand,
+                escape_link,
+            ]
+            if os.geteuid() != 0:
+                neg_candidates.append(bad_unreadable)
+            monkeypatch.setattr(
+                "simbox.optimize._JEMALLOC_FALLBACK_CANDIDATES",
+                tuple(neg_candidates),
+            )
+            with (
+                patch("simbox.optimize.sys.platform", "linux"),
+                patch("simbox.optimize.platform.machine", return_value="x86_64"),
+                patch("simbox.optimize.shutil.which", return_value=None),
+            ):
+                assert detect_host_jemalloc() is None
+        finally:
+            bad_unreadable.chmod(0o644)
+
+    def test_update_vm_toml_extra_env_preserves_comments_keys_and_validates(
+        self, tmp_path: Path
+    ) -> None:
+        from simbox.optimize import update_vm_toml_extra_env
+
+        vm_dir = tmp_path / "vm_env"
+        vm_dir.mkdir()
+        toml_file = vm_dir / "vm.toml"
+        toml_file.write_text(
+            '# Top comment\nname = "macos26"\nprofile = "q35-x86_64"\n\n'
+            '[q35]\ncpu_flags = "+avx,check"\n',
+            encoding="utf-8",
+        )
+        toml_file.chmod(0o640)
+
+        # Appends [extra_env] cleanly when absent.
+        applied = update_vm_toml_extra_env(
+            vm_dir,
+            {"REIMS_NO_LEGACY_HDA": "1", "LD_PRELOAD": "/usr/lib/libjemalloc.so.2"},
+        )
+        assert applied == {
+            "REIMS_NO_LEGACY_HDA": "1",
+            "LD_PRELOAD": "/usr/lib/libjemalloc.so.2",
+        }
+        raw = toml_file.read_text(encoding="utf-8")
+        assert "# Top comment" in raw
+        assert (toml_file.stat().st_mode & 0o777) == 0o640
+        doc = tomllib.loads(raw)
+        assert doc["extra_env"] == {
+            "REIMS_NO_LEGACY_HDA": "1",
+            "LD_PRELOAD": "/usr/lib/libjemalloc.so.2",
+        }
+
+        # Idempotent when values already match.
+        assert update_vm_toml_extra_env(vm_dir, {"REIMS_NO_LEGACY_HDA": "1"}) == {}
+
+        # Preserves existing keys in preserve_existing_keys while updating others in-place.
+        applied2 = update_vm_toml_extra_env(
+            vm_dir,
+            {"LD_PRELOAD": "/usr/lib/other.so", "REIMS_NO_LEGACY_HDA": "0", "NEW_KEY": "val"},
+            preserve_existing_keys=("LD_PRELOAD",),
+        )
+        assert applied2 == {"REIMS_NO_LEGACY_HDA": "0", "NEW_KEY": "val"}
+        doc2 = tomllib.loads(toml_file.read_text(encoding="utf-8"))
+        assert doc2["extra_env"]["LD_PRELOAD"] == "/usr/lib/libjemalloc.so.2"
+        assert doc2["extra_env"]["REIMS_NO_LEGACY_HDA"] == "0"
+        assert doc2["extra_env"]["NEW_KEY"] == "val"
+
+        # Non-BMP Unicode values (e.g., emoji paths) serialize as valid TOML 1.0 UTF-8
+        # both on insert and in-place replacement.
+        emoji_val = "/tmp/🚀/libjemalloc.so.2"
+        applied_uni = update_vm_toml_extra_env(vm_dir, {"EMOJI_PATH": emoji_val})
+        assert applied_uni == {"EMOJI_PATH": emoji_val}
+        doc_uni = tomllib.loads(toml_file.read_text(encoding="utf-8"))
+        assert doc_uni["extra_env"]["EMOJI_PATH"] == emoji_val
+        emoji_val2 = "/tmp/🧪/updated.so"
+        assert update_vm_toml_extra_env(vm_dir, {"EMOJI_PATH": emoji_val2}) == {
+            "EMOJI_PATH": emoji_val2
+        }
+        assert (
+            tomllib.loads(toml_file.read_text(encoding="utf-8"))["extra_env"]["EMOJI_PATH"]
+            == emoji_val2
+        )
+
+        # Validation rejects bad keys, control chars, lone surrogates, and inline table conflicts.
+        with pytest.raises(VmError, match="Invalid \\[extra_env\\] variable name"):
+            update_vm_toml_extra_env(vm_dir, {"1BAD": "x"})
+        with pytest.raises(VmError, match="control characters"):
+            update_vm_toml_extra_env(vm_dir, {"GOOD_KEY": "bad\nval"})
+        with pytest.raises(VmError, match="control characters"):
+            update_vm_toml_extra_env(vm_dir, {"GOOD_KEY": "bad\x00val"})
+        with pytest.raises(VmError, match="lone surrogates"):
+            update_vm_toml_extra_env(vm_dir, {"GOOD_KEY": "bad\ud800val"})
+
+        # Lock contention: active vm_lifecycle_lock blocks update_vm_toml_extra_env immediately.
+        with (
+            vm_lifecycle_lock(vm_dir, action="start VM 'vm_env'"),
+            pytest.raises(VmError, match="another VM lifecycle operation"),
+        ):
+            update_vm_toml_extra_env(vm_dir, {"LOCKED_KEY": "1"})
+
+        inline_dir = tmp_path / "vm_inline"
+        inline_dir.mkdir()
+        (inline_dir / "vm.toml").write_text(
+            'name = "x"\nprofile = "q35-x86_64"\nextra_env = { FOO = "bar" }\n',
+            encoding="utf-8",
+        )
+        with pytest.raises(VmError, match="Cannot append \\[extra_env\\]"):
+            update_vm_toml_extra_env(inline_dir, {"REIMS_NO_LEGACY_HDA": "1"})
+
+    def test_optimize_vm_jemalloc_and_legacy_hda_lifecycle(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path / "simbox_w4_opt")
+        mgr = VmManager(paths)
+        vm_dir = tmp_path / "vms" / "macos26"
+        vm_dir.mkdir(parents=True)
+        (vm_dir / "disk.img").write_bytes(b"\x00" * 4096)
+        opt_lvl = "warn,reims_vgpu_vulkan::rt_platform=info,reims_vgpu_vulkan::device_choice=info"
+        (vm_dir / "vm.toml").write_text(
+            'name = "macos26"\nprofile = "q35-x86_64"\ncpus = 4\ndisk = "disk.img"\n'
+            f'[logs]\nlevel = "{opt_lvl}"\n'
+            '[q35]\ncpu_flags = "+avx,+clflushopt,+fsrm,+rdpid,+xsavec,+xgetbv1,check"\n'
+            '[extra_env]\nMESA_SHADER_CACHE_MAX_SIZE = "4G"\n',
+            encoding="utf-8",
+        )
+        fake_jemalloc = tmp_path / "usr" / "lib" / "libjemalloc.so.2"
+        fake_jemalloc.parent.mkdir(parents=True)
+        fake_jemalloc.write_bytes(_make_elf_header())
+        fake_jemalloc.chmod(0o644)
+
+        mounts = tmp_path / "mounts"
+        mounts.write_text("/dev/sda1 / ext4 rw 0 0\n", encoding="utf-8")
+
+        with (
+            patch.object(mgr, "vm_dir", return_value=vm_dir),
+            patch("simbox.optimize.detect_host_jemalloc", return_value=fake_jemalloc),
+        ):
+            rep1 = optimize_vm(
+                mgr,
+                "macos26",
+                mounts_path=mounts,
+                cpuinfo_path=tmp_path / "missing_cpuinfo",
+                proc_root=tmp_path / "p",
+            )
+            steps1 = {s.name: s for s in rep1.steps}
+            assert steps1["jemalloc"].status == "applied"
+            assert steps1["legacy_hda"].status == "applied"
+            doc1 = tomllib.loads((vm_dir / "vm.toml").read_text(encoding="utf-8"))
+            assert doc1["extra_env"]["LD_PRELOAD"] == str(fake_jemalloc)
+            assert doc1["extra_env"]["REIMS_NO_LEGACY_HDA"] == "1"
+
+            # Second run is already_optimal for both!
+            rep2 = optimize_vm(
+                mgr,
+                "macos26",
+                mounts_path=mounts,
+                cpuinfo_path=tmp_path / "missing_cpuinfo",
+                proc_root=tmp_path / "p",
+            )
+            steps2 = {s.name: s for s in rep2.steps}
+            assert steps2["jemalloc"].status == "already_optimal"
+            assert steps2["legacy_hda"].status == "already_optimal"
+
+            # Existing custom non-jemalloc LD_PRELOAD is preserved with skipped step!
+            (vm_dir / "vm.toml").write_text(
+                'name = "macos26"\nprofile = "q35-x86_64"\ncpus = 4\ndisk = "disk.img"\n'
+                f'[logs]\nlevel = "{opt_lvl}"\n'
+                '[q35]\ncpu_flags = "+avx,check"\n'
+                '[extra_env]\nMESA_SHADER_CACHE_MAX_SIZE = "4G"\n'
+                'LD_PRELOAD = "/usr/lib/libcustom.so"\n',
+                encoding="utf-8",
+            )
+            rep3 = optimize_vm(
+                mgr,
+                "macos26",
+                cpuid=False,
+                disable_legacy_hda=False,
+                mounts_path=mounts,
+                proc_root=tmp_path / "p",
+            )
+            steps3 = {s.name: s for s in rep3.steps}
+            assert steps3["jemalloc"].status == "skipped"
+            assert "Preserved existing non-jemalloc" in steps3["jemalloc"].detail
+            assert steps3["legacy_hda"].status == "skipped"
+            assert "--keep-legacy-hda" in steps3["legacy_hda"].detail
+            doc3 = tomllib.loads((vm_dir / "vm.toml").read_text(encoding="utf-8"))
+            assert doc3["extra_env"]["LD_PRELOAD"] == "/usr/lib/libcustom.so"
+            assert "REIMS_NO_LEGACY_HDA" not in doc3["extra_env"]
+
+            # --no-jemalloc skips jemalloc.
+            rep4 = optimize_vm(
+                mgr,
+                "macos26",
+                cpuid=False,
+                enable_jemalloc=False,
+                mounts_path=mounts,
+                proc_root=tmp_path / "p",
+            )
+            steps4 = {s.name: s for s in rep4.steps}
+            assert steps4["jemalloc"].status == "skipped"
+            assert "--no-jemalloc" in steps4["jemalloc"].detail
+
+            # Active vm_lifecycle_lock blocks optimize_vm [extra_env] updates.
+            with (
+                vm_lifecycle_lock(vm_dir, action="start VM 'macos26'"),
+                pytest.raises(VmError, match="another VM lifecycle operation"),
+            ):
+                optimize_vm(
+                    mgr,
+                    "macos26",
+                    cpuid=False,
+                    mounts_path=mounts,
+                    proc_root=tmp_path / "p",
+                )
+
+        # vmapple-arm64 skips legacy_hda cleanly.
+        arm_dir = tmp_path / "vms" / "macos27"
+        arm_dir.mkdir(parents=True)
+        (arm_dir / "disk.img").write_bytes(b"\x00" * 4096)
+        (arm_dir / "vm.toml").write_text(
+            'name = "macos27"\nprofile = "vmapple-arm64"\ncpus = 4\ndisk = "disk.img"\n'
+            f'[logs]\nlevel = "{opt_lvl}"\n'
+            '[extra_env]\nMESA_SHADER_CACHE_MAX_SIZE = "4G"\n',
+            encoding="utf-8",
+        )
+        with patch.object(mgr, "vm_dir", return_value=arm_dir):
+            rep_arm = optimize_vm(mgr, "macos27", mounts_path=mounts, proc_root=tmp_path / "p")
+        steps_arm = {s.name: s for s in rep_arm.steps}
+        assert steps_arm["legacy_hda"].status == "skipped"
+        assert "only applies to q35-x86_64" in steps_arm["legacy_hda"].detail

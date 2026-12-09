@@ -714,7 +714,11 @@ class TestRunIphoneSmokeTest:
         udid = "12345678-1234-1234-1234-1234567890AB"
         out = bridge.wait_booted(udid, timeout=45.0)
         assert out == "Boot complete"
-        ssh.run.assert_called_once_with(f"xcrun simctl bootstatus {udid} -b", timeout=45.0)
+        ssh.run.assert_called_once()
+        cmd = ssh.run.call_args.args[0]
+        assert f"xcrun simctl bootstatus {udid} -b" in cmd
+        assert "exit 124" in cmd
+        assert ssh.run.call_args.kwargs["timeout"] == 55.0
         assert SshConfig().host == "127.0.0.1"
 
     def test_smoke_test_fails_on_blank_black_screenshot(self, tmp_path: Path) -> None:
@@ -1765,3 +1769,61 @@ class TestPngOptimizerEquivalenceAndPerformance:
                 assert all(is_same for is_same, _ in unfilter_records[1:])
             assert spy_inspect.call_count == 1
             assert spy_inspect.call_args.kwargs["width"] == 1
+
+
+class TestWave4SmokeDisplaySelection:
+    def test_run_iphone_smoke_test_passes_display_and_rejects_all_or_invalid(
+        self, tmp_path: Path
+    ) -> None:
+        bridge = MagicMock(spec=IphoneBridge)
+        bridge.check_environment.return_value = GuestEnvironmentInfo(
+            macos_version="27.2.1",
+            macos_build="27D1",
+            arch="arm64",
+            xcode_version="Xcode 27.2",
+            simctl_available=True,
+            runtimes=["iOS 27.2"],
+        )
+        udid = "12345678-1234-1234-1234-1234567890AB"
+        bridge.list_devices.return_value = [
+            SimulatorDevice(
+                udid=udid,
+                name="iPhone Duo",
+                state="Booted",
+                runtime="com.apple.CoreSimulator.SimRuntime.iOS-27-2",
+                is_available=True,
+            )
+        ]
+        bridge.wait_booted.return_value = "booted"
+        bridge.open_url.return_value = "opened"
+        seen_display: list[str | None] = []
+
+        def fake_shot(_udid: str, dest: Path, *, display: str | None = None) -> Path:
+            seen_display.append(display)
+            return _write_png(
+                dest,
+                2,
+                2,
+                [
+                    b"\x00\x00\x00\xff\xff\xff",
+                    b"\x10\x20\x30\x40\x50\x60",
+                ],
+                color_type=2,
+            )
+
+        bridge.screenshot.side_effect = fake_shot
+        out_png = tmp_path / "duo-inner-smoke.png"
+        res = run_iphone_smoke_test(
+            bridge,
+            "macos27",
+            screenshot_out=out_png,
+            settle_seconds=0.0,
+            display="inner",
+        )
+        assert res.passed is True
+        assert seen_display == ["inner"]
+
+        with pytest.raises(IphoneBridgeError, match="cannot be 'all'"):
+            run_iphone_smoke_test(bridge, "macos27", display="all")
+        with pytest.raises(IphoneBridgeError, match="Invalid display selector"):
+            run_iphone_smoke_test(bridge, "macos27", display="--evil")

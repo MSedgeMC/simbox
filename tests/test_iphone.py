@@ -608,8 +608,10 @@ class TestIphoneBridge:
 
         cmds = [call.args[0] for call in ssh.run.call_args_list]
         assert cmds[1] == f"xcrun simctl boot {SAMPLE_UDID}"
-        assert cmds[2] == f"xcrun simctl launch {SAMPLE_UDID} com.x10x.app --env staging"
-        assert cmds[3] == "xcrun simctl openurl booted exp://127.0.0.1:8081"
+        assert f"xcrun simctl launch {SAMPLE_UDID} com.x10x.app --env staging" in cmds[2]
+        assert "exit 124" in cmds[2]
+        assert "xcrun simctl openurl booted exp://127.0.0.1:8081" in cmds[3]
+        assert "exit 124" in cmds[3]
         assert cmds[4] == "xcrun simctl shutdown booted"
 
     def test_install_app_rejects_ipa_and_nul_and_uploads_validated_tar_preserving_symlinks(
@@ -5716,3 +5718,787 @@ class TestCompoundProbeFastXcodeAndDebloat:
             "--",
             "--restore-ui",
         ]
+
+
+class TestWave4IphoneDuoTimeoutAndDebloatHardening:
+    SAMPLE_DUO_ENUMERATE = """\
+Connected Screens:
+(1) LCD:
+    Screen ID: 1
+    Name: LCD
+    Unique ID: 768F4CAA-6A88-4016-9D58-0E175AAFB4BE
+    Device Name: primary
+    Seed: 1
+    Screen Type: Integrated
+    Pixel Size: {1398, 2034}
+    Dot Pitch: 460
+    Preferred UI Scale: 3
+    Pixel Format: 'BGRA'
+    Colorspace: DCI-P3
+(3) LCD-1:
+    Screen ID: 3
+    Name: LCD-1
+    Unique ID: E7B67C20-0B27-4507-8572-B4D74D879272
+    Device Name: primary-1
+    Seed: 3
+    Screen Type: Integrated
+    Pixel Size: {2007, 2853}
+    Dot Pitch: 460
+    Preferred UI Scale: 3
+    Pixel Format: 'BGRA'
+    Colorspace: sRGB
+(4) TV Out:
+    Screen ID: 4
+    Name: TV Out
+    Unique ID: 11111111-2222-3333-4444-555555555555
+    Device Name: tvout
+    Screen Type: TVOut
+    Pixel Size: {1920, 1080}
+    Preferred UI Scale: 1
+    Colorspace: sRGB
+(5) CarPlay:
+    Screen ID: 5
+    Name: CarPlay
+    Device Name: carplay
+    Screen Type: CarPlay
+    Pixel Size: {800, 480}
+(6) Scene:
+    Screen ID: 6
+    Name: Scene
+    Device Name: scene
+    Screen Type: Scene
+    Pixel Size: {0, 0}
+
+Connected Ports:
+(9) Ignored Port:
+    Screen ID: 9
+    Screen Type: Integrated
+    Pixel Size: {100, 100}
+"""
+
+    def test_parse_simctl_io_displays_and_validate_selector(self) -> None:
+        from simbox.iphone import parse_simctl_io_displays, validate_display_selector
+
+        displays = parse_simctl_io_displays(self.SAMPLE_DUO_ENUMERATE)
+        assert len(displays) == 5
+        cover, inner, tv, carplay, scene = displays
+        assert cover.screen_id == "1"
+        assert cover.name == "LCD"
+        assert cover.device_name == "primary"
+        assert cover.screen_type == "Integrated"
+        assert (cover.width, cover.height) == (1398, 2034)
+        assert cover.scale == 3
+        assert cover.colorspace == "DCI-P3"
+        assert cover.unique_id == "768F4CAA-6A88-4016-9D58-0E175AAFB4BE"
+        assert cover.role == "cover"
+
+        assert inner.screen_id == "3"
+        assert inner.name == "LCD-1"
+        assert inner.device_name == "primary-1"
+        assert (inner.width, inner.height) == (2007, 2853)
+        assert inner.colorspace == "sRGB"
+        assert inner.role == "inner"
+
+        assert tv.screen_type == "TVOut" and tv.role is None
+        assert carplay.screen_type == "CarPlay" and carplay.role is None
+        assert scene.screen_type == "Scene" and scene.role is None
+        assert parse_simctl_io_displays("") == []
+
+        for good in ("1", "3", "cover", "inner", "internal", "external", "primary-1", "all"):
+            assert validate_display_selector(good) == good
+        for bad in ("", "-1", "--display=1", "a b", "a;rm", "../etc", "id\x00", "a\nb"):
+            with pytest.raises(IphoneBridgeError, match="Invalid display selector"):
+                validate_display_selector(bad)
+
+    def test_wrap_guest_timeout_compat32_success_and_kill_on_stall(self, tmp_path: Path) -> None:
+        from simbox.iphone import _wrap_guest_timeout
+
+        # Validation rejects invalid inputs.
+        with pytest.raises(IphoneBridgeError):
+            _wrap_guest_timeout("", 5.0)
+        with pytest.raises(IphoneBridgeError):
+            _wrap_guest_timeout("echo hi\x00", 5.0)
+        for bad_to in (0, -1, True, float("nan"), float("inf"), 10**400):
+            with pytest.raises(SshError):
+                _wrap_guest_timeout("echo hi", bad_to)  # type: ignore[arg-type]
+
+        # Fast command preserves stdout and exit code cleanly under bash -O compat32.
+        wrapped_ok = _wrap_guest_timeout("printf 'hello-duo\\n'", 5.0)
+        proc_ok = subprocess.run(
+            _bash_compat32_argv("-c", wrapped_ok),
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        assert proc_ok.returncode == 0, proc_ok.stderr
+        assert proc_ok.stdout == "hello-duo\n"
+
+        # Non-zero exit code preserved.
+        wrapped_rc = _wrap_guest_timeout("exit 7", 5.0)
+        proc_rc = subprocess.run(
+            _bash_compat32_argv("-c", wrapped_rc),
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        assert proc_rc.returncode == 7
+
+        # Stalled multi-level grandchild ignoring SIGTERM is SIGKILLed promptly (<5s)
+        # with unconditional leaf PID verification and returns 124 cleanly.
+        pid_file = tmp_path / "stalled.pid"
+        q_pid = shlex.quote(str(pid_file))
+        q_tmp = shlex.quote(f"{pid_file}.tmp")
+        inner_stall = (
+            f"trap '' TERM; printf '%s\\n' \"$$\" > {q_tmp} && mv {q_tmp} {q_pid}; exec sleep 30"
+        )
+        stall_cmd = f"sh -c {shlex.quote(f'sh -c {shlex.quote(inner_stall)}; true')}"
+        wrapped_stall = _wrap_guest_timeout(stall_cmd, 1.0)
+        t0 = time.monotonic()
+        proc_stall = subprocess.run(
+            _bash_compat32_argv("-c", wrapped_stall),
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        elapsed_stall = time.monotonic() - t0
+        assert proc_stall.returncode == 124
+        assert "timed out after 1s" in proc_stall.stderr
+        assert elapsed_stall < 5.0, f"watchdog hung for {elapsed_stall:.2f}s"
+        assert pid_file.exists(), "leaf PID file was never written"
+        leaf_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        with pytest.raises(ProcessLookupError):
+            os.kill(leaf_pid, 0)
+
+        # Multi-level grandchild `sh -c "sh -c 'sleep 8; echo leaked'"` is recursively killed
+        # in ~1-3s (NOT 8s!) and never leaks output or holds stdout/stderr FDs open.
+        nested_cmd = "sh -c \"sh -c 'sleep 8; echo leaked'\""
+        wrapped_nested = _wrap_guest_timeout(nested_cmd, 1.0)
+        t1 = time.monotonic()
+        proc_nested = subprocess.run(
+            _bash_compat32_argv("-c", wrapped_nested),
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        elapsed_nested = time.monotonic() - t1
+        assert proc_nested.returncode == 124
+        assert "leaked" not in proc_nested.stdout
+        assert elapsed_nested < 5.0, f"nested grandchild hung for {elapsed_nested:.2f}s"
+
+        # Bad TMPDIR falls back to /tmp and still returns exit 124 on timeout.
+        env_bad_tmp = dict(os.environ)
+        env_bad_tmp["TMPDIR"] = str(tmp_path / "nonexistent_tmpdir_does_not_exist")
+        wrapped_bad_tmp = _wrap_guest_timeout("sleep 8", 1.0)
+        t2 = time.monotonic()
+        proc_bad_tmp = subprocess.run(
+            _bash_compat32_argv("-c", wrapped_bad_tmp),
+            capture_output=True,
+            text=True,
+            env=env_bad_tmp,
+            timeout=15,
+            check=False,
+        )
+        elapsed_bad_tmp = time.monotonic() - t2
+        assert proc_bad_tmp.returncode == 124
+        assert elapsed_bad_tmp < 5.0
+
+    def test_iphone_duo_displays_posture_screenshot_fallback_all_and_open_ui(
+        self, tmp_path: Path
+    ) -> None:
+        ssh = MagicMock(spec=GuestSshClient)
+        bridge = IphoneBridge(ssh)
+        valid_png = _minimal_valid_png()
+
+        # 1. list_displays & set_display_power (resolving 'inner' -> screen_id '3')
+        ssh.run.side_effect = [
+            _completed(self.SAMPLE_DUO_ENUMERATE),
+            _completed(self.SAMPLE_DUO_ENUMERATE),
+            _completed(""),
+        ]
+        displays = bridge.list_displays(SAMPLE_UDID)
+        assert len(displays) == 5
+        assert ssh.run.call_args_list[0].kwargs["retry_on_stale_mux"] is True
+
+        msg = bridge.set_display_power(SAMPLE_UDID, "inner", True)
+        assert "3" in msg and "on" in msg
+        power_cmd = ssh.run.call_args_list[2].args[0]
+        assert f"xcrun simctl io {SAMPLE_UDID} screenConfig --display=3 power on" in power_cmd
+
+        with pytest.raises(IphoneBridgeError, match="power must be a boolean"):
+            bridge.set_display_power(SAMPLE_UDID, "1", "on")  # type: ignore[arg-type]
+
+        # 2. set_posture ('unfolded' turns inner ON before cover OFF!)
+        ssh.reset_mock()
+        ssh.run.side_effect = [
+            _completed(self.SAMPLE_DUO_ENUMERATE),
+            _completed(""),
+            _completed(""),
+        ]
+        posture_msg = bridge.set_posture(SAMPLE_UDID, "unfolded")
+        assert "unfolded" in posture_msg
+        assert "screenConfig --display=3 power on" in ssh.run.call_args_list[1].args[0]
+        assert "screenConfig --display=1 power off" in ssh.run.call_args_list[2].args[0]
+
+        # set_posture rejects invalid posture and single-display simulators.
+        with pytest.raises(IphoneBridgeError, match="Invalid posture"):
+            bridge.set_posture(SAMPLE_UDID, "half")
+        ssh.reset_mock(side_effect=True)
+        ssh.run.return_value = _completed(
+            "Connected Screens:\n(1) LCD:\n    Screen ID: 1\n    Screen Type: Integrated\n"
+        )
+        with pytest.raises(IphoneBridgeError, match="does not expose both 'cover' and 'inner'"):
+            bridge.set_posture(SAMPLE_UDID, "folded")
+
+        # 3. screenshot multi-display ambiguity fallback retries with cover display ('1').
+        ssh.reset_mock()
+        shot_calls: list[str] = []
+
+        def fake_stream(cmd: str, dest: Path, *, max_bytes: int, timeout: float) -> int:
+            shot_calls.append(cmd)
+            if len(shot_calls) == 1:
+                raise SshError(
+                    "SSH command failed (exit 22): Cannot choose between 2 displays. "
+                    "Specify one with --display"
+                )
+            dest.write_bytes(valid_png)
+            return len(valid_png)
+
+        ssh.run_stdout_to_file.side_effect = fake_stream
+        ssh.run.side_effect = [
+            _completed(""),  # remote rm cleanup after first failure
+            _completed(self.SAMPLE_DUO_ENUMERATE),  # list_displays fallback
+        ]
+        out_fallback = tmp_path / "duo-auto.png"
+        saved_fb = bridge.screenshot(SAMPLE_UDID, out_fallback, timeout=25.0)
+        assert saved_fb == out_fallback.resolve()
+        assert len(shot_calls) == 2
+        assert "--display=" not in shot_calls[0]
+        assert "--display=1 " in shot_calls[1]
+        assert ssh.run_stdout_to_file.call_args.kwargs["timeout"] == 25.0
+
+        # Explicit display does NOT fallback on error.
+        ssh.reset_mock(side_effect=True)
+        ssh.run_stdout_to_file.side_effect = SshError(
+            "Cannot choose between 2 displays. Specify one with --display"
+        )
+        ssh.run.return_value = _completed("")
+        with pytest.raises(SshError, match="Cannot choose between"):
+            bridge.screenshot(SAMPLE_UDID, tmp_path / "explicit.png", display="3")
+
+        # 4. screenshot_all captures every Integrated display atomically.
+        ssh.reset_mock(side_effect=True)
+        ssh.run.return_value = _completed(self.SAMPLE_DUO_ENUMERATE)
+        all_cmds: list[str] = []
+
+        def fake_stream_ok(cmd: str, dest: Path, *, max_bytes: int, timeout: float) -> int:
+            all_cmds.append(cmd)
+            dest.write_bytes(valid_png)
+            return len(valid_png)
+
+        ssh.run_stdout_to_file.side_effect = fake_stream_ok
+        captures = bridge.screenshot_all(SAMPLE_UDID, tmp_path / "duo.png", timeout=30.0)
+        assert len(captures) == 2
+        assert captures[0][0].role == "cover"
+        assert captures[0][1] == (tmp_path / "duo-cover.png").resolve()
+        assert captures[1][0].role == "inner"
+        assert captures[1][1] == (tmp_path / "duo-inner.png").resolve()
+        assert "--display=1 " in all_cmds[0]
+        assert "--display=3 " in all_cmds[1]
+
+        # screenshot_all rejects directory output path.
+        with pytest.raises(IphoneBridgeError, match="not a directory"):
+            bridge.screenshot_all(SAMPLE_UDID, tmp_path)
+
+        # screenshot_all is atomic: 2nd display failure leaves 1st display path absent/untouched
+        # and cleans up all staged sibling temp files.
+        atomic_dir = tmp_path / "atomic_shots"
+        atomic_dir.mkdir()
+        existing_cover = atomic_dir / "keep-cover.png"
+        existing_cover.write_bytes(b"ORIGINAL-COVER-BYTES")
+        ssh.reset_mock(side_effect=True)
+        ssh.run.return_value = _completed(self.SAMPLE_DUO_ENUMERATE)
+        fail2_calls = 0
+
+        def fake_stream_fail_second(cmd: str, dest: Path, *, max_bytes: int, timeout: float) -> int:
+            nonlocal fail2_calls
+            fail2_calls += 1
+            if fail2_calls == 1:
+                dest.write_bytes(valid_png)
+                return len(valid_png)
+            raise SshError("2nd display boom")
+
+        ssh.run_stdout_to_file.side_effect = fake_stream_fail_second
+        with pytest.raises(SshError, match="2nd display boom"):
+            bridge.screenshot_all(SAMPLE_UDID, atomic_dir / "keep.png", timeout=30.0)
+        assert existing_cover.read_bytes() == b"ORIGINAL-COVER-BYTES"
+        assert not (atomic_dir / "keep-inner.png").exists()
+        assert list(atomic_dir.glob(".simbox-shot-*")) == []
+
+        # Also when 1st target did not exist, 2nd display failure leaves 1st target absent.
+        fail2_calls = 0
+        with pytest.raises(SshError, match="2nd display boom"):
+            bridge.screenshot_all(SAMPLE_UDID, atomic_dir / "fresh.png", timeout=30.0)
+        assert not (atomic_dir / "fresh-cover.png").exists()
+        assert not (atomic_dir / "fresh-inner.png").exists()
+        assert list(atomic_dir.glob(".simbox-shot-*")) == []
+
+        # screenshot_all rejects pre-existing symlink at <stem>-cover.png.
+        sym_dir = tmp_path / "sym_shots"
+        sym_dir.mkdir()
+        victim = tmp_path / "victim.png"
+        victim.write_bytes(b"DO-NOT-OVERWRITE")
+        (sym_dir / "shot-cover.png").symlink_to(victim)
+        ssh.reset_mock(side_effect=True)
+        ssh.run.return_value = _completed(self.SAMPLE_DUO_ENUMERATE)
+        with pytest.raises(IphoneBridgeError, match="symlink"):
+            bridge.screenshot_all(SAMPLE_UDID, sym_dir / "shot.png", timeout=30.0)
+        ssh.run_stdout_to_file.assert_not_called()
+        assert victim.read_bytes() == b"DO-NOT-OVERWRITE"
+
+        # screenshot_all rejects pre-existing directory at <stem>-cover.png.
+        dir_target = tmp_path / "dir_shots"
+        dir_target.mkdir()
+        (dir_target / "shot-cover.png").mkdir()
+        with pytest.raises(IphoneBridgeError, match="not a directory"):
+            bridge.screenshot_all(SAMPLE_UDID, dir_target / "shot.png", timeout=30.0)
+        ssh.run_stdout_to_file.assert_not_called()
+
+        # screenshot_all rejects >255-byte derived filename upfront.
+        long_stem = "a" * 250
+        with pytest.raises(IphoneBridgeError, match="exceeds 255 bytes"):
+            bridge.screenshot_all(SAMPLE_UDID, tmp_path / f"{long_stem}.png", timeout=30.0)
+        ssh.run_stdout_to_file.assert_not_called()
+
+        # 5. open_ui checks xcode-select DeviceHub.app ahead of hardcoded path,
+        # falls back to launchctl asuser, and propagates failure when both fail.
+        ssh.reset_mock(side_effect=True)
+        ssh.run.return_value = _completed(
+            "Opened /Applications/Xcode.app/Contents/Applications/DeviceHub.app\n"
+        )
+        ui_msg = bridge.open_ui(SAMPLE_UDID)
+        assert "DeviceHub.app" in ui_msg
+        ui_cmd = ssh.run.call_args.args[0]
+        assert ui_cmd.index("DeviceHub.app") < ui_cmd.index("Simulator.app")
+        assert ui_cmd.index("$XDP/../Applications/DeviceHub.app") < ui_cmd.index(
+            "/Applications/Xcode.app/Contents/Applications/DeviceHub.app"
+        )
+        assert ui_cmd.index("$XDP/../Applications/Simulator.app") < ui_cmd.index(
+            "/Applications/Xcode.app/Contents/Applications/Simulator.app"
+        )
+        assert "launchctl asuser" in ui_cmd
+        assert f"-CurrentDeviceUDID {SAMPLE_UDID}" in ui_cmd
+
+        # Execute the exact open_ui guest shell command when BOTH open and launchctl fail:
+        # must exit non-zero and NOT print "Opened ...".
+        ui_bin = tmp_path / "ui_fail_bin"
+        ui_bin.mkdir()
+        fake_xcode = tmp_path / "FakeXcode.app" / "Contents"
+        (fake_xcode / "Applications" / "DeviceHub.app").mkdir(parents=True)
+        (fake_xcode / "Developer").mkdir(parents=True)
+        (ui_bin / "xcode-select").write_text(
+            f"#!/bin/sh\nprintf '%s\\n' {shlex.quote(str(fake_xcode / 'Developer'))}\n",
+            encoding="utf-8",
+        )
+        (ui_bin / "xcode-select").chmod(0o755)
+        (ui_bin / "open").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        (ui_bin / "open").chmod(0o755)
+        (ui_bin / "launchctl").write_text("#!/bin/sh\nexit 42\n", encoding="utf-8")
+        (ui_bin / "launchctl").chmod(0o755)
+        ui_fail_proc = subprocess.run(
+            _bash_compat32_argv("-c", ui_cmd),
+            capture_output=True,
+            text=True,
+            env=_controlled_bash_env(ui_bin),
+            timeout=10,
+            check=False,
+        )
+        assert ui_fail_proc.returncode == 42
+        assert "Opened" not in ui_fail_proc.stdout
+
+        # And when SSH surfaces that non-zero exit as SshError, open_ui() propagates it.
+        ssh.reset_mock(side_effect=True)
+        ssh.run.side_effect = SshError("SSH command failed (exit 42)")
+        with pytest.raises(SshError, match="exit 42"):
+            bridge.open_ui(SAMPLE_UDID)
+
+    def test_debloat_script_wave4_timeout_macos27_daemons_and_conditional_audiomxd(
+        self, tmp_path: Path
+    ) -> None:
+        resource = importlib.resources.files("simbox.guest").joinpath("debloat-macos.sh")
+        with importlib.resources.as_file(resource) as script_path:
+            script_text = script_path.read_text(encoding="utf-8")
+
+        def _make_stub_env(
+            case_name: str,
+            *,
+            xcrun_body: str,
+            sp_body: str | None,
+            timeout_secs: str = "1",
+        ) -> tuple[dict[str, str], Path]:
+            bin_dir = tmp_path / f"bin_{case_name}"
+            bin_dir.mkdir(parents=True)
+            call_log = tmp_path / f"calls_{case_name}.log"
+            call_log.write_text("", encoding="utf-8")
+
+            for tool in ("mdutil", "defaults", "pmset", "sysctl", "launchctl", "sudo"):
+                stub = bin_dir / tool
+                if tool == "sudo":
+                    stub.write_text(
+                        f'#!/bin/sh\nif [ "$1" = "-n" ]; then shift; fi\n'
+                        f'if [ "$1" = "true" ]; then exit 0; fi\n'
+                        f'echo "sudo $*" >> {shlex.quote(str(call_log))}\n'
+                        f'exec "$@"\n',
+                        encoding="utf-8",
+                    )
+                elif tool == "sysctl":
+                    stub.write_text("#!/bin/sh\necho 4\n", encoding="utf-8")
+                else:
+                    stub.write_text(
+                        f'#!/bin/sh\necho "{tool} $*" >> {shlex.quote(str(call_log))}\nexit 0\n',
+                        encoding="utf-8",
+                    )
+                stub.chmod(0o755)
+
+            xcrun_stub = bin_dir / "xcrun"
+            xcrun_stub.write_text(xcrun_body, encoding="utf-8")
+            xcrun_stub.chmod(0o755)
+
+            if sp_body is not None:
+                sp_stub = bin_dir / "system_profiler"
+                sp_stub.write_text(sp_body, encoding="utf-8")
+                sp_stub.chmod(0o755)
+
+            env = _controlled_bash_env(bin_dir)
+            env["SIMBOX_SIMCTL_TIMEOUT_SECS"] = timeout_secs
+            env["SIMBOX_SSHD_ETC_DIR"] = str(tmp_path / f"etc_ssh_{case_name}")
+            env["SIMBOX_GUEST_STATE_DIR"] = str(tmp_path / f"state_{case_name}")
+            return env, call_log
+
+        # Case 1: Hung `xcrun simctl list devices booted` times out cleanly (never hangs)
+        # AND headless VM (zero audio devices) disables audiomxd + new macOS 27 daemons.
+        env_headless, log_headless = _make_stub_env(
+            "headless_timeout",
+            xcrun_body="#!/bin/sh\nsleep 30\n",
+            sp_body="#!/bin/sh\nprintf 'Audio:\\n\\n    Devices:\\n'\nexit 0\n",
+            timeout_secs="1",
+        )
+        proc1 = subprocess.run(
+            _bash_compat32_argv("-s", "--"),
+            input=script_text,
+            capture_output=True,
+            text=True,
+            env=env_headless,
+            timeout=15,
+            check=False,
+        )
+        assert proc1.returncode == 0, proc1.stderr
+        assert "sim:daemons (simctl list devices booted timed out)" in proc1.stdout
+        calls1 = log_headless.read_text(encoding="utf-8")
+        for svc in (
+            "com.apple.spotlightknowledged",
+            "com.apple.visualintelligenced",
+            "com.apple.tipsd",
+            "com.apple.adprivacyd",
+        ):
+            assert "launchctl disable gui/" in calls1 and svc in calls1
+        assert "launchctl disable system/com.apple.audiomxd" in calls1
+        assert "  + macos:disable:com.apple.audiomxd" in proc1.stdout
+
+        # Case 2: Audio hardware present -> audiomxd MUST stay 100% untouched!
+        env_audio, log_audio = _make_stub_env(
+            "audio_present",
+            xcrun_body="#!/bin/sh\nexit 0\n",
+            sp_body=(
+                "#!/bin/sh\n"
+                "printf 'Audio:\\n    Devices:\\n        Apple Virtual Sound Device:\\n"
+                "            Output Channels: 2\\n            Transport: Virtual\\n'\n"
+                "exit 0\n"
+            ),
+            timeout_secs="1",
+        )
+        proc2 = subprocess.run(
+            _bash_compat32_argv("-s", "--", "--no-sim-tune"),
+            input=script_text,
+            capture_output=True,
+            text=True,
+            env=env_audio,
+            timeout=15,
+            check=False,
+        )
+        assert proc2.returncode == 0, proc2.stderr
+        assert "com.apple.audiomxd" not in log_audio.read_text(encoding="utf-8")
+        assert "audiomxd" not in proc2.stdout
+
+        # Case 3: system_profiler fails -> fail closed, audiomxd untouched!
+        env_sp_fail, log_sp_fail = _make_stub_env(
+            "sp_fail",
+            xcrun_body="#!/bin/sh\nexit 0\n",
+            sp_body="#!/bin/sh\nexit 1\n",
+            timeout_secs="1",
+        )
+        proc3 = subprocess.run(
+            _bash_compat32_argv("-s", "--", "--no-sim-tune"),
+            input=script_text,
+            capture_output=True,
+            text=True,
+            env=env_sp_fail,
+            timeout=15,
+            check=False,
+        )
+        assert proc3.returncode == 0, proc3.stderr
+        assert "com.apple.audiomxd" not in log_sp_fail.read_text(encoding="utf-8")
+
+        # Case 3b: Non-English localized system_profiler output -> fail closed, audiomxd untouched!
+        env_sp_l10n, log_sp_l10n = _make_stub_env(
+            "sp_l10n",
+            xcrun_body="#!/bin/sh\nexit 0\n",
+            sp_body="#!/bin/sh\nprintf 'Audio:\\n\\n    Geräte:\\n'\nexit 0\n",
+            timeout_secs="1",
+        )
+        proc3b = subprocess.run(
+            _bash_compat32_argv("-s", "--", "--no-sim-tune"),
+            input=script_text,
+            capture_output=True,
+            text=True,
+            env=env_sp_l10n,
+            timeout=15,
+            check=False,
+        )
+        assert proc3b.returncode == 0, proc3b.stderr
+        assert "com.apple.audiomxd" not in log_sp_l10n.read_text(encoding="utf-8")
+
+        # Case 3c: Minimal audio device entry without English fields -> fail closed!
+        env_sp_min, log_sp_min = _make_stub_env(
+            "sp_minimal_dev",
+            xcrun_body="#!/bin/sh\nexit 0\n",
+            sp_body=(
+                "#!/bin/sh\n"
+                "printf 'Audio:\\n\\n    Devices:\\n\\n        VirtIO Sound:\\n'\n"
+                "exit 0\n"
+            ),
+            timeout_secs="1",
+        )
+        proc3c = subprocess.run(
+            _bash_compat32_argv("-s", "--", "--no-sim-tune"),
+            input=script_text,
+            capture_output=True,
+            text=True,
+            env=env_sp_min,
+            timeout=15,
+            check=False,
+        )
+        assert proc3c.returncode == 0, proc3c.stderr
+        assert "com.apple.audiomxd" not in log_sp_min.read_text(encoding="utf-8")
+
+        # Case 3d: Warning/extra line alongside Audio:/Devices: -> fail closed!
+        env_sp_warn, log_sp_warn = _make_stub_env(
+            "sp_warn",
+            xcrun_body="#!/bin/sh\nexit 0\n",
+            sp_body=(
+                "#!/bin/sh\n"
+                "printf 'Warning: audio service busy\\nAudio:\\n\\n    Devices:\\n'\n"
+                "exit 0\n"
+            ),
+            timeout_secs="1",
+        )
+        proc3d = subprocess.run(
+            _bash_compat32_argv("-s", "--", "--no-sim-tune"),
+            input=script_text,
+            capture_output=True,
+            text=True,
+            env=env_sp_warn,
+            timeout=15,
+            check=False,
+        )
+        assert proc3d.returncode == 0, proc3d.stderr
+        assert "com.apple.audiomxd" not in log_sp_warn.read_text(encoding="utf-8")
+
+        # Case 4: Hung `xcrun simctl spawn` on one daemon reports `(timed out)` cleanly.
+        env_spawn_to, _ = _make_stub_env(
+            "spawn_timeout",
+            xcrun_body=(
+                "#!/bin/sh\n"
+                'if [ "$2" = "spawn" ] && [ "$6" = "user/foreground/com.apple.mediaanalysisd" ]; '
+                "then sleep 30; fi\nexit 0\n"
+            ),
+            sp_body=None,
+            timeout_secs="1",
+        )
+        proc4 = subprocess.run(
+            _bash_compat32_argv("-s", "--", "--sim-udid", SAMPLE_UDID),
+            input=script_text,
+            capture_output=True,
+            text=True,
+            env=env_spawn_to,
+            timeout=20,
+            check=False,
+        )
+        assert proc4.returncode == 0, proc4.stderr
+        assert f"sim:{SAMPLE_UDID}:com.apple.mediaanalysisd (timed out)" in proc4.stdout
+        assert f"sim:{SAMPLE_UDID}:com.apple.photoanalysisd" in proc4.stdout
+
+        # Case 5: Multi-level grandchild `sh -c "sh -c 'sleep 8; echo leaked'"` under
+        # debloat-macos.sh run_with_timeout + bad TMPDIR returns 124 in ~1-3s (NOT 8s!).
+        env_nested, _ = _make_stub_env(
+            "nested_grandchild",
+            xcrun_body="#!/bin/sh\nsh -c 'sh -c \"sleep 8; echo leaked\"'\n",
+            sp_body=None,
+            timeout_secs="1",
+        )
+        env_nested["TMPDIR"] = str(tmp_path / "nonexistent_debloat_tmpdir")
+        t_nested = time.monotonic()
+        proc5 = subprocess.run(
+            _bash_compat32_argv("-s", "--"),
+            input=script_text,
+            capture_output=True,
+            text=True,
+            env=env_nested,
+            timeout=15,
+            check=False,
+        )
+        elapsed_debloat_nested = time.monotonic() - t_nested
+        assert proc5.returncode == 0, proc5.stderr
+        assert "sim:daemons (simctl list devices booted timed out)" in proc5.stdout
+        assert "leaked" not in proc5.stdout
+        assert elapsed_debloat_nested < 5.0, (
+            f"debloat-macos.sh nested grandchild hung for {elapsed_debloat_nested:.2f}s"
+        )
+
+        # Case 6: SIGTERM during debloat-macos.sh `xcrun simctl list` exits promptly and
+        # leaks ZERO `.simbox-to.*` temp files!
+        sig_tmpdir = tmp_path / "sig_tmpdir"
+        sig_tmpdir.mkdir()
+        ready_file = tmp_path / "simctl_ready"
+        q_ready = shlex.quote(str(ready_file))
+        q_ready_tmp = shlex.quote(f"{ready_file}.tmp")
+        env_sig, _ = _make_stub_env(
+            "sigterm_cleanup",
+            xcrun_body=(
+                f"#!/bin/sh\n"
+                f"printf 'ready\\n' > {q_ready_tmp} && mv {q_ready_tmp} {q_ready}\n"
+                f"sleep 30\n"
+            ),
+            sp_body=None,
+            timeout_secs="30",
+        )
+        env_sig["TMPDIR"] = str(sig_tmpdir)
+        proc_sig = subprocess.Popen(
+            _bash_compat32_argv("-s", "--"),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env_sig,
+        )
+        try:
+            assert proc_sig.stdin is not None
+            proc_sig.stdin.write(script_text)
+            proc_sig.stdin.close()
+            deadline_ready = time.monotonic() + 10.0
+            while not ready_file.exists() and time.monotonic() < deadline_ready:
+                assert proc_sig.poll() is None, "debloat script exited before simctl ready"
+                time.sleep(0.05)
+            assert ready_file.exists(), "xcrun stub never signaled readiness"
+            t_sig = time.monotonic()
+            proc_sig.send_signal(signal.SIGTERM)
+            _out_sig, _err_sig = proc_sig.communicate(timeout=10)
+            elapsed_sig = time.monotonic() - t_sig
+            assert proc_sig.returncode in (143, -signal.SIGTERM)
+            assert elapsed_sig < 5.0, f"SIGTERM cleanup took {elapsed_sig:.2f}s"
+            assert list(sig_tmpdir.glob(".simbox-to.*")) == []
+        finally:
+            if proc_sig.poll() is None:
+                proc_sig.kill()
+                proc_sig.wait(timeout=5)
+
+    def test_wave4_round2_indented_enumerate_redos_and_expanduser_error_translation(
+        self, tmp_path: Path
+    ) -> None:
+        from simbox.iphone import (
+            _AMBIGUITY_DISPLAY_LIST_RE,
+            _SCREEN_HEADER_RE,
+            _SCREEN_KV_RE,
+            parse_simctl_io_displays,
+        )
+
+        # 1. Exact real-world Xcode 27.2 indented `simctl io <duo> enumerate` output
+        #    (Connected Screens: and (1) LCD: indented under DisplayAdapter port, followed by Port:)
+        live_indented = """Port:
+    UUID: 7F77F3E9-3A94-4E09-9DAF-BCCA2F074F84
+    Class: DisplayAdapter
+    Port Identifier: com.apple.framebuffer.server
+    Power state: On
+    Creatable Screen Properties:
+    Connected Screens:
+    (1) LCD:
+        Screen ID: 1
+        Name: LCD
+        Unique ID: 768F4CAA-6A88-4016-9D58-0E175AAFB4BE
+        Device Name: primary
+        Seed: 1
+        Screen Type: Integrated
+        Pixel Size: {1398, 2034}
+        Preferred UI Scale: 3
+        Colorspace: DCI-P3
+    (2) TVOut:
+        Screen ID: 2
+        Name: TVOut
+        Device Name: external-0
+        Screen Type: TVOut
+        Pixel Size: {720, 480}
+        Preferred UI Scale: 1
+        Colorspace: sRGB
+    (3) LCD-1:
+        Screen ID: 3
+        Name: LCD-1
+        Unique ID: E7B67C20-0B27-4507-8572-B4D74D879272
+        Device Name: primary-1
+        Seed: 3
+        Screen Type: Integrated
+        Pixel Size: {2007, 2853}
+        Preferred UI Scale: 3
+        Colorspace: sRGB
+
+Port:
+    UUID: EB01D354-A913-4025-A782-4CA730E171CB
+    Class: Accelerator
+    Port Identifier: com.apple.accelerator.metal
+    Power state: On
+"""
+        parsed_live = parse_simctl_io_displays(live_indented)
+        assert len(parsed_live) == 3
+        assert parsed_live[0].screen_id == "1"
+        assert parsed_live[0].role == "cover"
+        assert (parsed_live[0].width, parsed_live[0].height) == (1398, 2034)
+        assert parsed_live[1].screen_type == "TVOut"
+        assert parsed_live[1].role is None
+        assert parsed_live[2].screen_id == "3"
+        assert parsed_live[2].role == "inner"
+        assert (parsed_live[2].width, parsed_live[2].height) == (2007, 2853)
+
+        # 2. Quadratic ReDoS immunity on 256 KiB space runs without ':'
+        spaces_256k = " " * (256 * 1024)
+        t0 = time.monotonic()
+        assert _SCREEN_HEADER_RE.match("(1)" + spaces_256k) is None
+        assert _SCREEN_KV_RE.match(spaces_256k) is None
+        assert _AMBIGUITY_DISPLAY_LIST_RE.search("displays:" + spaces_256k) is None
+        assert (
+            parse_simctl_io_displays(
+                "    Connected Screens:\n    (1)" + spaces_256k + "\n    " + spaces_256k + "\n"
+            )
+            == []
+        )
+        assert (time.monotonic() - t0) < 0.2
+
+        # 3. RuntimeError from Path.expanduser() on ~nonexistent_user translates
+        #    to IphoneBridgeError.
+        bridge = IphoneBridge(GuestSshClient(SshConfig(port=2222, user="simbox")))
+        bad_user_path = Path("~simbox_nonexistent_user_xyz_999999/shot.png")
+        with pytest.raises(IphoneBridgeError, match="Failed to prepare screenshot output"):
+            bridge.screenshot("booted", bad_user_path)
+        with pytest.raises(IphoneBridgeError, match="Failed to resolve screenshot output"):
+            bridge.screenshot_all("booted", bad_user_path)

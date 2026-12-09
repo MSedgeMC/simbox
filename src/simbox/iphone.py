@@ -14,7 +14,6 @@ import selectors
 import shlex
 import stat
 import subprocess
-import tarfile
 import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
@@ -38,10 +37,23 @@ _UUID_RE = re.compile(
 )
 _BUNDLE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,254}\Z")
 _URL_SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.-]*://[^\s\x00-\x1f\x7f]+\Z")
+_DISPLAY_SELECTOR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+_SCREEN_HEADER_RE = re.compile(r"^\(([0-9]+)\)[ \t]+([^\s:][^:\r\n]*?):[ \t]*\Z")
+_SCREEN_KV_RE = re.compile(r"^[ \t]+([^\s:][^:\r\n]*):[ \t]*(.*)\Z")
+_PIXEL_SIZE_RE = re.compile(r"^\{\s*([0-9]+)\s*,\s*([0-9]+)\s*\}\Z")
+_AMBIGUITY_DISPLAY_LIST_RE = re.compile(
+    r"displays?[ \t]*(?:\(([^)\r\n]+)\)|:[ \t]*([^\s\r\n.][^\r\n.]*))",
+    re.IGNORECASE,
+)
 
 _CONTROL_SOCKET_PATH_LIMIT = 86
 _MAX_GUEST_SCRIPT_BYTES = 4 * 1024 * 1024  # 4 MiB
 _SIMCTL_LIST_TIMEOUT = 90.0  # Cold-boot simdiskimaged runtime mount can take ~35-45s
+_GUEST_TIMEOUT_GRACE_SECONDS = 10.0
+_MAX_GUEST_TIMEOUT_SECS = 86400 * 30
+_VALID_POSTURES: frozenset[str] = frozenset({"folded", "unfolded", "both"})
+_DEVICE_HUB_APP_PATH = "/Applications/Xcode.app/Contents/Applications/DeviceHub.app"
+_SIMULATOR_APP_PATH = "/Applications/Xcode.app/Contents/Applications/Simulator.app"
 _CONTROL_SOCKET_ERROR_MARKERS: tuple[str, ...] = (
     "control socket connect",
     "mux_client_hello_exchange",
@@ -694,6 +706,143 @@ def validate_open_url(url: str) -> str:
             hint="Expected a valid URL with scheme (e.g. https://..., exp://..., myapp://...).",
         )
     return url
+
+
+def validate_display_selector(display: str) -> str:
+    """Validate a simulator display selector (ID, UUID, 'cover'/'inner', or display name)."""
+    if (
+        not isinstance(display, str)
+        or not display
+        or display.startswith("-")
+        or ".." in display
+        or _has_control_chars(display)
+        or not _DISPLAY_SELECTOR_RE.match(display)
+    ):
+        raise IphoneBridgeError(
+            f"Invalid display selector {display!r}",
+            hint=(
+                "Expected a display ID, UUID, role ('cover'/'inner'), "
+                "'internal', 'external', or display name without whitespace or shell characters."
+            ),
+        )
+    return display
+
+
+def _wrap_guest_timeout(cmd: str, timeout_seconds: float) -> str:
+    """Wrap a guest command in a Bash 3.2-safe watchdog with HUP/INT/TERM cleanup (exit 124)."""
+    if not isinstance(cmd, str) or not cmd or "\x00" in cmd:
+        raise IphoneBridgeError("Guest command must be a non-empty string without NUL bytes")
+    clean_timeout = _validate_timeout_float(timeout_seconds, "timeout")
+    secs = min(_MAX_GUEST_TIMEOUT_SECS, max(1, math.ceil(clean_timeout)))
+    script = (
+        '_sbx_pid=""; _sbx_wd=""; _sbx_tree=""; '
+        '_sbx_flag="$(mktemp "${TMPDIR:-/tmp}/.simbox-to.XXXXXX" 2>/dev/null '
+        '|| mktemp "/tmp/.simbox-to.XXXXXX" 2>/dev/null || true)"; '
+        "_sbx_collect_tree() { "
+        'local _p="$1" _c=""; '
+        "if command -v pgrep >/dev/null 2>&1; then "
+        'for _c in $(pgrep -P "$_p" 2>/dev/null || true); do '
+        '_sbx_collect_tree "$_c"; '
+        "done; "
+        "fi; "
+        '_sbx_tree="$_sbx_tree $_p"; '
+        "}; "
+        "_sbx_any_alive() { "
+        'local _p=""; '
+        'for _p in "$@"; do '
+        'if kill -0 "$_p" 2>/dev/null; then return 0; fi; '
+        "done; "
+        "return 1; "
+        "}; "
+        "_sbx_kill_tree() { "
+        'local _p="$1" _sig="$2" _c=""; '
+        "if command -v pgrep >/dev/null 2>&1; then "
+        'for _c in $(pgrep -P "$_p" 2>/dev/null || true); do '
+        '_sbx_kill_tree "$_c" "$_sig"; '
+        "done; "
+        "elif command -v pkill >/dev/null 2>&1; then "
+        'pkill "-$_sig" -P "$_p" 2>/dev/null || true; '
+        "fi; "
+        'kill "-$_sig" "$_p" 2>/dev/null || true; '
+        "}; "
+        "_sbx_cleanup() { "
+        'if [ -n "$_sbx_wd" ]; then '
+        '_sbx_kill_tree "$_sbx_wd" TERM; '
+        'wait "$_sbx_wd" 2>/dev/null || true; '
+        '_sbx_wd=""; '
+        "fi; "
+        'if [ -n "$_sbx_pid" ]; then '
+        'if kill -0 "$_sbx_pid" 2>/dev/null; then '
+        '_sbx_tree=""; _sbx_collect_tree "$_sbx_pid"; '
+        '_sbx_kill_tree "$_sbx_pid" TERM; '
+        'if kill -0 "$_sbx_pid" 2>/dev/null || _sbx_any_alive $_sbx_tree; then '
+        "sleep 1 || true; "
+        "fi; "
+        'if kill -0 "$_sbx_pid" 2>/dev/null || _sbx_any_alive $_sbx_tree; then '
+        '_sbx_kill_tree "$_sbx_pid" KILL; '
+        'for _k in $_sbx_tree; do kill -KILL "$_k" 2>/dev/null || true; done; '
+        "fi; "
+        "fi; "
+        'wait "$_sbx_pid" 2>/dev/null || true; '
+        '_sbx_pid=""; '
+        "fi; "
+        'if [ -n "$_sbx_flag" ]; then rm -f -- "$_sbx_flag" 2>/dev/null || true; _sbx_flag=""; fi; '
+        "}; "
+        "trap '_sbx_cleanup; exit 129' HUP; "
+        "trap '_sbx_cleanup; exit 130' INT; "
+        "trap '_sbx_cleanup; exit 143' TERM; "
+        f"( {cmd} ) & "
+        "_sbx_pid=$!; "
+        "( "
+        '_sbx_slp=""; '
+        'trap \'if [ -n "$_sbx_slp" ]; then kill "$_sbx_slp" 2>/dev/null || true; fi; exit 0\' '
+        "TERM INT HUP; "
+        "_sbx_i=0; "
+        f'while [ "$_sbx_i" -lt {secs} ]; do '
+        'kill -0 "$_sbx_pid" 2>/dev/null || exit 0; '
+        'sleep 1 </dev/null >/dev/null 2>&1 & _sbx_slp=$!; wait "$_sbx_slp" 2>/dev/null || true; '
+        '_sbx_slp=""; '
+        "_sbx_i=$((_sbx_i + 1)); "
+        "done; "
+        'if kill -0 "$_sbx_pid" 2>/dev/null; then '
+        'if [ -n "$_sbx_flag" ]; then printf \'1\\n\' > "$_sbx_flag" 2>/dev/null || true; fi; '
+        '_sbx_tree=""; _sbx_collect_tree "$_sbx_pid"; '
+        '_sbx_kill_tree "$_sbx_pid" TERM; '
+        'if kill -0 "$_sbx_pid" 2>/dev/null || _sbx_any_alive $_sbx_tree; then '
+        'sleep 1 </dev/null >/dev/null 2>&1 & _sbx_slp=$!; wait "$_sbx_slp" 2>/dev/null || true; '
+        '_sbx_slp=""; '
+        "fi; "
+        'if kill -0 "$_sbx_pid" 2>/dev/null || _sbx_any_alive $_sbx_tree; then '
+        'sleep 1 </dev/null >/dev/null 2>&1 & _sbx_slp=$!; wait "$_sbx_slp" 2>/dev/null || true; '
+        '_sbx_slp=""; '
+        "fi; "
+        'if kill -0 "$_sbx_pid" 2>/dev/null || _sbx_any_alive $_sbx_tree; then '
+        '_sbx_kill_tree "$_sbx_pid" KILL; '
+        'for _k in $_sbx_tree; do kill -KILL "$_k" 2>/dev/null || true; done; '
+        "fi; "
+        "fi "
+        ") </dev/null >/dev/null 2>&1 & "
+        "_sbx_wd=$!; "
+        "_sbx_rc=0; "
+        'wait "$_sbx_pid" || _sbx_rc=$?; '
+        '_sbx_pid=""; '
+        'if [ -n "$_sbx_flag" ] && [ -s "$_sbx_flag" ]; then '
+        'wait "$_sbx_wd" 2>/dev/null || true; '
+        "else "
+        '_sbx_kill_tree "$_sbx_wd" TERM; '
+        'wait "$_sbx_wd" 2>/dev/null || true; '
+        "fi; "
+        '_sbx_wd=""; '
+        "_sbx_to=0; "
+        'if [ -n "$_sbx_flag" ] && [ -s "$_sbx_flag" ]; then _sbx_to=1; fi; '
+        'if [ -n "$_sbx_flag" ]; then rm -f -- "$_sbx_flag" 2>/dev/null || true; _sbx_flag=""; fi; '
+        'if [ "$_sbx_to" -eq 1 ]; then '
+        f"printf 'simbox: guest command timed out after %ds\\n' {secs} >&2; "
+        "exit 124; "
+        "fi; "
+        'exit "$_sbx_rc"'
+    )
+    return f"bash -c {shlex.quote(script)}"
 
 
 @dataclass(frozen=True)
@@ -1788,6 +1937,182 @@ class SimulatorDevice:
 
 
 @dataclass(frozen=True)
+class SimulatorDisplay:
+    """Single display reported by `xcrun simctl io <udid> enumerate`."""
+
+    screen_id: str
+    name: str
+    device_name: str
+    screen_type: str
+    width: int
+    height: int
+    scale: int | None = None
+    colorspace: str | None = None
+    unique_id: str | None = None
+    role: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "screen_id": self.screen_id,
+            "name": self.name,
+            "device_name": self.device_name,
+            "screen_type": self.screen_type,
+            "width": self.width,
+            "height": self.height,
+            "scale": self.scale,
+            "colorspace": self.colorspace,
+            "unique_id": self.unique_id,
+            "role": self.role,
+        }
+
+
+def parse_simctl_io_displays(output: str) -> list[SimulatorDisplay]:
+    """Parse `xcrun simctl io <udid> enumerate` Connected Screens output into SimulatorDisplay."""
+    if not isinstance(output, str) or not output.strip():
+        return []
+
+    lines = output.splitlines()
+    has_connected_screens_header = any(line.strip() == "Connected Screens:" for line in lines)
+
+    raw_blocks: list[tuple[str, str, dict[str, str]]] = []
+    in_screens = not has_connected_screens_header
+    section_indent: int | None = None
+    cur_header_indent: int | None = None
+    cur_id: str | None = None
+    cur_name: str | None = None
+    cur_fields: dict[str, str] = {}
+
+    def _flush() -> None:
+        nonlocal cur_id, cur_name, cur_fields
+        if cur_id is not None and cur_name is not None:
+            raw_blocks.append((cur_id, cur_name, cur_fields))
+        cur_id = None
+        cur_name = None
+        cur_fields = {}
+
+    for raw_line in lines:
+        line = raw_line.rstrip("\r\n")
+        stripped = line.strip()
+        if not stripped:
+            continue
+        indent = len(line) - len(line.lstrip(" \t"))
+
+        if not in_screens:
+            if stripped == "Connected Screens:":
+                in_screens = True
+                section_indent = indent
+            continue
+
+        if section_indent is not None and indent < section_indent:
+            _flush()
+            break
+
+        if ":" not in line:
+            continue
+
+        if cur_header_indent is None or indent <= cur_header_indent:
+            hdr = _SCREEN_HEADER_RE.match(stripped)
+            if hdr:
+                _flush()
+                cur_id = hdr.group(1)
+                cur_name = hdr.group(2).strip()
+                cur_header_indent = indent
+                continue
+            if stripped.endswith(":") and (
+                (section_indent is None and indent == 0)
+                or (section_indent is not None and indent <= section_indent)
+            ):
+                _flush()
+                break
+            continue
+
+        if cur_id is None:
+            continue
+
+        kv = _SCREEN_KV_RE.match(line)
+        if kv:
+            key = kv.group(1).strip()
+            val = kv.group(2).strip()
+            cur_fields[key] = val
+
+    _flush()
+
+    displays: list[SimulatorDisplay] = []
+    integrated_idx = 0
+    for hdr_id, hdr_name, fields in raw_blocks:
+        screen_id = fields.get("Screen ID", "").strip() or hdr_id
+        name = fields.get("Name", "").strip() or hdr_name
+        device_name = fields.get("Device Name", "").strip()
+        screen_type = fields.get("Screen Type", "").strip() or "Unknown"
+
+        width = 0
+        height = 0
+        pixel_raw = fields.get("Pixel Size", "").strip()
+        pixel_match = _PIXEL_SIZE_RE.match(pixel_raw)
+        if pixel_match:
+            width = int(pixel_match.group(1))
+            height = int(pixel_match.group(2))
+
+        scale: int | None = None
+        scale_raw = fields.get("Preferred UI Scale", "").strip()
+        if scale_raw.isascii() and scale_raw.isdigit():
+            parsed_scale = int(scale_raw)
+            if parsed_scale > 0:
+                scale = parsed_scale
+
+        colorspace = fields.get("Colorspace", "").strip() or None
+        unique_id = fields.get("Unique ID", "").strip() or None
+
+        role: str | None = None
+        if screen_type.lower() == "integrated":
+            if integrated_idx == 0:
+                role = "cover"
+            elif integrated_idx == 1:
+                role = "inner"
+            integrated_idx += 1
+
+        displays.append(
+            SimulatorDisplay(
+                screen_id=screen_id,
+                name=name,
+                device_name=device_name,
+                screen_type=screen_type,
+                width=width,
+                height=height,
+                scale=scale,
+                colorspace=colorspace,
+                unique_id=unique_id,
+                role=role,
+            )
+        )
+    return displays
+
+
+def _is_multi_display_ambiguity_error(message: str) -> bool:
+    lowered = message.lower()
+    return (
+        "cannot choose between" in lowered and "display" in lowered
+    ) or "specify one with --display" in lowered
+
+
+def _extract_display_from_ambiguity_error(message: str) -> str | None:
+    """Attempt to extract a valid first display selector from a simctl ambiguity error message."""
+    match = _AMBIGUITY_DISPLAY_LIST_RE.search(message)
+    if not match:
+        return None
+    raw_list = (match.group(1) or match.group(2) or "").strip()
+    for candidate in raw_list.split(","):
+        token = candidate.strip().strip("'\"`")
+        if not token or token.lower() in {"display", "displays", "id", "screen"}:
+            continue
+        try:
+            return validate_display_selector(token)
+        except IphoneBridgeError:
+            continue
+    return None
+
+
+@dataclass(frozen=True)
 class GuestEnvironmentInfo:
     """Summary of the macOS guest OS, Xcode toolchain, and iOS Simulator runtimes."""
 
@@ -2094,6 +2419,7 @@ def _validate_app_bundle_tree(bundle_root: Path) -> None:
 
 def _write_app_bundle_tar_stream(resolved_root: Path, fileobj: IO[bytes]) -> None:
     """Stream a validated .app directory as a tar archive rooted strictly at 'app.app/'."""
+    import tarfile
 
     def _on_walk_error(exc: OSError) -> None:
         raise IphoneBridgeError(f"Failed to read app bundle entry {exc.filename}: {exc}") from exc
@@ -2176,6 +2502,8 @@ def _write_app_bundle_tar_stream(resolved_root: Path, fileobj: IO[bytes]) -> Non
 
 def _pack_app_bundle_tar(bundle_root: Path, tar_path: Path, *, validated: bool = False) -> None:
     """Package a validated .app directory into a tar archive rooted strictly at 'app.app/'."""
+    import tarfile
+
     try:
         resolved_root = bundle_root.resolve()
     except OSError as exc:
@@ -2272,10 +2600,12 @@ class IphoneBridge:
 
     def wait_booted(self, target: str, *, timeout: float = 120.0) -> str:
         """Wait until an iOS Simulator finishes booting (SpringBoard ready)."""
+        clean_timeout = _validate_timeout_float(timeout, "timeout")
         udid = self._resolve_target(target)
+        raw_cmd = f"xcrun simctl bootstatus {shlex.quote(udid)} -b"
         proc = self.ssh.run(
-            f"xcrun simctl bootstatus {shlex.quote(udid)} -b",
-            timeout=timeout,
+            _wrap_guest_timeout(raw_cmd, clean_timeout),
+            timeout=clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
         )
         return proc.stdout.strip() or f"Simulator {udid} boot completed"
 
@@ -2357,8 +2687,16 @@ class IphoneBridge:
                 )
             raise
 
-    def launch_app(self, target: str, bundle_id: str, args: Sequence[str] = ()) -> str:
+    def launch_app(
+        self,
+        target: str,
+        bundle_id: str,
+        args: Sequence[str] = (),
+        *,
+        timeout: float = 60.0,
+    ) -> str:
         """Launch an installed app by bundle ID inside the target simulator."""
+        clean_timeout = _validate_timeout_float(timeout, "timeout")
         udid = self._resolve_target(target)
         clean_bundle = validate_bundle_id(bundle_id)
         for arg in args:
@@ -2372,40 +2710,134 @@ class IphoneBridge:
             shlex.quote(clean_bundle),
             *(shlex.quote(arg) for arg in args),
         ]
-        proc = self.ssh.run(" ".join(cmd_parts), timeout=60.0)
+        raw_cmd = " ".join(cmd_parts)
+        proc = self.ssh.run(
+            _wrap_guest_timeout(raw_cmd, clean_timeout),
+            timeout=clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
+        )
         return proc.stdout.strip()
 
-    def open_url(self, target: str, url: str) -> str:
+    def open_url(self, target: str, url: str, *, timeout: float = 60.0) -> str:
         """Open an HTTP/HTTPS/Expo/custom-scheme URL in the target simulator."""
+        clean_timeout = _validate_timeout_float(timeout, "timeout")
         udid = self._resolve_target(target)
         clean_url = validate_open_url(url)
+        raw_cmd = f"xcrun simctl openurl {shlex.quote(udid)} {shlex.quote(clean_url)}"
         proc = self.ssh.run(
-            f"xcrun simctl openurl {shlex.quote(udid)} {shlex.quote(clean_url)}",
-            timeout=60.0,
+            _wrap_guest_timeout(raw_cmd, clean_timeout),
+            timeout=clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
         )
         return proc.stdout.strip() or f"Opened {clean_url} on {udid}"
 
-    def screenshot(self, target: str, local_out_path: Path) -> Path:
-        """Capture a simulator screenshot in a bounded streaming SSH call and save atomically."""
-        raw_out = _validate_local_path_raw(
-            local_out_path, "screenshot output path", err_cls=IphoneBridgeError
-        )
+    def list_displays(self, target: str) -> list[SimulatorDisplay]:
+        """Enumerate connected screens for a simulator via `xcrun simctl io <udid> enumerate`."""
         udid = self._resolve_target(target)
-        try:
-            dest = raw_out.expanduser().resolve()
-            dest.parent.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
+        proc = self.ssh.run(
+            f"xcrun simctl io {shlex.quote(udid)} enumerate",
+            timeout=30.0,
+            retry_on_stale_mux=True,
+        )
+        return parse_simctl_io_displays(proc.stdout)
+
+    def _resolve_display_selector(
+        self,
+        udid: str,
+        display: str,
+        *,
+        displays: Sequence[SimulatorDisplay] | None = None,
+    ) -> str:
+        clean_display = validate_display_selector(display)
+        lowered = clean_display.lower()
+        if lowered == "all":
             raise IphoneBridgeError(
-                f"Failed to prepare screenshot output directory for {raw_out}: {exc}"
-            ) from exc
-        local_tmp = dest.parent / f".simbox-shot-{os.getpid()}-{secrets.token_hex(6)}.tmp"
+                "Display selector 'all' targets multiple displays; use screenshot_all() instead",
+                hint="Pass a single display ID, 'cover', 'inner', 'internal', or 'external'.",
+            )
+        if lowered in {"cover", "inner"}:
+            screen_list = list(displays) if displays is not None else self.list_displays(udid)
+            matched = next((d for d in screen_list if d.role == lowered), None)
+            if matched is None:
+                integrated = [d for d in screen_list if d.screen_type.lower() == "integrated"]
+                raise IphoneBridgeError(
+                    f"Display role {lowered!r} not found on simulator {udid} "
+                    f"(found {len(integrated)} integrated display(s))",
+                    hint="Run 'simbox iphone displays <VM> <DEVICE>' to inspect available screens.",
+                )
+            return validate_display_selector(matched.screen_id)
+        return clean_display
+
+    def set_display_power(self, target: str, display: str, power: bool) -> str:
+        """Toggle a simulator display's power state via `xcrun simctl io screenConfig`."""
+        if not isinstance(power, bool):
+            raise IphoneBridgeError(f"power must be a boolean, got {power!r}")
+        udid = self._resolve_target(target)
+        resolved_display = self._resolve_display_selector(udid, display)
+        power_arg = "on" if power else "off"
+        raw_cmd = (
+            f"xcrun simctl io {shlex.quote(udid)} screenConfig "
+            f"--display={shlex.quote(resolved_display)} power {power_arg}"
+        )
+        proc = self.ssh.run(
+            _wrap_guest_timeout(raw_cmd, 30.0),
+            timeout=30.0 + _GUEST_TIMEOUT_GRACE_SECONDS,
+        )
+        return proc.stdout.strip() or f"Set display {resolved_display} power {power_arg} on {udid}"
+
+    def set_posture(self, target: str, posture: str) -> str:
+        """Switch a foldable simulator posture ('folded', 'unfolded', or 'both')."""
+        if not isinstance(posture, str) or posture.lower() not in _VALID_POSTURES:
+            raise IphoneBridgeError(
+                f"Invalid posture {posture!r}",
+                hint="Expected posture: 'folded', 'unfolded', or 'both'.",
+            )
+        clean_posture = posture.lower()
+        udid = self._resolve_target(target)
+        displays = self.list_displays(udid)
+        cover = next((d for d in displays if d.role == "cover"), None)
+        inner = next((d for d in displays if d.role == "inner"), None)
+        if cover is None or inner is None:
+            integrated_count = sum(1 for d in displays if d.screen_type.lower() == "integrated")
+            raise IphoneBridgeError(
+                f"Simulator {udid} does not expose both 'cover' and 'inner' integrated displays "
+                f"(found {integrated_count} integrated display(s))",
+                hint=(
+                    "Posture control requires a dual-display foldable simulator (e.g. iPhone Duo)."
+                ),
+            )
+
+        cover_id = validate_display_selector(cover.screen_id)
+        inner_id = validate_display_selector(inner.screen_id)
+        if clean_posture == "folded":
+            self.set_display_power(udid, cover_id, True)
+            self.set_display_power(udid, inner_id, False)
+            return f"Set posture folded on {udid} (cover={cover_id}:on, inner={inner_id}:off)"
+        if clean_posture == "unfolded":
+            self.set_display_power(udid, inner_id, True)
+            self.set_display_power(udid, cover_id, False)
+            return f"Set posture unfolded on {udid} (cover={cover_id}:off, inner={inner_id}:on)"
+        self.set_display_power(udid, cover_id, True)
+        self.set_display_power(udid, inner_id, True)
+        return f"Set posture both on {udid} (cover={cover_id}:on, inner={inner_id}:on)"
+
+    def _capture_screenshot_to_temp(
+        self,
+        udid: str,
+        dest_dir: Path,
+        *,
+        resolved_display: str | None,
+        timeout: float,
+    ) -> Path:
+        local_tmp = dest_dir / f".simbox-shot-{os.getpid()}-{secrets.token_hex(6)}.tmp"
         remote_tmp = f"/tmp/simbox-shot-{secrets.token_hex(8)}.png"
         q_tmp = shlex.quote(remote_tmp)
         q_udid = shlex.quote(udid)
+        display_flag = (
+            f"--display={shlex.quote(resolved_display)} " if resolved_display is not None else ""
+        )
         cmd = (
             f"trap 'rm -f -- {q_tmp}' EXIT; "
             "trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; "
-            f"xcrun simctl io {q_udid} screenshot {q_tmp} >&2 && cat -- {q_tmp}"
+            f"xcrun simctl io {q_udid} screenshot {display_flag}{q_tmp} >&2 && cat -- {q_tmp}"
         )
 
         try:
@@ -2414,7 +2846,7 @@ class IphoneBridge:
                     cmd,
                     local_tmp,
                     max_bytes=MAX_PNG_FILE_BYTES,
-                    timeout=60.0,
+                    timeout=timeout,
                 )
             except SshError:
                 try:
@@ -2433,7 +2865,29 @@ class IphoneBridge:
                     f"({reason})",
                     hint="Verify the target simulator is booted and responsive.",
                 )
+            return local_tmp
+        except BaseException:
+            try:
+                local_tmp.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning("Failed to remove temporary local screenshot %s: %s", local_tmp, exc)
+            raise
 
+    def _capture_screenshot_once(
+        self,
+        udid: str,
+        dest: Path,
+        *,
+        resolved_display: str | None,
+        timeout: float,
+    ) -> Path:
+        local_tmp = self._capture_screenshot_to_temp(
+            udid,
+            dest.parent,
+            resolved_display=resolved_display,
+            timeout=timeout,
+        )
+        try:
             try:
                 os.replace(local_tmp, dest)
             except OSError as exc:
@@ -2444,6 +2898,216 @@ class IphoneBridge:
                 local_tmp.unlink(missing_ok=True)
             except OSError as exc:
                 logger.warning("Failed to remove temporary local screenshot %s: %s", local_tmp, exc)
+
+    def screenshot(
+        self,
+        target: str,
+        local_out_path: Path,
+        *,
+        display: str | None = None,
+        timeout: float = 60.0,
+    ) -> Path:
+        """Capture a simulator screenshot in a bounded streaming SSH call and save atomically."""
+        clean_timeout = _validate_timeout_float(timeout, "timeout")
+        raw_out = _validate_local_path_raw(
+            local_out_path, "screenshot output path", err_cls=IphoneBridgeError
+        )
+        if display is not None:
+            validate_display_selector(display)
+        udid = self._resolve_target(target)
+        resolved_display = (
+            self._resolve_display_selector(udid, display) if display is not None else None
+        )
+        try:
+            dest = raw_out.expanduser().resolve()
+            dest.parent.mkdir(parents=True, exist_ok=True)
+        except (OSError, RuntimeError) as exc:
+            raise IphoneBridgeError(
+                f"Failed to prepare screenshot output directory for {raw_out}: {exc}"
+            ) from exc
+
+        try:
+            return self._capture_screenshot_once(
+                udid,
+                dest,
+                resolved_display=resolved_display,
+                timeout=clean_timeout,
+            )
+        except SshError as exc:
+            if resolved_display is not None or not _is_multi_display_ambiguity_error(exc.message):
+                raise
+            fallback_display: str | None = None
+            try:
+                displays = self.list_displays(udid)
+            except (SshError, IphoneBridgeError):
+                displays = []
+            cover = next((d for d in displays if d.role == "cover"), None)
+            if cover is None:
+                cover = next((d for d in displays if d.screen_type.lower() == "integrated"), None)
+            if cover is not None:
+                with contextlib.suppress(IphoneBridgeError):
+                    fallback_display = validate_display_selector(cover.screen_id)
+            if fallback_display is None:
+                fallback_display = _extract_display_from_ambiguity_error(exc.message)
+            if fallback_display is None:
+                raise
+            return self._capture_screenshot_once(
+                udid,
+                dest,
+                resolved_display=fallback_display,
+                timeout=clean_timeout,
+            )
+
+    def screenshot_all(
+        self,
+        target: str,
+        local_out_path: Path,
+        *,
+        timeout: float = 60.0,
+    ) -> list[tuple[SimulatorDisplay, Path]]:
+        """Capture every Integrated display atomically to `<stem>-<role_or_id><suffix>`."""
+        clean_timeout = _validate_timeout_float(timeout, "timeout")
+        raw_out = _validate_local_path_raw(
+            local_out_path, "screenshot output path", err_cls=IphoneBridgeError
+        )
+        try:
+            base_dest = raw_out.expanduser().resolve()
+        except (OSError, RuntimeError) as exc:
+            raise IphoneBridgeError(
+                f"Failed to resolve screenshot output path {raw_out}: {exc}"
+            ) from exc
+        if base_dest.exists() and base_dest.is_dir():
+            raise IphoneBridgeError(
+                f"Screenshot output path must be a file path, not a directory: {base_dest}"
+            )
+        stem = base_dest.stem
+        suffix = base_dest.suffix or ".png"
+        if not stem or stem in {".", ".."} or "/" in stem or "\\" in stem:
+            raise IphoneBridgeError(f"Invalid screenshot output filename: {base_dest.name!r}")
+
+        udid = self._resolve_target(target)
+        displays = self.list_displays(udid)
+        integrated = [d for d in displays if d.screen_type.lower() == "integrated"]
+        if not integrated:
+            raise IphoneBridgeError(
+                f"No integrated displays found on simulator {udid}",
+                hint="Verify the simulator is booted and exposes at least one Integrated screen.",
+            )
+
+        plan: list[tuple[SimulatorDisplay, Path, str]] = []
+        seen_paths: set[Path] = set()
+        for disp in integrated:
+            tag = validate_display_selector(disp.role or disp.screen_id)
+            screen_selector = validate_display_selector(disp.screen_id)
+            derived_name = f"{stem}-{tag}{suffix}"
+            if len(os.fsencode(derived_name)) > 255:
+                raise IphoneBridgeError(
+                    f"Derived screenshot filename exceeds 255 bytes for display "
+                    f"{disp.screen_id!r}: {derived_name!r}"
+                )
+            candidate = base_dest.parent / derived_name
+            if candidate.parent != base_dest.parent or candidate.name != derived_name:
+                raise IphoneBridgeError(
+                    f"Unsafe derived screenshot path for display {disp.screen_id!r}: {candidate}"
+                )
+            if os.path.islink(candidate):
+                raise IphoneBridgeError(
+                    f"Refusing to overwrite symlink screenshot target: {candidate}"
+                )
+            if candidate.is_dir():
+                raise IphoneBridgeError(
+                    f"Derived screenshot target must be a file path, not a directory: {candidate}"
+                )
+            if candidate in seen_paths:
+                raise IphoneBridgeError(
+                    f"Derived screenshot path collision for display {disp.screen_id!r}: {candidate}"
+                )
+            seen_paths.add(candidate)
+            plan.append((disp, candidate, screen_selector))
+
+        try:
+            base_dest.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise IphoneBridgeError(
+                f"Failed to prepare screenshot output directory for {raw_out}: {exc}"
+            ) from exc
+
+        staged: list[tuple[SimulatorDisplay, Path, Path]] = []
+        try:
+            for disp, out_path, screen_selector in plan:
+                tmp_path = self._capture_screenshot_to_temp(
+                    udid,
+                    base_dest.parent,
+                    resolved_display=screen_selector,
+                    timeout=clean_timeout,
+                )
+                staged.append((disp, tmp_path, out_path))
+
+            for _disp, _tmp_path, out_path in staged:
+                if os.path.islink(out_path):
+                    raise IphoneBridgeError(
+                        f"Refusing to overwrite symlink screenshot target: {out_path}"
+                    )
+                if out_path.is_dir():
+                    raise IphoneBridgeError(
+                        f"Derived screenshot target must be a file path, not a directory: "
+                        f"{out_path}"
+                    )
+
+            captured: list[tuple[SimulatorDisplay, Path]] = []
+            for disp, tmp_path, out_path in staged:
+                try:
+                    os.replace(tmp_path, out_path)
+                except OSError as exc:
+                    raise IphoneBridgeError(
+                        f"Failed to save screenshot to {out_path}: {exc}"
+                    ) from exc
+                captured.append((disp, out_path))
+            return captured
+        finally:
+            for _disp, tmp_path, _out_path in staged:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError as exc:
+                    logger.warning(
+                        "Failed to remove temporary local screenshot %s: %s", tmp_path, exc
+                    )
+
+    def open_ui(self, target: str | None = None) -> str:
+        """Open Xcode 27.2+ DeviceHub.app (falling back to Simulator.app) inside the macOS guest."""
+        udid: str | None = None
+        if target is not None:
+            udid = self._resolve_target(target)
+
+        udid_args = (
+            f" --args -CurrentDeviceUDID {shlex.quote(udid)}"
+            if (udid is not None and udid != "booted")
+            else ""
+        )
+        q_hub = shlex.quote(_DEVICE_HUB_APP_PATH)
+        q_sim = shlex.quote(_SIMULATOR_APP_PATH)
+        raw_cmd = (
+            'APP=""; '
+            "XDP=$(xcode-select -p 2>/dev/null || true); "
+            'if [ -n "$XDP" ] && [ -d "$XDP/../Applications/DeviceHub.app" ]; then '
+            'APP="$XDP/../Applications/DeviceHub.app"; '
+            f"elif [ -d {q_hub} ]; then APP={q_hub}; "
+            'elif [ -n "$XDP" ] && [ -d "$XDP/../Applications/Simulator.app" ]; then '
+            'APP="$XDP/../Applications/Simulator.app"; '
+            f"elif [ -d {q_sim} ]; then APP={q_sim}; "
+            "else "
+            "echo 'Neither DeviceHub.app nor Simulator.app found' >&2; exit 1; "
+            "fi; "
+            f'if ! open -a "$APP"{udid_args} >/dev/null 2>&1; then '
+            f'launchctl asuser "$(id -u)" open -a "$APP"{udid_args} || exit $?; '
+            "fi; "
+            "printf 'Opened %s\\n' \"$APP\""
+        )
+        proc = self.ssh.run(
+            _wrap_guest_timeout(raw_cmd, 30.0),
+            timeout=30.0 + _GUEST_TIMEOUT_GRACE_SECONDS,
+        )
+        return proc.stdout.strip() or "Opened simulator UI"
 
     def run_guest_script(
         self,
