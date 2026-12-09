@@ -178,10 +178,60 @@ cleanup_temps() {
   cleanup_sshd_temps
 }
 
-trap cleanup_temps EXIT
-trap 'cleanup_temps; exit 129' HUP
-trap 'cleanup_temps; exit 130' INT
-trap 'cleanup_temps; exit 143' TERM
+PENDING_SIGNAL=0
+
+install_signal_traps() {
+  trap cleanup_temps EXIT
+  trap 'cleanup_temps; exit 129' HUP
+  trap 'cleanup_temps; exit 130' INT
+  trap 'cleanup_temps; exit 143' TERM
+}
+
+install_signal_traps
+
+acquire_lockdir() {
+  local mode="$1"
+  local lock_path="$2"
+  local rc=0
+
+  PENDING_SIGNAL=0
+  trap 'PENDING_SIGNAL=129' HUP
+  trap 'PENDING_SIGNAL=130' INT
+  trap 'PENDING_SIGNAL=143' TERM
+
+  if [[ "$mode" == "privileged" ]]; then
+    exec_privileged mkdir -- "$lock_path" >/dev/null 2>&1 || rc=$?
+  else
+    mkdir -- "$lock_path" </dev/null >/dev/null 2>&1 || rc=$?
+  fi
+
+  if [[ "$rc" -eq 0 ]]; then
+    if [[ "$mode" == "privileged" ]]; then
+      SSHD_LOCK_DIR="$lock_path"
+    else
+      UI_STATE_LOCK_DIR="$lock_path"
+    fi
+  fi
+
+  install_signal_traps
+
+  if [[ "$PENDING_SIGNAL" -ne 0 ]]; then
+    local sig_exit="$PENDING_SIGNAL"
+    PENDING_SIGNAL=0
+    cleanup_temps
+    exit "$sig_exit"
+  fi
+
+  return "$rc"
+}
+
+acquire_ui_state_lock() {
+  acquire_lockdir "user" "$UI_STATE_LOCK_PATH"
+}
+
+acquire_sshd_lock() {
+  acquire_lockdir "privileged" "$1"
+}
 
 run_privileged() {
   local label="$1"
@@ -439,28 +489,38 @@ clear_minimal_ui_state_file() {
   return 0
 }
 
-save_minimal_ui_state_if_needed() {
-  if [[ -z "$STATE_DIR" || -z "$MINIMAL_UI_STATE_FILE" ]]; then
-    SKIPPED+=("ui:save-state (HOME and SIMBOX_GUEST_STATE_DIR are unset)")
+ensure_ui_state_dir() {
+  local label="$1"
+  if [[ -z "$STATE_DIR" || -z "$MINIMAL_UI_STATE_FILE" || -z "$UI_STATE_LOCK_PATH" ]]; then
+    SKIPPED+=("${label} (HOME and SIMBOX_GUEST_STATE_DIR are unset)")
     return 1
   fi
   if [[ -L "$STATE_DIR" || ( -e "$STATE_DIR" && ! -d "$STATE_DIR" ) ]]; then
-    SKIPPED+=("ui:save-state (${STATE_DIR} is a symlink or non-directory)")
+    SKIPPED+=("${label} (${STATE_DIR} is a symlink or non-directory)")
     return 1
   fi
   if [[ ! -d "$STATE_DIR" ]]; then
     if ! mkdir -p -- "$STATE_DIR" </dev/null >/dev/null 2>&1; then
-      SKIPPED+=("ui:save-state (failed to create ${STATE_DIR})")
+      SKIPPED+=("${label} (failed to create ${STATE_DIR})")
       return 1
+    fi
+    if [[ ! -L "$STATE_DIR" && -d "$STATE_DIR" ]]; then
+      chmod -- 700 "$STATE_DIR" </dev/null >/dev/null 2>&1 || true
     fi
   fi
   if [[ -L "$STATE_DIR" || ! -d "$STATE_DIR" ]]; then
-    SKIPPED+=("ui:save-state (${STATE_DIR} is a symlink or non-directory)")
+    SKIPPED+=("${label} (${STATE_DIR} is a symlink or non-directory)")
     return 1
   fi
-  chmod -- 700 "$STATE_DIR" </dev/null >/dev/null 2>&1 || true
+  return 0
+}
 
-  if ! mkdir -- "$UI_STATE_LOCK_PATH" </dev/null >/dev/null 2>&1; then
+save_minimal_ui_state_if_needed() {
+  if ! ensure_ui_state_dir "ui:save-state"; then
+    return 1
+  fi
+
+  if ! acquire_ui_state_lock; then
     if [[ -e "$UI_STATE_LOCK_PATH" || -L "$UI_STATE_LOCK_PATH" ]]; then
       SKIPPED+=("ui:save-state (concurrent ui state update in progress)")
     else
@@ -468,7 +528,6 @@ save_minimal_ui_state_if_needed() {
     fi
     return 1
   fi
-  UI_STATE_LOCK_DIR="$UI_STATE_LOCK_PATH"
 
   local had_restored_marker=0
   if [[ -L "$MINIMAL_UI_STATE_FILE" || ( -e "$MINIMAL_UI_STATE_FILE" && ! -f "$MINIMAL_UI_STATE_FILE" ) ]]; then
@@ -577,7 +636,7 @@ restore_user_default_bool() {
 }
 
 restore_minimal_ui_from_state() {
-  if [[ -z "$STATE_DIR" || -z "$MINIMAL_UI_STATE_FILE" ]]; then
+  if [[ -z "$STATE_DIR" || -z "$MINIMAL_UI_STATE_FILE" || -z "$UI_STATE_LOCK_PATH" ]]; then
     return 0
   fi
   if [[ -L "$STATE_DIR" || ( -e "$STATE_DIR" && ! -d "$STATE_DIR" ) ]]; then
@@ -587,7 +646,7 @@ restore_minimal_ui_from_state() {
   if [[ ! -d "$STATE_DIR" ]]; then
     return 0
   fi
-  if ! mkdir -- "$UI_STATE_LOCK_PATH" </dev/null >/dev/null 2>&1; then
+  if ! acquire_ui_state_lock; then
     if [[ -e "$UI_STATE_LOCK_PATH" || -L "$UI_STATE_LOCK_PATH" ]]; then
       SKIPPED+=("ui:restore-state (concurrent ui state update in progress)")
     elif [[ -e "$MINIMAL_UI_STATE_FILE" || -L "$MINIMAL_UI_STATE_FILE" ]]; then
@@ -595,7 +654,6 @@ restore_minimal_ui_from_state() {
     fi
     return 0
   fi
-  UI_STATE_LOCK_DIR="$UI_STATE_LOCK_PATH"
 
   if [[ -L "$MINIMAL_UI_STATE_FILE" || ( -e "$MINIMAL_UI_STATE_FILE" && ! -f "$MINIMAL_UI_STATE_FILE" ) ]]; then
     cleanup_ui_state_temps
@@ -651,17 +709,12 @@ if [[ "$MINIMAL_UI" -eq 1 ]]; then
     SKIPPED+=("ui:minimal-ui (skipped because pre-change state could not be saved)")
   fi
 elif [[ "$RESTORE_UI" -eq 1 ]]; then
-  if command -v defaults >/dev/null 2>&1; then
-    restore_ui_can_run=1
-    if [[ -n "$STATE_DIR" && ! -L "$STATE_DIR" && -d "$STATE_DIR" ]]; then
-      if mkdir -- "$UI_STATE_LOCK_PATH" </dev/null >/dev/null 2>&1; then
-        UI_STATE_LOCK_DIR="$UI_STATE_LOCK_PATH"
-      elif [[ -e "$UI_STATE_LOCK_PATH" || -L "$UI_STATE_LOCK_PATH" ]]; then
-        SKIPPED+=("ui:restore-ui (concurrent ui state update in progress)")
-        restore_ui_can_run=0
-      fi
-    fi
-    if [[ "$restore_ui_can_run" -eq 1 ]]; then
+  if ! command -v defaults >/dev/null 2>&1; then
+    SKIPPED+=("ui:restore-motion (defaults command not available)")
+    SKIPPED+=("ui:restore-transparency (defaults command not available)")
+    SKIPPED+=("ui:restore-window-anim (defaults command not available)")
+  elif ensure_ui_state_dir "ui:restore-ui"; then
+    if acquire_ui_state_lock; then
       restore_ui_ok=1
       restore_user_default_bool "ui:restore-motion" com.apple.universalaccess reduceMotion "false" || restore_ui_ok=0
       restore_user_default_bool "ui:restore-transparency" com.apple.universalaccess reduceTransparency "false" || restore_ui_ok=0
@@ -670,11 +723,11 @@ elif [[ "$RESTORE_UI" -eq 1 ]]; then
         clear_minimal_ui_state_file
       fi
       cleanup_ui_state_temps
+    elif [[ -e "$UI_STATE_LOCK_PATH" || -L "$UI_STATE_LOCK_PATH" ]]; then
+      SKIPPED+=("ui:restore-ui (concurrent ui state update in progress)")
+    else
+      SKIPPED+=("ui:restore-ui (could not lock ${STATE_DIR})")
     fi
-  else
-    SKIPPED+=("ui:restore-motion (defaults command not available)")
-    SKIPPED+=("ui:restore-transparency (defaults command not available)")
-    SKIPPED+=("ui:restore-window-anim (defaults command not available)")
   fi
 else
   restore_minimal_ui_from_state
@@ -862,11 +915,15 @@ tune_sshd_multiplexing() {
   SSHD_TARGET_CONF=""
   SSHD_LOCK_DIR=""
 
-  if ! exec_privileged mkdir -- "$lock_dir" >/dev/null 2>&1; then
-    SKIPPED+=("sshd:multiplexing (another simbox sshd update is in progress)")
+  if ! acquire_sshd_lock "$lock_dir"; then
+    if exec_privileged test -e "$lock_dir" >/dev/null 2>&1 \
+      || exec_privileged test -L "$lock_dir" >/dev/null 2>&1; then
+      SKIPPED+=("sshd:multiplexing (another simbox sshd update is in progress)")
+    else
+      SKIPPED+=("sshd:multiplexing (could not lock ${sshd_conf_d})")
+    fi
     return 0
   fi
-  SSHD_LOCK_DIR="$lock_dir"
 
   if exec_privileged test -L "$sshd_conf" >/dev/null 2>&1 \
     || ! exec_privileged test -f "$sshd_conf" >/dev/null 2>&1 \
@@ -969,7 +1026,7 @@ EOF
 
     case "$eff_max" in
       ''|*[!0-9]*)
-        APPLIED+=("sshd:multiplexing")
+        SKIPPED+=("sshd:multiplexing (installed and syntax-valid, but effective MaxSessions could not be verified)")
         ;;
       *)
         local eff_max_dec=$((10#$eff_max))

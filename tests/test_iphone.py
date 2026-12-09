@@ -3493,6 +3493,9 @@ class TestCompoundProbeFastXcodeAndDebloat:
             f'echo "sshd $*" >> {shlex.quote(str(call_log))}\n'
             f'mode="$(cat {shlex.quote(str(sshd_mode))})"\n'
             f'if [ "$mode" = "fail" ]; then exit 1; fi\n'
+            f'if [ "$1" = "-T" ]; then\n'
+            f'  printf "port 22\\nmaxsessions 32\\n"\n'
+            f"fi\n"
             f"exit 0\n",
             encoding="utf-8",
         )
@@ -4159,6 +4162,9 @@ class TestCompoundProbeFastXcodeAndDebloat:
                 check=False,
             )
             assert proc_sym_restore.returncode == 0, proc_sym_restore.stderr
+            assert "ui:restore-ui (" in proc_sym_restore.stdout
+            assert "symlink or non-directory" in proc_sym_restore.stdout
+            assert "reduceMotion" not in defaults_log.read_text(encoding="utf-8")
             assert sentinel_state.is_file()
             assert sentinel_state.read_text(encoding="utf-8") == state_payload
 
@@ -4931,7 +4937,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
             for extra_args, expected_msg in (
                 (["--minimal-ui", "--no-sim-tune"], "is a symlink or non-directory"),
                 (["--no-sim-tune"], "is a symlink or non-directory"),
-                (["--restore-ui", "--no-sim-tune"], "ui:restore-motion"),
+                (["--restore-ui", "--no-sim-tune"], "is a symlink or non-directory"),
             ):
                 proc_slash = subprocess.run(
                     [_bash_executable(), "-O", "compat32", "-s", "--", *extra_args],
@@ -4944,6 +4950,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
                 )
                 assert proc_slash.returncode == 0, proc_slash.stderr
                 assert expected_msg in proc_slash.stdout
+                assert "  + ui:restore-motion" not in proc_slash.stdout
                 assert sentinel.read_text(encoding="utf-8") == sentinel_body
                 assert not (real_target / ".minimal-ui.lock.d").exists()
 
@@ -5094,12 +5101,16 @@ class TestCompoundProbeFastXcodeAndDebloat:
                 "#!/bin/sh\n"
                 "cat >/dev/null\n"
                 'if [ "$1" = "read" ]; then echo 0; exit 0; fi\n'
-                'if [ "$1" = "write" ] && [ "$3" = "reduceMotion" ]; then\n'
-                f"  if [ -d {shlex.quote(str(lock_check_dir / '.minimal-ui.lock.d'))} ]; then\n"
-                f'    echo "LOCK_HELD" >> {shlex.quote(str(lock_observed_log))}\n'
-                "  else\n"
-                f'    echo "LOCK_MISSING" >> {shlex.quote(str(lock_observed_log))}\n'
-                "  fi\n"
+                'if [ "$1" = "write" ]; then\n'
+                '  case "$3" in\n'
+                "    reduceMotion|reduceTransparency|NSAutomaticWindowAnimationsEnabled)\n"
+                f"      if [ -d {shlex.quote(str(lock_check_dir / '.minimal-ui.lock.d'))} ]; then\n"
+                f'        echo "${{3}}:LOCK_HELD" >> {shlex.quote(str(lock_observed_log))}\n'
+                "      else\n"
+                f'        echo "${{3}}:LOCK_MISSING" >> {shlex.quote(str(lock_observed_log))}\n'
+                "      fi\n"
+                "      ;;\n"
+                "  esac\n"
                 "fi\n"
                 "exit 0\n",
                 encoding="utf-8",
@@ -5129,6 +5140,396 @@ class TestCompoundProbeFastXcodeAndDebloat:
                 assert "  + ui:reduce-motion" in proc_lh.stdout
                 assert not (lock_check_dir / ".minimal-ui.lock.d").exists()
             assert lock_observed_log.read_text(encoding="utf-8").splitlines() == [
-                "LOCK_HELD",
-                "LOCK_HELD",
+                "reduceMotion:LOCK_HELD",
+                "reduceTransparency:LOCK_HELD",
+                "NSAutomaticWindowAnimationsEnabled:LOCK_HELD",
+                "reduceMotion:LOCK_HELD",
+                "reduceTransparency:LOCK_HELD",
+                "NSAutomaticWindowAnimationsEnabled:LOCK_HELD",
             ]
+
+    def test_debloat_script_round4_hardening_under_compat32(self, tmp_path: Path) -> None:
+        resource = importlib.resources.files("simbox.guest").joinpath("debloat-macos.sh")
+        bin_dir = tmp_path / "r4_bin"
+        bin_dir.mkdir()
+        defaults_log = tmp_path / "r4_defaults.log"
+        lock_check_path_file = tmp_path / "r4_lock_check_path.txt"
+        lock_check_path_file.write_text("", encoding="utf-8")
+        lock_obs_log = tmp_path / "r4_lock_obs.log"
+        sshd_mode_file = tmp_path / "r4_sshd_mode.txt"
+        sshd_mode_file.write_text("ok_32", encoding="utf-8")
+
+        (bin_dir / "defaults").write_text(
+            "#!/bin/sh\n"
+            "cat >/dev/null\n"
+            f'echo "$*" >> {shlex.quote(str(defaults_log))}\n'
+            'if [ "$1" = "read" ]; then echo 0; exit 0; fi\n'
+            'if [ "$1" = "write" ]; then\n'
+            f'  lk="$(cat {shlex.quote(str(lock_check_path_file))})"\n'
+            '  if [ -n "$lk" ]; then\n'
+            '    case "$3" in\n'
+            "      reduceMotion|reduceTransparency|NSAutomaticWindowAnimationsEnabled)\n"
+            '        if [ -d "$lk" ]; then\n'
+            f'          echo "${{3}}:LOCK_HELD" >> {shlex.quote(str(lock_obs_log))}\n'
+            "        else\n"
+            f'          echo "${{3}}:LOCK_MISSING" >> {shlex.quote(str(lock_obs_log))}\n'
+            "        fi\n"
+            "        ;;\n"
+            "    esac\n"
+            "  fi\n"
+            "fi\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        for tool in ("mdutil", "pmset", "launchctl", "xcrun"):
+            (bin_dir / tool).write_text("#!/bin/sh\ncat >/dev/null\nexit 0\n", encoding="utf-8")
+        (bin_dir / "sysctl").write_text("#!/bin/sh\ncat >/dev/null\necho 4\n", encoding="utf-8")
+        (bin_dir / "sudo").write_text(
+            '#!/bin/sh\nif [ "$1" = "-n" ]; then shift; fi\nexec "$@"\n',
+            encoding="utf-8",
+        )
+        (bin_dir / "sshd").write_text(
+            "#!/bin/sh\n"
+            "cat >/dev/null\n"
+            f'mode="$(cat {shlex.quote(str(sshd_mode_file))})"\n'
+            'if [ "$1" = "-t" ]; then exit 0; fi\n'
+            'if [ "$1" = "-T" ]; then\n'
+            '  if [ "$mode" = "T_fail" ]; then exit 1; fi\n'
+            '  if [ "$mode" = "T_omit_max" ]; then\n'
+            '    printf "port 22\\npermitrootlogin no\\n"\n'
+            "    exit 0\n"
+            "  fi\n"
+            '  printf "port 22\\nmaxsessions 32\\n"\n'
+            "  exit 0\n"
+            "fi\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        for script in bin_dir.iterdir():
+            script.chmod(0o755)
+
+        with importlib.resources.as_file(resource) as script_path:
+            script_text = script_path.read_text(encoding="utf-8")
+
+            # 1. Existing 0755 SIMBOX_GUEST_STATE_DIR keeps 0755 permissions after --minimal-ui
+            #    (and after a locked/failed run), while newly created STATE_DIR gets 0700.
+            existing_state_dir = tmp_path / "r4_existing_0755"
+            existing_state_dir.mkdir(mode=0o755)
+            existing_state_dir.chmod(0o755)
+            env_perm = _controlled_bash_env(bin_dir)
+            env_perm["SIMBOX_SSHD_ETC_DIR"] = str(tmp_path / "missing_etc_ssh")
+            env_perm["SIMBOX_GUEST_STATE_DIR"] = str(existing_state_dir)
+
+            proc_exist_0755 = subprocess.run(
+                [_bash_executable(), "-O", "compat32", "-s", "--", "--minimal-ui", "--no-sim-tune"],
+                input=script_text,
+                capture_output=True,
+                text=True,
+                env=env_perm,
+                timeout=15,
+                check=False,
+            )
+            assert proc_exist_0755.returncode == 0, proc_exist_0755.stderr
+            assert (existing_state_dir.stat().st_mode & 0o777) == 0o755
+            assert (existing_state_dir / "minimal-ui.state").is_file()
+
+            # Existing 0755 dir also stays 0755 when lock acquisition fails
+            (existing_state_dir / ".minimal-ui.lock.d").mkdir()
+            proc_exist_locked = subprocess.run(
+                [_bash_executable(), "-O", "compat32", "-s", "--", "--minimal-ui", "--no-sim-tune"],
+                input=script_text,
+                capture_output=True,
+                text=True,
+                env=env_perm,
+                timeout=15,
+                check=False,
+            )
+            assert proc_exist_locked.returncode == 0, proc_exist_locked.stderr
+            assert (existing_state_dir.stat().st_mode & 0o777) == 0o755
+            (existing_state_dir / ".minimal-ui.lock.d").rmdir()
+
+            # Newly created STATE_DIR gets mode 0700
+            new_state_dir = tmp_path / "r4_new_0700"
+            env_new = _controlled_bash_env(bin_dir)
+            env_new["SIMBOX_SSHD_ETC_DIR"] = str(tmp_path / "missing_etc_ssh")
+            env_new["SIMBOX_GUEST_STATE_DIR"] = str(new_state_dir)
+            proc_new_0700 = subprocess.run(
+                [_bash_executable(), "-O", "compat32", "-s", "--", "--minimal-ui", "--no-sim-tune"],
+                input=script_text,
+                capture_output=True,
+                text=True,
+                env=env_new,
+                timeout=15,
+                check=False,
+            )
+            assert proc_new_0700.returncode == 0, proc_new_0700.stderr
+            assert new_state_dir.is_dir()
+            assert (new_state_dir.stat().st_mode & 0o777) == 0o700
+
+            # 2. --restore-ui on absent STATE_DIR creates dir (0700), holds .minimal-ui.lock.d
+            #    across all 3 defaults writes, and skips writes when STATE_DIR is non-writable,
+            #    unset, or already locked.
+            restore_absent_dir = tmp_path / "r4_restore_absent"
+            lock_check_path_file.write_text(
+                str(restore_absent_dir / ".minimal-ui.lock.d"), encoding="utf-8"
+            )
+            lock_obs_log.unlink(missing_ok=True)
+            env_ra = _controlled_bash_env(bin_dir)
+            env_ra["SIMBOX_SSHD_ETC_DIR"] = str(tmp_path / "missing_etc_ssh")
+            env_ra["SIMBOX_GUEST_STATE_DIR"] = str(restore_absent_dir)
+            proc_ra = subprocess.run(
+                [_bash_executable(), "-O", "compat32", "-s", "--", "--restore-ui", "--no-sim-tune"],
+                input=script_text,
+                capture_output=True,
+                text=True,
+                env=env_ra,
+                timeout=15,
+                check=False,
+            )
+            assert proc_ra.returncode == 0, proc_ra.stderr
+            assert restore_absent_dir.is_dir()
+            assert (restore_absent_dir.stat().st_mode & 0o777) == 0o700
+            assert not (restore_absent_dir / ".minimal-ui.lock.d").exists()
+            assert "  + ui:restore-motion" in proc_ra.stdout
+            assert "  + ui:restore-transparency" in proc_ra.stdout
+            assert "  + ui:restore-window-anim" in proc_ra.stdout
+            assert lock_obs_log.read_text(encoding="utf-8").splitlines() == [
+                "reduceMotion:LOCK_HELD",
+                "reduceTransparency:LOCK_HELD",
+                "NSAutomaticWindowAnimationsEnabled:LOCK_HELD",
+            ]
+            lock_check_path_file.write_text("", encoding="utf-8")
+
+            # Existing lock blocks --restore-ui writes and leaves lock intact
+            existing_lock = restore_absent_dir / ".minimal-ui.lock.d"
+            existing_lock.mkdir()
+            defaults_log.unlink(missing_ok=True)
+            proc_ra_locked = subprocess.run(
+                [_bash_executable(), "-O", "compat32", "-s", "--", "--restore-ui", "--no-sim-tune"],
+                input=script_text,
+                capture_output=True,
+                text=True,
+                env=env_ra,
+                timeout=15,
+                check=False,
+            )
+            assert proc_ra_locked.returncode == 0, proc_ra_locked.stderr
+            assert "ui:restore-ui (concurrent ui state update in progress)" in proc_ra_locked.stdout
+            assert existing_lock.is_dir()
+            locked_calls = defaults_log.read_text(encoding="utf-8")
+            assert "reduceMotion" not in locked_calls
+            assert "reduceTransparency" not in locked_calls
+            assert "NSAutomaticWindowAnimationsEnabled" not in locked_calls
+            existing_lock.rmdir()
+
+            # Non-writable STATE_DIR (no existing lock) causes --restore-ui to skip writes
+            if os.geteuid() != 0:
+                ro_state_dir = tmp_path / "r4_restore_ro"
+                ro_state_dir.mkdir(mode=0o755)
+                ro_state_dir.chmod(0o500)
+                env_ro = _controlled_bash_env(bin_dir)
+                env_ro["SIMBOX_SSHD_ETC_DIR"] = str(tmp_path / "missing_etc_ssh")
+                env_ro["SIMBOX_GUEST_STATE_DIR"] = str(ro_state_dir)
+                defaults_log.unlink(missing_ok=True)
+                try:
+                    proc_ro = subprocess.run(
+                        [
+                            _bash_executable(),
+                            "-O",
+                            "compat32",
+                            "-s",
+                            "--",
+                            "--restore-ui",
+                            "--no-sim-tune",
+                        ],
+                        input=script_text,
+                        capture_output=True,
+                        text=True,
+                        env=env_ro,
+                        timeout=15,
+                        check=False,
+                    )
+                finally:
+                    ro_state_dir.chmod(0o700)
+                assert proc_ro.returncode == 0, proc_ro.stderr
+                assert f"ui:restore-ui (could not lock {ro_state_dir})" in proc_ro.stdout
+                ro_calls = defaults_log.read_text(encoding="utf-8")
+                assert "reduceMotion" not in ro_calls
+                assert "reduceTransparency" not in ro_calls
+                assert "NSAutomaticWindowAnimationsEnabled" not in ro_calls
+
+            # Unset HOME & SIMBOX_GUEST_STATE_DIR skips --restore-ui writes cleanly
+            env_unset = _controlled_bash_env(bin_dir)
+            env_unset.pop("HOME", None)
+            env_unset.pop("SIMBOX_GUEST_STATE_DIR", None)
+            env_unset["SIMBOX_SSHD_ETC_DIR"] = str(tmp_path / "missing_etc_ssh")
+            defaults_log.unlink(missing_ok=True)
+            proc_unset_restore = subprocess.run(
+                [_bash_executable(), "-O", "compat32", "-s", "--", "--restore-ui", "--no-sim-tune"],
+                input=script_text,
+                capture_output=True,
+                text=True,
+                env=env_unset,
+                timeout=15,
+                check=False,
+            )
+            assert proc_unset_restore.returncode == 0, proc_unset_restore.stderr
+            assert (
+                "ui:restore-ui (HOME and SIMBOX_GUEST_STATE_DIR are unset)"
+                in proc_unset_restore.stdout
+            )
+            unset_calls = defaults_log.read_text(encoding="utf-8")
+            assert "reduceMotion" not in unset_calls
+            assert "reduceTransparency" not in unset_calls
+            assert "NSAutomaticWindowAnimationsEnabled" not in unset_calls
+
+            # 3. sshd -T failure or omitted maxsessions keeps 99-simbox.conf installed
+            #    and reports unverified in SKIPPED (not APPLIED).
+            etc_ssh = tmp_path / "r4_etc_ssh"
+            sshd_conf_d = etc_ssh / "sshd_config.d"
+            sshd_conf_d.mkdir(parents=True)
+            (etc_ssh / "sshd_config").write_text(
+                "Include /etc/ssh/sshd_config.d/*.conf\n", encoding="utf-8"
+            )
+            conf_file = sshd_conf_d / "99-simbox.conf"
+            env_sshd = _controlled_bash_env(bin_dir)
+            env_sshd["SIMBOX_SSHD_ETC_DIR"] = str(etc_ssh)
+            env_sshd["SIMBOX_GUEST_STATE_DIR"] = str(tmp_path / "r4_sshd_state")
+
+            for bad_t_mode in ("T_fail", "T_omit_max"):
+                conf_file.unlink(missing_ok=True)
+                sshd_mode_file.write_text(bad_t_mode, encoding="utf-8")
+                proc_unverified = subprocess.run(
+                    [_bash_executable(), "-O", "compat32", "-s", "--", "--no-sim-tune"],
+                    input=script_text,
+                    capture_output=True,
+                    text=True,
+                    env=env_sshd,
+                    timeout=15,
+                    check=False,
+                )
+                assert proc_unverified.returncode == 0, proc_unverified.stderr
+                assert conf_file.is_file()
+                assert "MaxSessions 32" in conf_file.read_text(encoding="utf-8")
+                assert (
+                    "sshd:multiplexing (installed and syntax-valid, "
+                    "but effective MaxSessions could not be verified)"
+                ) in proc_unverified.stdout
+                assert "  + sshd:multiplexing" not in proc_unverified.stdout
+                assert not (sshd_conf_d / ".99-simbox.lock.d").exists()
+
+            # 4. SIGTERM arriving during mkdir acquisition cleans up a newly created lock
+            #    directory and exits 143, and NEVER deletes a pre-existing lock when mkdir fails.
+            real_mkdir = next(
+                (p for p in ("/usr/bin/mkdir", "/bin/mkdir") if os.path.exists(p)), None
+            )
+            assert real_mkdir is not None
+            mkdir_ready = tmp_path / "r4_mkdir.ready"
+            mkdir_ready_tmp = tmp_path / "r4_mkdir.ready.tmp"
+            mkdir_go = tmp_path / "r4_mkdir.go"
+            mkdir_go_tmp = tmp_path / "r4_mkdir.go.tmp"
+            (bin_dir / "mkdir").write_text(
+                "#!/bin/sh\n"
+                "is_lock=0\n"
+                'for arg in "$@"; do\n'
+                '  case "$arg" in\n'
+                "    */.minimal-ui.lock.d|*/.99-simbox.lock.d) is_lock=1 ;;\n"
+                "  esac\n"
+                "done\n"
+                'if [ "$is_lock" -eq 1 ]; then\n'
+                f'  {shlex.quote(real_mkdir)} "$@"\n'
+                "  rc=$?\n"
+                f"  echo ready > {shlex.quote(str(mkdir_ready_tmp))}\n"
+                f"  mv -f {shlex.quote(str(mkdir_ready_tmp))} {shlex.quote(str(mkdir_ready))}\n"
+                "  i=0\n"
+                f'  while [ ! -f {shlex.quote(str(mkdir_go))} ] && [ "$i" -lt 250 ]; do\n'
+                "    sleep 0.02\n"
+                "    i=$((i + 1))\n"
+                "  done\n"
+                '  exit "$rc"\n'
+                "fi\n"
+                f'exec {shlex.quote(real_mkdir)} "$@"\n',
+                encoding="utf-8",
+            )
+            (bin_dir / "mkdir").chmod(0o755)
+
+            def _run_sigterm_during_mkdir(
+                extra_args: list[str], env_map: dict[str, str], lock_path: Path
+            ) -> int:
+                mkdir_ready.unlink(missing_ok=True)
+                mkdir_go.unlink(missing_ok=True)
+                proc = subprocess.Popen(
+                    [_bash_executable(), "-O", "compat32", "-s", "--", *extra_args],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    env=env_map,
+                    start_new_session=True,
+                )
+                try:
+                    assert proc.stdin is not None
+                    proc.stdin.write(script_text)
+                    proc.stdin.close()
+                    deadline = time.monotonic() + 10.0
+                    while not mkdir_ready.exists() and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    assert mkdir_ready.exists(), f"mkdir stub never reached lock {lock_path}"
+                    assert lock_path.is_dir()
+                    # Deliver SIGTERM to bash while mkdir is still finishing.
+                    os.kill(proc.pid, signal.SIGTERM)
+                    mkdir_go_tmp.write_text("go", encoding="utf-8")
+                    mkdir_go_tmp.replace(mkdir_go)
+                    return proc.wait(timeout=10.0)
+                finally:
+                    if proc.poll() is None:
+                        with contextlib.suppress(OSError):
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        proc.wait(timeout=5.0)
+                    if proc.stdout is not None:
+                        proc.stdout.close()
+                    if proc.stderr is not None:
+                        proc.stderr.close()
+
+            # 4a. Newly created UI lock (both --minimal-ui and --restore-ui) cleaned up on SIGTERM
+            for ui_flag, dirname in (
+                ("--minimal-ui", "r4_sig_mkdir_min"),
+                ("--restore-ui", "r4_sig_mkdir_restore"),
+            ):
+                sig_dir = tmp_path / dirname
+                sig_lock = sig_dir / ".minimal-ui.lock.d"
+                env_sig_ui = _controlled_bash_env(bin_dir)
+                env_sig_ui["SIMBOX_SSHD_ETC_DIR"] = str(tmp_path / "missing_etc_ssh")
+                env_sig_ui["SIMBOX_GUEST_STATE_DIR"] = str(sig_dir)
+                rc = _run_sigterm_during_mkdir([ui_flag, "--no-sim-tune"], env_sig_ui, sig_lock)
+                assert rc == 143
+                assert not sig_lock.exists()
+
+            # 4b. Pre-existing UI lock is NOT deleted when mkdir fails and SIGTERM arrives
+            pre_ui_dir = tmp_path / "r4_sig_mkdir_pre_ui"
+            pre_ui_dir.mkdir()
+            pre_ui_lock = pre_ui_dir / ".minimal-ui.lock.d"
+            pre_ui_lock.mkdir()
+            env_pre_ui = _controlled_bash_env(bin_dir)
+            env_pre_ui["SIMBOX_SSHD_ETC_DIR"] = str(tmp_path / "missing_etc_ssh")
+            env_pre_ui["SIMBOX_GUEST_STATE_DIR"] = str(pre_ui_dir)
+            rc_pre_ui = _run_sigterm_during_mkdir(
+                ["--minimal-ui", "--no-sim-tune"], env_pre_ui, pre_ui_lock
+            )
+            assert rc_pre_ui == 143
+            assert pre_ui_lock.is_dir()
+            pre_ui_lock.rmdir()
+
+            # 4c. Newly created sshd lock cleaned up on SIGTERM; pre-existing sshd lock preserved
+            sshd_mode_file.write_text("ok_32", encoding="utf-8")
+            sshd_lock = sshd_conf_d / ".99-simbox.lock.d"
+            rc_sshd_new = _run_sigterm_during_mkdir(["--no-sim-tune"], env_sshd, sshd_lock)
+            assert rc_sshd_new == 143
+            assert not sshd_lock.exists()
+
+            sshd_lock.mkdir()
+            rc_sshd_pre = _run_sigterm_during_mkdir(["--no-sim-tune"], env_sshd, sshd_lock)
+            assert rc_sshd_pre == 143
+            assert sshd_lock.is_dir()
+            sshd_lock.rmdir()
+            (bin_dir / "mkdir").unlink()
