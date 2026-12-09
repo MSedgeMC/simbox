@@ -47,11 +47,20 @@ def xdg_config_home() -> Path:
     return Path.home() / ".config"
 
 
+def _safe_expanduser(raw: str) -> Path:
+    """Expand leading ``~`` without letting ``~nonexistent_user`` raise RuntimeError."""
+    path = Path(raw)
+    try:
+        return path.expanduser()
+    except (RuntimeError, ValueError, OSError):
+        return path
+
+
 def reims_data_dir() -> Path:
     """Return reims-ctl's data directory (REIMS_CTL_DATA_DIR, else $XDG_DATA_HOME/reims-ctl)."""
     env_dir = os.environ.get(REIMS_CTL_DATA_DIR_ENV, "").strip()
     if env_dir:
-        return Path(env_dir).expanduser()
+        return _safe_expanduser(env_dir)
     return xdg_data_home() / "reims-ctl"
 
 
@@ -59,7 +68,7 @@ def reims_config_dir() -> Path:
     """Return reims-ctl's config directory (REIMS_CTL_CONFIG_DIR -> XDG_CONFIG_HOME/reims-ctl)."""
     env_dir = os.environ.get(REIMS_CTL_CONFIG_DIR_ENV, "").strip()
     if env_dir:
-        return Path(env_dir).expanduser()
+        return _safe_expanduser(env_dir)
     return xdg_config_home() / "reims-ctl"
 
 
@@ -258,9 +267,12 @@ def find_qemu_binary(arch: str, paths: SimboxPaths | None = None) -> Path | None
         _append_unique(candidates, root / "qemu" / "bin" / binary_name)
         _append_unique(candidates, root / "qemu" / binary_name)
 
-    # 3. Source-built / reims-ctl managed QEMU under $XDG_DATA_HOME/reims-ctl/qemu/current
+    # 3. Source-built / reims-ctl managed QEMU under $REIMS_CTL_DATA_DIR or $XDG_DATA_HOME/reims-ctl
     _append_unique(candidates, reims_qemu_current / "bin" / binary_name)
     _append_unique(candidates, reims_qemu_current / binary_name)
+    xdg_qemu_current = xdg_data_home() / "reims-ctl" / "qemu" / "current"
+    _append_unique(candidates, xdg_qemu_current / "bin" / binary_name)
+    _append_unique(candidates, xdg_qemu_current / binary_name)
 
     # 4. System /opt/reims-vgpu/qemu/bin
     _append_unique(candidates, _OPT_REIMS_DIR / "qemu" / "bin" / binary_name)

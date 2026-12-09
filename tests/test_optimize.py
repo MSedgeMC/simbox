@@ -36,6 +36,11 @@ from simbox.optimize import (
 from simbox.paths import SimboxPaths
 from simbox.vm import VmManager
 
+
+def _mount_escape(path: Path) -> str:
+    return str(path.resolve()).replace("\\", r"\134").replace(" ", r"\040")
+
+
 _SAMPLE_Q35_TOML = """\
 name = "macos26"
 profile = "q35-x86_64"
@@ -676,7 +681,9 @@ class TestOptimizeVm:
         (vm_dir / "disk.qcow2").write_bytes(b"qcow2")
 
         mounts = tmp_path / "mounts"
-        mounts.write_text(f"/dev/nvme0n1p2 {tmp_path.resolve()} btrfs rw 0 0\n", encoding="utf-8")
+        mounts.write_text(
+            f"/dev/nvme0n1p2 {_mount_escape(tmp_path)} btrfs rw 0 0\n", encoding="utf-8"
+        )
         cpuinfo = tmp_path / "cpuinfo"
         cpuinfo.write_text("flags : clflushopt fsrm rdpid xsavec xgetbv1\n", encoding="utf-8")
 
@@ -727,7 +734,9 @@ class TestOptimizeVm:
         (vm_dir / "snapshots" / "clean" / "disks" / "disk.img").write_bytes(b"reflink")
 
         mounts = tmp_path / "mounts"
-        mounts.write_text(f"/dev/nvme0n1p2 {tmp_path.resolve()} btrfs rw 0 0\n", encoding="utf-8")
+        mounts.write_text(
+            f"/dev/nvme0n1p2 {_mount_escape(tmp_path)} btrfs rw 0 0\n", encoding="utf-8"
+        )
 
         with (
             patch("simbox.optimize.detect_btrfs_nocomp", return_value=True),
@@ -754,7 +763,9 @@ class TestOptimizeVm:
         disk.write_bytes(b"x" * 4096)
 
         mounts = tmp_path / "mounts"
-        mounts.write_text(f"/dev/nvme0n1p2 {tmp_path.resolve()} btrfs rw 0 0\n", encoding="utf-8")
+        mounts.write_text(
+            f"/dev/nvme0n1p2 {_mount_escape(tmp_path)} btrfs rw 0 0\n", encoding="utf-8"
+        )
 
         low_disk = type("Usage", (), {"total": 10 * 1024**3, "used": 0, "free": 100 * 1024**2})()
         with (
@@ -811,7 +822,9 @@ class TestOptimizeVm:
         proc_root = tmp_path / "proc"
         _make_fake_proc(proc_root, 6000, pidfile=pid_file)
         mounts = tmp_path / "mounts"
-        mounts.write_text(f"/dev/nvme0n1p2 {tmp_path.resolve()} ext4 rw 0 0\n", encoding="utf-8")
+        mounts.write_text(
+            f"/dev/nvme0n1p2 {_mount_escape(tmp_path)} ext4 rw 0 0\n", encoding="utf-8"
+        )
 
         with pytest.raises(VmError, match="while VM 'macos26' is running"):
             optimize_vm(mgr, "macos26", cpus=4, mounts_path=mounts, proc_root=proc_root)
@@ -897,7 +910,9 @@ class TestOptimizeVm:
         disk = vm_dir / "disk.img"
         disk.write_bytes(b"raw")
         mounts = tmp_path / "mounts"
-        mounts.write_text(f"/dev/nvme0n1p2 {tmp_path.resolve()} btrfs rw 0 0\n", encoding="utf-8")
+        mounts.write_text(
+            f"/dev/nvme0n1p2 {_mount_escape(tmp_path)} btrfs rw 0 0\n", encoding="utf-8"
+        )
 
         gib = 1024**3
         real_lstat = os.lstat
@@ -993,7 +1008,9 @@ class TestOptimizeVm:
             encoding="utf-8",
         )
         mounts = tmp_path / "mounts"
-        mounts.write_text(f"/dev/nvme0n1p2 {tmp_path.resolve()} ext4 rw 0 0\n", encoding="utf-8")
+        mounts.write_text(
+            f"/dev/nvme0n1p2 {_mount_escape(tmp_path)} ext4 rw 0 0\n", encoding="utf-8"
+        )
         cpuinfo = tmp_path / "cpuinfo"
         cpuinfo.write_text("flags : clflushopt\n", encoding="utf-8")
 
@@ -1085,7 +1102,9 @@ class TestOptimizeVm:
             encoding="utf-8",
         )
         mounts = tmp_path / "mounts"
-        mounts.write_text(f"/dev/nvme0n1p2 {tmp_path.resolve()} btrfs rw 0 0\n", encoding="utf-8")
+        mounts.write_text(
+            f"/dev/nvme0n1p2 {_mount_escape(tmp_path)} btrfs rw 0 0\n", encoding="utf-8"
+        )
 
         with (
             patch("simbox.optimize.detect_btrfs_nocomp", return_value=False) as mock_detect,
@@ -1156,7 +1175,9 @@ class TestWave3Arm64Optimize:
             encoding="utf-8",
         )
         mounts = tmp_path / "mounts"
-        mounts.write_text(f"/dev/nvme0n1p2 {tmp_path.resolve()} btrfs rw 0 0\n", encoding="utf-8")
+        mounts.write_text(
+            f"/dev/nvme0n1p2 {_mount_escape(tmp_path)} btrfs rw 0 0\n", encoding="utf-8"
+        )
 
         nocomp_calls: list[Path] = []
 
@@ -1213,7 +1234,9 @@ class TestWave3Arm64Optimize:
         vm_dir.mkdir(parents=True)
         (vm_dir / "disk.img").write_bytes(b"disk")
         mounts = tmp_path / "mounts"
-        mounts.write_text(f"/dev/nvme0n1p2 {tmp_path.resolve()} btrfs rw 0 0\n", encoding="utf-8")
+        mounts.write_text(
+            f"/dev/nvme0n1p2 {_mount_escape(tmp_path)} btrfs rw 0 0\n", encoding="utf-8"
+        )
 
         # 1. Control chars in [vmapple].aux rejected
         (vm_dir / "vm.toml").write_text(
@@ -1306,7 +1329,9 @@ class TestWave3Arm64Optimize:
         vm_dir.mkdir(parents=True)
         (vm_dir / "disk.img").write_bytes(b"disk")
         mounts = tmp_path / "mounts"
-        mounts.write_text(f"/dev/nvme0n1p2 {tmp_path.resolve()} ext4 rw 0 0\n", encoding="utf-8")
+        mounts.write_text(
+            f"/dev/nvme0n1p2 {_mount_escape(tmp_path)} ext4 rw 0 0\n", encoding="utf-8"
+        )
 
         # 1. Empty leaf names ("/", "///", ".", "./") in [vmapple].aux and disk are rejected cleanly
         for bad_aux in ("/", "///", ".", "./"):
@@ -1389,7 +1414,9 @@ class TestWave3Arm64Optimize:
             encoding="utf-8",
         )
         mounts = tmp_path / "mounts"
-        mounts.write_text(f"/dev/nvme0n1p2 {tmp_path.resolve()} btrfs rw 0 0\n", encoding="utf-8")
+        mounts.write_text(
+            f"/dev/nvme0n1p2 {_mount_escape(tmp_path)} btrfs rw 0 0\n", encoding="utf-8"
+        )
 
         def partial_aux_nocomp(p: Path) -> bool:
             if p == aux_trimmed:
@@ -1484,7 +1511,9 @@ class TestWave3Arm64Optimize:
             encoding="utf-8",
         )
         mounts = tmp_path / "mounts"
-        mounts.write_text(f"/dev/nvme0n1p2 {tmp_path.resolve()} btrfs rw 0 0\n", encoding="utf-8")
+        mounts.write_text(
+            f"/dev/nvme0n1p2 {_mount_escape(tmp_path)} btrfs rw 0 0\n", encoding="utf-8"
+        )
 
         applied_paths: list[Path] = []
         with (
@@ -1531,7 +1560,7 @@ class TestWave3Arm64Optimize:
         # nor deferred btrfs rerun advice.
         ext4_mounts = tmp_path / "mounts_ext4"
         ext4_mounts.write_text(
-            f"/dev/nvme0n1p2 {tmp_path.resolve()} ext4 rw 0 0\n",
+            f"/dev/nvme0n1p2 {_mount_escape(tmp_path)} ext4 rw 0 0\n",
             encoding="utf-8",
         )
         with patch("simbox.optimize.platform.machine", return_value="x86_64"):
@@ -1566,7 +1595,9 @@ class TestWave3Arm64Optimize:
             encoding="utf-8",
         )
         mounts = tmp_path / "mounts"
-        mounts.write_text(f"/dev/nvme0n1p2 {tmp_path.resolve()} btrfs rw 0 0\n", encoding="utf-8")
+        mounts.write_text(
+            f"/dev/nvme0n1p2 {_mount_escape(tmp_path)} btrfs rw 0 0\n", encoding="utf-8"
+        )
 
         # 1. Self-loop symlink at aux.img.trimmed is caught (ELOOP) and recorded in aux_failed
         trimmed.symlink_to(trimmed)
@@ -1677,3 +1708,427 @@ class TestWave3Arm64Optimize:
         assert "Permission denied" in perm_steps["btrfs_aux_compression"].detail
         assert perm_steps["vm_settings"].status == "applied"
         assert "cpus=4" in perm_steps["vm_settings"].detail
+
+    def test_vmapple_trimmed_aux_runtimeerror_loop_ancestor_escape_and_oversized_cpus(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path / "simbox r3")
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(tmp_path / "reims r3"))
+        mgr = VmManager(paths)
+
+        mounts = tmp_path / "mounts"
+        mounts.write_text(
+            f"/dev/nvme0n1p2 {_mount_escape(tmp_path)} btrfs rw 0 0\n", encoding="utf-8"
+        )
+
+        # 1. Python 3.12 RuntimeError("Symlink loop ...") during resolve() on aux.img.trimmed
+        #    is caught into aux_failed without blocking --cpus 4.
+        vm_loop = mgr.vm_dir("py312loop")
+        vm_loop.mkdir(parents=True)
+        disk_loop = vm_loop / "disk.img"
+        aux_loop = vm_loop / "aux.img"
+        trimmed_loop = vm_loop / "aux.img.trimmed"
+        disk_loop.write_bytes(b"disk")
+        aux_loop.write_bytes(b"aux")
+        trimmed_loop.symlink_to(aux_loop)
+        (vm_loop / "vm.toml").write_text(
+            'name = "py312loop"\nprofile = "vmapple-arm64"\ncpus = 8\nmemory_mib = 8192\n'
+            'disk = "disk.img"\n'
+            f'[logs]\nlevel = "{OPTIMAL_REIMS_VGPU_LOG_LEVEL}"\n'
+            "[extra_env]\n"
+            f'MESA_SHADER_CACHE_MAX_SIZE = "{RECOMMENDED_MESA_SHADER_CACHE_MAX_SIZE}"\n'
+            '[vmapple]\naux = "aux.img"\n',
+            encoding="utf-8",
+        )
+
+        real_resolve = Path.resolve
+
+        def py312_resolve(self: Path, strict: bool = False) -> Path:
+            if self == trimmed_loop:
+                raise RuntimeError(f"Symlink loop from {self}")
+            return real_resolve(self, strict=strict)
+
+        loop_targets: list[Path] = []
+        with (
+            patch("simbox.optimize.platform.machine", return_value="x86_64"),
+            patch("simbox.optimize.detect_btrfs_nocomp", return_value=False),
+            patch(
+                "simbox.optimize.set_btrfs_compression_none",
+                side_effect=lambda p: loop_targets.append(p) or True,
+            ),
+            patch.object(Path, "resolve", py312_resolve),
+            patch.object(VmManager, "set_vm_options", return_value="ok") as mock_loop_opts,
+        ):
+            rep_rt = optimize_vm(
+                mgr, "py312loop", cpus=4, mounts_path=mounts, proc_root=tmp_path / "p"
+            )
+        assert rep_rt.ok is False
+        assert loop_targets == [disk_loop, aux_loop]
+        mock_loop_opts.assert_called_once()
+        rt_steps = {s.name: s for s in rep_rt.steps}
+        assert rt_steps["btrfs_aux_compression"].status == "failed"
+        assert "cannot resolve symlink" in rt_steps["btrfs_aux_compression"].detail
+        assert rt_steps["vm_settings"].status == "applied"
+        assert "cpus=4" in rt_steps["vm_settings"].detail
+
+        # 2. Ancestor-symlink escape on relative aux path:
+        #    vm_dir/sub -> outside_dir, outside_dir/aux.img -> vm_dir/real_aux.img,
+        #    outside_dir/aux.img.trimmed is a regular file outside vm_dir -> MUST be rejected
+        #    upfront by _resolve_vm_toml_file_path() without writing to outside_trimmed!
+        vm_anc = mgr.vm_dir("ancescape")
+        vm_anc.mkdir(parents=True)
+        outside_dir = tmp_path / "outside_aux_dir"
+        outside_dir.mkdir()
+        disk_anc = vm_anc / "disk.img"
+        real_aux = vm_anc / "real_aux.img"
+        outside_trimmed = outside_dir / "aux.img.trimmed"
+        disk_anc.write_bytes(b"disk")
+        real_aux.write_bytes(b"real-aux")
+        outside_trimmed.write_bytes(b"outside-secret")
+        (outside_dir / "aux.img").symlink_to(real_aux)
+        (vm_anc / "sub").symlink_to(outside_dir)
+        (vm_anc / "vm.toml").write_text(
+            'name = "ancescape"\nprofile = "vmapple-arm64"\ncpus = 8\nmemory_mib = 8192\n'
+            'disk = "disk.img"\n'
+            f'[logs]\nlevel = "{OPTIMAL_REIMS_VGPU_LOG_LEVEL}"\n'
+            "[extra_env]\n"
+            f'MESA_SHADER_CACHE_MAX_SIZE = "{RECOMMENDED_MESA_SHADER_CACHE_MAX_SIZE}"\n'
+            '[vmapple]\naux = "sub/aux.img"\n',
+            encoding="utf-8",
+        )
+
+        anc_targets: list[Path] = []
+        with (
+            patch("simbox.optimize.platform.machine", return_value="x86_64"),
+            patch("simbox.optimize.detect_btrfs_nocomp", return_value=False),
+            patch(
+                "simbox.optimize.set_btrfs_compression_none",
+                side_effect=lambda p: anc_targets.append(p) or True,
+            ),
+            pytest.raises(VmError, match="ancestor escaping VM directory"),
+        ):
+            optimize_vm(mgr, "ancescape", cpus=4, mounts_path=mounts, proc_root=tmp_path / "p")
+        assert anc_targets == []
+        assert outside_trimmed not in anc_targets
+
+        # 2b. Defense-in-depth: if an in-dir subdirectory is swapped to an escaping symlink
+        #     after _resolve_vm_toml_file_path() succeeds, trimmed_candidate still refuses it
+        #     without blocking --cpus 4.
+        vm_swap = mgr.vm_dir("ancswap")
+        vm_swap.mkdir(parents=True)
+        swap_sub = vm_swap / "sub"
+        swap_sub.mkdir()
+        disk_swap = vm_swap / "disk.img"
+        aux_swap = swap_sub / "aux.img"
+        disk_swap.write_bytes(b"disk")
+        aux_swap.write_bytes(b"aux")
+        (vm_swap / "vm.toml").write_text(
+            'name = "ancswap"\nprofile = "vmapple-arm64"\ncpus = 8\nmemory_mib = 8192\n'
+            'disk = "disk.img"\n'
+            f'[logs]\nlevel = "{OPTIMAL_REIMS_VGPU_LOG_LEVEL}"\n'
+            "[extra_env]\n"
+            f'MESA_SHADER_CACHE_MAX_SIZE = "{RECOMMENDED_MESA_SHADER_CACHE_MAX_SIZE}"\n'
+            '[vmapple]\naux = "sub/aux.img"\n',
+            encoding="utf-8",
+        )
+        swap_targets: list[Path] = []
+
+        def swap_sub_after_aux(p: Path) -> bool:
+            swap_targets.append(p)
+            if p == aux_swap.resolve():
+                aux_swap.unlink()
+                swap_sub.rmdir()
+                swap_sub.symlink_to(outside_dir)
+            return True
+
+        with (
+            patch("simbox.optimize.platform.machine", return_value="x86_64"),
+            patch("simbox.optimize.detect_btrfs_nocomp", return_value=False),
+            patch(
+                "simbox.optimize.set_btrfs_compression_none",
+                side_effect=swap_sub_after_aux,
+            ),
+            patch.object(VmManager, "set_vm_options", return_value="ok") as mock_swap_opts,
+        ):
+            rep_swap = optimize_vm(
+                mgr, "ancswap", cpus=4, mounts_path=mounts, proc_root=tmp_path / "p"
+            )
+        assert rep_swap.ok is False
+        assert outside_trimmed not in swap_targets
+        mock_swap_opts.assert_called_once()
+        swap_steps = {s.name: s for s in rep_swap.steps}
+        assert swap_steps["btrfs_aux_compression"].status == "failed"
+        assert "escaping VM directory" in swap_steps["btrfs_aux_compression"].detail
+        assert swap_steps["vm_settings"].status == "applied"
+        assert "cpus=4" in swap_steps["vm_settings"].detail
+
+        # 2c. Absolute paths ending in /.. or /. (or .. / .) are rejected cleanly so they
+        #     never construct bogus sibling .trimmed paths.
+        for bad_abs in ("/a/b/..", "/a/b/.", "/a/b/../", "/a/b/./", "/..", "/."):
+            (vm_anc / "vm.toml").write_text(
+                'name = "ancescape"\nprofile = "vmapple-arm64"\ncpus = 4\ndisk = "disk.img"\n'
+                f'[vmapple]\naux = "{bad_abs}"\n',
+                encoding="utf-8",
+            )
+            with pytest.raises(VmError, match="Invalid aux path"):
+                optimize_vm(mgr, "ancescape", mounts_path=mounts, proc_root=tmp_path / "p")
+
+        # 2d. Python 3.12 RuntimeError from Path.resolve() on vm_dir / relative file paths
+        #     translates cleanly into VmError instead of leaking uncaught RuntimeError.
+        (vm_anc / "vm.toml").write_text(
+            'name = "ancescape"\nprofile = "vmapple-arm64"\ncpus = 4\ndisk = "disk.img"\n',
+            encoding="utf-8",
+        )
+
+        def fail_vm_dir_resolve(self: Path, strict: bool = False) -> Path:
+            if self == vm_anc:
+                raise RuntimeError("Symlink loop")
+            return real_resolve(self, strict=strict)
+
+        with (
+            patch.object(Path, "resolve", fail_vm_dir_resolve),
+            pytest.raises(VmError, match="Cannot resolve VM directory"),
+        ):
+            optimize_vm(mgr, "ancescape", mounts_path=mounts, proc_root=tmp_path / "p")
+
+        # 3. Oversized hex cpus (5000 hex digits) on live_only=True MUST NOT raise ValueError
+        #    and MUST emit an out-of-range note cleanly.
+        vm_huge = mgr.vm_dir("hugecpus")
+        vm_huge.mkdir(parents=True)
+        (vm_huge / "disk.img").write_bytes(b"disk")
+        huge_hex = "0x" + ("f" * 5000)
+        (vm_huge / "vm.toml").write_text(
+            f'name = "hugecpus"\nprofile = "vmapple-arm64"\ncpus = {huge_hex}\n'
+            'memory_mib = 8192\ndisk = "disk.img"\n',
+            encoding="utf-8",
+        )
+        with (
+            patch("simbox.optimize.platform.machine", return_value="x86_64"),
+            patch("simbox.optimize.detect_btrfs_nocomp", return_value=True),
+        ):
+            rep_huge = optimize_vm(
+                mgr, "hugecpus", live_only=True, mounts_path=mounts, proc_root=tmp_path / "p"
+            )
+        assert rep_huge.ok is True
+        assert any(
+            "out-of-range vCPU count" in note and "simbox vm optimize hugecpus --cpus 4" in note
+            for note in rep_huge.notes
+        )
+
+        # Also check non-positive cpus = 0 emits out-of-range note
+        (vm_huge / "vm.toml").write_text(
+            'name = "hugecpus"\nprofile = "vmapple-arm64"\ncpus = 0\n'
+            'memory_mib = 8192\ndisk = "disk.img"\n',
+            encoding="utf-8",
+        )
+        with (
+            patch("simbox.optimize.platform.machine", return_value="x86_64"),
+            patch("simbox.optimize.detect_btrfs_nocomp", return_value=True),
+        ):
+            rep_zero = optimize_vm(
+                mgr, "hugecpus", live_only=True, mounts_path=mounts, proc_root=tmp_path / "p"
+            )
+        assert rep_zero.ok is True
+        assert any("out-of-range vCPU count" in note for note in rep_zero.notes)
+
+    def test_vmapple_in_dir_leaf_symlinks_and_swapped_ancestor_on_symlinked_trimmed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path / "simbox leaf")
+        real_reims = tmp_path / "real reims"
+        real_reims.mkdir()
+        link_reims = tmp_path / "link reims"
+        link_reims.symlink_to(real_reims)
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(link_reims))
+        mgr = VmManager(paths)
+
+        mounts = tmp_path / "mounts"
+        mounts.write_text(
+            f"/dev/nvme0n1p2 {_mount_escape(tmp_path)} btrfs rw 0 0\n", encoding="utf-8"
+        )
+
+        # 1. Relative in-directory leaf symlinks for disk.img and aux.img MUST NOT be
+        #    pre-dereferenced: O_NOFOLLOW/lstat guards must still trigger, defrag must refuse
+        #    disk.img, and <aux>.trimmed must be computed as aux.img.trimmed (catching an
+        #    escaping symlink there rather than looking at real_aux.img.trimmed).
+        vm_rel = mgr.vm_dir("relleaf")
+        vm_rel.mkdir(parents=True)
+        real_disk = vm_rel / "real_disk.img"
+        real_aux = vm_rel / "real_aux.img"
+        real_aux_trimmed = vm_rel / "real_aux.img.trimmed"
+        outside_secret = tmp_path / "outside-secret.img"
+        real_disk.write_bytes(b"real-disk")
+        real_aux.write_bytes(b"real-aux")
+        real_aux_trimmed.write_bytes(b"real-aux-trimmed")
+        outside_secret.write_bytes(b"outside")
+        (vm_rel / "disk.img").symlink_to(real_disk)
+        (vm_rel / "aux.img").symlink_to(real_aux)
+        (vm_rel / "aux.img.trimmed").symlink_to(outside_secret)
+        (vm_rel / "vm.toml").write_text(
+            'name = "relleaf"\nprofile = "vmapple-arm64"\ncpus = 8\nmemory_mib = 8192\n'
+            'disk = "disk.img"\n'
+            f'[logs]\nlevel = "{OPTIMAL_REIMS_VGPU_LOG_LEVEL}"\n'
+            "[extra_env]\n"
+            f'MESA_SHADER_CACHE_MAX_SIZE = "{RECOMMENDED_MESA_SHADER_CACHE_MAX_SIZE}"\n'
+            '[vmapple]\naux = "aux.img"\n',
+            encoding="utf-8",
+        )
+
+        rel_tuned: list[Path] = []
+        with (
+            patch("simbox.optimize.platform.machine", return_value="x86_64"),
+            patch(
+                "simbox.optimize.set_btrfs_compression_none",
+                side_effect=lambda p: rel_tuned.append(p) or True,
+            ),
+            patch.object(VmManager, "set_vm_options", return_value="ok") as mock_rel_opts,
+        ):
+            rep_rel = optimize_vm(
+                mgr, "relleaf", cpus=4, mounts_path=mounts, proc_root=tmp_path / "p"
+            )
+        assert rel_tuned == []
+        assert rep_rel.ok is False
+        mock_rel_opts.assert_called_once()
+        rel_steps = {s.name: s for s in rep_rel.steps}
+        assert rel_steps["btrfs_compression"].status == "skipped"
+        assert "disk.img" in rel_steps["btrfs_compression"].detail
+        assert rel_steps["btrfs_aux_compression"].status == "failed"
+        assert "aux.img.trimmed" in rel_steps["btrfs_aux_compression"].detail
+        assert "escaping VM directory" in rel_steps["btrfs_aux_compression"].detail
+        assert rel_steps["vm_settings"].status == "applied"
+
+        # --defrag on relative in-directory leaf symlink disk.img MUST be refused by os.lstat
+        with (
+            patch("simbox.optimize.platform.machine", return_value="x86_64"),
+            pytest.raises(VmError, match="Refusing to defragment symlink"),
+        ):
+            optimize_vm(mgr, "relleaf", defrag=True, mounts_path=mounts, proc_root=tmp_path / "p")
+
+        # When aux.img.trimmed is a regular file while aux.img -> real_aux.img, ONLY
+        # aux.img.trimmed is tuned (never real_aux.img or real_aux.img.trimmed).
+        (vm_rel / "aux.img.trimmed").unlink()
+        (vm_rel / "aux.img.trimmed").write_bytes(b"regular-trimmed")
+        rel_reg_tuned: list[Path] = []
+        with (
+            patch("simbox.optimize.platform.machine", return_value="x86_64"),
+            patch(
+                "simbox.optimize.detect_btrfs_nocomp",
+                side_effect=lambda p: None if os.path.islink(p) else False,
+            ),
+            patch(
+                "simbox.optimize.set_btrfs_compression_none",
+                side_effect=lambda p: rel_reg_tuned.append(p) or True,
+            ),
+        ):
+            rep_rel_reg = optimize_vm(mgr, "relleaf", mounts_path=mounts, proc_root=tmp_path / "p")
+        assert rep_rel_reg.ok is True
+        assert rel_reg_tuned == [(vm_rel / "aux.img.trimmed").resolve()]
+
+        # 2. Absolute in-directory leaf symlinks for disk and aux MUST also stay un-dereferenced:
+        #    disk.img symlink is caught by O_NOFOLLOW and refused by --defrag; aux.img symlink is
+        #    skipped and only aux.img.trimmed (not real_aux.img / real_aux.img.trimmed) is tuned.
+        vm_abs = mgr.vm_dir("absleaf")
+        vm_abs.mkdir(parents=True)
+        abs_real_disk = vm_abs / "real_disk.img"
+        abs_real_aux = vm_abs / "real_aux.img"
+        abs_real_aux_trimmed = vm_abs / "real_aux.img.trimmed"
+        abs_disk_link = vm_abs / "disk.img"
+        abs_aux_link = vm_abs / "aux.img"
+        abs_aux_trimmed = vm_abs / "aux.img.trimmed"
+        abs_real_disk.write_bytes(b"real-disk")
+        abs_real_aux.write_bytes(b"real-aux")
+        abs_real_aux_trimmed.write_bytes(b"real-aux-trimmed")
+        abs_disk_link.symlink_to(abs_real_disk)
+        abs_aux_link.symlink_to(abs_real_aux)
+        abs_aux_trimmed.write_bytes(b"abs-trimmed")
+        (vm_abs / "vm.toml").write_text(
+            'name = "absleaf"\nprofile = "vmapple-arm64"\ncpus = 4\nmemory_mib = 8192\n'
+            f'disk = "{abs_disk_link}"\n'
+            f'[logs]\nlevel = "{OPTIMAL_REIMS_VGPU_LOG_LEVEL}"\n'
+            "[extra_env]\n"
+            f'MESA_SHADER_CACHE_MAX_SIZE = "{RECOMMENDED_MESA_SHADER_CACHE_MAX_SIZE}"\n'
+            f'[vmapple]\naux = "{abs_aux_link}"\n',
+            encoding="utf-8",
+        )
+
+        abs_tuned: list[Path] = []
+        with (
+            patch("simbox.optimize.platform.machine", return_value="x86_64"),
+            patch(
+                "simbox.optimize.detect_btrfs_nocomp",
+                side_effect=lambda p: None if os.path.islink(p) else False,
+            ),
+            patch(
+                "simbox.optimize.set_btrfs_compression_none",
+                side_effect=lambda p: abs_tuned.append(p) or True,
+            ),
+        ):
+            rep_abs = optimize_vm(mgr, "absleaf", mounts_path=mounts, proc_root=tmp_path / "p")
+        assert rep_abs.ok is True
+        assert abs_tuned == [abs_aux_trimmed]
+        abs_steps = {s.name: s for s in rep_abs.steps}
+        assert abs_steps["btrfs_compression"].status == "skipped"
+        assert abs_steps["btrfs_aux_compression"].status == "applied"
+        assert "aux.img.trimmed" in abs_steps["btrfs_aux_compression"].detail
+
+        # --defrag on absolute in-directory leaf symlink disk.img MUST be refused by os.lstat
+        with (
+            patch("simbox.optimize.platform.machine", return_value="x86_64"),
+            pytest.raises(VmError, match="Refusing to defragment symlink"),
+        ):
+            optimize_vm(mgr, "absleaf", defrag=True, mounts_path=mounts, proc_root=tmp_path / "p")
+
+        # 3. Swapped intermediate ancestor on S_ISLNK trimmed_candidate pointing back inside
+        #    resolved_vm_dir MUST still be explicitly flagged as an ancestor escape (never
+        #    silently skipped just because the symlink target resolves back inside vm_dir).
+        vm_swapsym = mgr.vm_dir("ancswapsym")
+        vm_swapsym.mkdir(parents=True)
+        sub_dir = vm_swapsym / "sub"
+        sub_dir.mkdir()
+        disk_swapsym = vm_swapsym / "disk.img"
+        aux_swapsym = sub_dir / "aux.img"
+        disk_swapsym.write_bytes(b"disk")
+        aux_swapsym.write_bytes(b"aux")
+        outside_swap_dir = tmp_path / "outside_swap_sym_dir"
+        outside_swap_dir.mkdir()
+        # Symlink inside outside_swap_dir points BACK inside vm_swapsym!
+        (outside_swap_dir / "aux.img.trimmed").symlink_to(disk_swapsym.resolve())
+        (vm_swapsym / "vm.toml").write_text(
+            'name = "ancswapsym"\nprofile = "vmapple-arm64"\ncpus = 8\nmemory_mib = 8192\n'
+            'disk = "disk.img"\n'
+            f'[logs]\nlevel = "{OPTIMAL_REIMS_VGPU_LOG_LEVEL}"\n'
+            "[extra_env]\n"
+            f'MESA_SHADER_CACHE_MAX_SIZE = "{RECOMMENDED_MESA_SHADER_CACHE_MAX_SIZE}"\n'
+            '[vmapple]\naux = "sub/aux.img"\n',
+            encoding="utf-8",
+        )
+
+        swapsym_targets: list[Path] = []
+
+        def swap_sub_to_outside_with_inward_symlink(p: Path) -> bool:
+            swapsym_targets.append(p)
+            if p == aux_swapsym.resolve():
+                aux_swapsym.unlink()
+                sub_dir.rmdir()
+                sub_dir.symlink_to(outside_swap_dir)
+            return True
+
+        with (
+            patch("simbox.optimize.platform.machine", return_value="x86_64"),
+            patch("simbox.optimize.detect_btrfs_nocomp", return_value=False),
+            patch(
+                "simbox.optimize.set_btrfs_compression_none",
+                side_effect=swap_sub_to_outside_with_inward_symlink,
+            ),
+            patch.object(VmManager, "set_vm_options", return_value="ok") as mock_swapsym_opts,
+        ):
+            rep_swapsym = optimize_vm(
+                mgr, "ancswapsym", cpus=4, mounts_path=mounts, proc_root=tmp_path / "p"
+            )
+        assert rep_swapsym.ok is False
+        mock_swapsym_opts.assert_called_once()
+        swapsym_steps = {s.name: s for s in rep_swapsym.steps}
+        assert swapsym_steps["btrfs_aux_compression"].status == "failed"
+        assert "ancestor escaping VM directory" in swapsym_steps["btrfs_aux_compression"].detail
+        assert swapsym_steps["vm_settings"].status == "applied"
+        assert "cpus=4" in swapsym_steps["vm_settings"].detail

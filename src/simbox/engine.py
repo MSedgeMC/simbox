@@ -38,6 +38,8 @@ from simbox.errors import (
     UnsafeArchiveError,
 )
 from simbox.paths import (
+    REIMS_CTL_DATA_DIR_ENV,
+    XDG_DATA_HOME_ENV,
     SimboxPaths,
     atomic_write_json,
     atomic_write_text,
@@ -104,8 +106,6 @@ _LINUX_X64_CASE_RE = re.compile(
     flags=re.DOTALL | re.MULTILINE,
 )
 _ENABLE_SPICE_FLAG_RE = re.compile(r"(?<=[\s(])--enable-spice(?=\s|\)|$)")
-_DISABLE_SPICE_FLAG_RE = re.compile(r"(?<=[\s(])--disable-spice(?=\s|\)|$)")
-_ENABLE_SPICE_PROTOCOL_FLAG_RE = re.compile(r"(?<=[\s(])--enable-spice-protocol(?=\s|\)|$)")
 _MARCH_FLAG_RE = re.compile(r"(?:^|\s)-march=(\S+)")
 _RUSTFLAGS_TARGET_CPU_RE = re.compile(r"(?:^|\s)(?:-C\s*|--codegen(?:\s+|=))target[-_]cpu=")
 _TARGET_CPU_PREFIXES: tuple[str, ...] = ("target-cpu=", "target_cpu=")
@@ -824,6 +824,28 @@ def should_disable_spice_for_source_build() -> bool:
     return detect_spice_openssl_mismatch(f"{proc.stdout}\n{proc.stderr}")
 
 
+def _append_configure_flags(configure_block: str, flags: Sequence[str]) -> str:
+    """Append flags inside a bash `(...)` configure array while preserving formatting."""
+    if not flags:
+        return configure_block
+    inner = configure_block[:-1]
+    if "\n" in inner:
+        before_last_nl, closing_indent = inner.rsplit("\n", 1)
+        if closing_indent.strip() == "":
+            flag_indent = "      "
+            for line in reversed(before_last_nl.splitlines()):
+                stripped = line.lstrip(" \t")
+                if stripped and not stripped.startswith(("(", "#")):
+                    flag_indent = line[: len(line) - len(stripped)]
+                    break
+            injected = "".join(f"{flag_indent}{flag}\n" for flag in flags)
+            return f"{before_last_nl}\n{injected}{closing_indent})"
+        sep = "" if inner[-1].isspace() else " "
+        return f"{inner}{sep}{' '.join(flags)})"
+    sep = "" if inner.endswith("(") or inner[-1].isspace() else " "
+    return f"{inner}{sep}{' '.join(flags)})"
+
+
 def _patch_install_ctl_disable_spice(
     script_text: str,
     *,
@@ -840,20 +862,37 @@ def _patch_install_ctl_disable_spice(
 
     prefix = match.group(1)
     configure_block = match.group(2)
-    has_enable = bool(_ENABLE_SPICE_FLAG_RE.search(configure_block))
-    has_disable = bool(_DISABLE_SPICE_FLAG_RE.search(configure_block))
-    if not has_enable and not has_disable:
-        raise EngineInstallError(
-            f"{target_label} QEMU_CONFIGURE=(...) block in scripts/install-ctl.sh contains "
-            "neither --enable-spice nor --disable-spice",
-            hint="Upstream reims-vgpu scripts/install-ctl.sh format may have changed.",
-        )
-    if not has_enable:
+    tokens = _tokenize_configure_block(configure_block)
+    if _configure_tri_state_flag(tokens, "--disable-spice", "--enable-spice") is True:
         return script_text, False
+    if "--enable-spice" in tokens and _ENABLE_SPICE_FLAG_RE.search(configure_block):
+        has_protocol = "--enable-spice-protocol" in tokens
+        replacement = (
+            "--disable-spice" if has_protocol else "--disable-spice --enable-spice-protocol"
+        )
+        new_block = _ENABLE_SPICE_FLAG_RE.sub(replacement, configure_block)
+        if (
+            _configure_tri_state_flag(
+                _tokenize_configure_block(new_block),
+                "--disable-spice",
+                "--enable-spice",
+            )
+            is not True
+        ):
+            fallback_flags = (
+                ["--disable-spice"]
+                if has_protocol
+                else ["--disable-spice", "--enable-spice-protocol"]
+            )
+            new_block = _append_configure_flags(configure_block, fallback_flags)
+    else:
+        fallback_flags = (
+            ["--disable-spice", "--enable-spice-protocol"]
+            if ("--enable-spice" in tokens and "--enable-spice-protocol" not in tokens)
+            else ["--disable-spice"]
+        )
+        new_block = _append_configure_flags(configure_block, fallback_flags)
 
-    has_protocol = bool(_ENABLE_SPICE_PROTOCOL_FLAG_RE.search(configure_block))
-    replacement = "--disable-spice" if has_protocol else "--disable-spice --enable-spice-protocol"
-    new_block = _ENABLE_SPICE_FLAG_RE.sub(replacement, configure_block)
     patched = script_text[: match.start()] + prefix + new_block + script_text[match.end() :]
     return patched, patched != script_text
 
@@ -1044,25 +1083,7 @@ def _patch_install_ctl_perf_flags(
     if not missing_flags:
         return script_text, False
 
-    inner = configure_block[:-1]
-    if "\n" in inner:
-        before_last_nl, closing_indent = inner.rsplit("\n", 1)
-        if closing_indent.strip() == "":
-            flag_indent = "      "
-            for line in reversed(before_last_nl.splitlines()):
-                stripped = line.lstrip(" \t")
-                if stripped and not stripped.startswith(("(", "#")):
-                    flag_indent = line[: len(line) - len(stripped)]
-                    break
-            injected = "".join(f"{flag_indent}{flag}\n" for flag in missing_flags)
-            new_block = f"{before_last_nl}\n{injected}{closing_indent})"
-        else:
-            sep = "" if inner[-1].isspace() else " "
-            new_block = f"{inner}{sep}{' '.join(missing_flags)})"
-    else:
-        sep = "" if inner.endswith("(") or inner[-1].isspace() else " "
-        new_block = f"{inner}{sep}{' '.join(missing_flags)})"
-
+    new_block = _append_configure_flags(configure_block, missing_flags)
     patched = script_text[: match.start()] + prefix + new_block + script_text[match.end() :]
     return patched, patched != script_text
 
@@ -1405,28 +1426,137 @@ def _hash_regular_file_sha256(
                 os.close(fd)
 
 
-def _source_manifest_matches_binaries(
+def _resolve_source_installed_reims_ctl(env: Mapping[str, str], src_dir: Path) -> Path | None:
+    """Return the exact reims-ctl binary path installed by scripts/install-ctl.sh.
+
+    Mirrors upstream ``scripts/install-ctl.sh``:
+    ``BIN="${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin/reims-ctl"``.
+    Neither Cargo nor Bash tilde-expands these env values, and relative paths
+    are resolved against ``src_dir`` (the script's working directory).
+    """
+    install_root = env.get("CARGO_INSTALL_ROOT") or env.get("CARGO_HOME")
+    if install_root:
+        base = Path(install_root)
+        if not base.is_absolute():
+            base = src_dir / base
+        return base / "bin" / "reims-ctl"
+    home_dir = env.get("HOME")
+    if home_dir:
+        base = Path(home_dir)
+        if not base.is_absolute():
+            base = src_dir / base
+    else:
+        try:
+            base = Path.home()
+        except (RuntimeError, OSError):
+            return None
+    return base / ".cargo" / "bin" / "reims-ctl"
+
+
+def _resolve_source_installed_qemu_binary(
+    arch: str,
+    env: Mapping[str, str],
+    src_dir: Path | None = None,
+) -> Path | None:
+    """Locate the QEMU binary installed by scripts/install-ctl.sh for ``arch``.
+
+    Computes candidates strictly from ``env`` with the same precedence as
+    ``paths.find_qemu_binary`` (``REIMS_CTL_DATA_DIR`` -> ``XDG_DATA_HOME/reims-ctl``
+    -> ``$HOME/.local/share/reims-ctl``).
+    """
+    binary_name = f"qemu-system-{arch}"
+    candidates: list[Path] = []
+
+    env_home = env.get("HOME")
+    home_path: Path | None
+    if env_home:
+        home_path = Path(env_home)
+        if src_dir is not None and not home_path.is_absolute():
+            home_path = src_dir / home_path
+    else:
+        try:
+            home_path = Path.home()
+        except (RuntimeError, OSError):
+            home_path = None
+
+    env_reims_data = env.get(REIMS_CTL_DATA_DIR_ENV, "").strip()
+    if env_reims_data:
+        if home_path is not None and (env_reims_data == "~" or env_reims_data.startswith("~/")):
+            suffix = env_reims_data[2:].lstrip("/") if env_reims_data.startswith("~/") else ""
+            reims_base = home_path / suffix if suffix else home_path
+        else:
+            reims_base = Path(env_reims_data)
+            if src_dir is not None and not reims_base.is_absolute():
+                reims_base = src_dir / reims_base
+        reims_cand = reims_base / "qemu" / "current" / "bin" / binary_name
+        candidates.append(reims_cand)
+
+    env_xdg = env.get(XDG_DATA_HOME_ENV, "").strip()
+    xdg_base: Path | None
+    if env_xdg and Path(env_xdg).is_absolute():
+        xdg_base = Path(env_xdg)
+    elif home_path is not None:
+        xdg_base = home_path / ".local" / "share"
+    else:
+        xdg_base = None
+
+    if xdg_base is not None:
+        xdg_cand = xdg_base / "reims-ctl" / "qemu" / "current" / "bin" / binary_name
+        if xdg_cand not in candidates:
+            candidates.append(xdg_cand)
+
+    for candidate in candidates:
+        try:
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
+def _verify_source_manifest_binaries(
     manifest: Mapping[str, Any],
     discovered: Mapping[str, Path | None],
-) -> bool:
-    """Return True if a source manifest's recorded binary SHA-256 digests match discovered files."""
+) -> tuple[bool, bool]:
+    """Verify source manifest binary SHA-256 digests, returning ``(manifest_ok, qemu_ok)``.
+
+    Legacy manifests without ``binary_sha256`` remain backward-compatible ``(True, True)``.
+    Otherwise, ``reims_ctl`` must match to attach the manifest at all, and at least one
+    recorded QEMU binary digest (with all recorded QEMU digests matching) is required
+    before trusting QEMU-specific build metadata.
+    """
     if "binary_sha256" not in manifest:
-        return True
+        return True, True
     raw_hashes = manifest["binary_sha256"]
     if not isinstance(raw_hashes, dict) or not raw_hashes or "reims_ctl" not in raw_hashes:
-        return False
+        return False, False
     for key, expected_hash in raw_hashes.items():
         if not isinstance(key, str) or key not in discovered:
-            return False
+            return False, False
         if not isinstance(expected_hash, str) or not _HEX64_RE.match(expected_hash):
-            return False
-        bin_path = discovered[key]
-        if bin_path is None:
-            return False
-        actual_hash = _hash_regular_file_sha256(bin_path)
-        if actual_hash is None or not hmac.compare_digest(actual_hash, expected_hash.lower()):
-            return False
-    return True
+            return False, False
+
+    ctl_path = discovered.get("reims_ctl")
+    if ctl_path is None:
+        return False, False
+    actual_ctl_hash = _hash_regular_file_sha256(ctl_path)
+    if actual_ctl_hash is None or not hmac.compare_digest(
+        actual_ctl_hash, raw_hashes["reims_ctl"].lower()
+    ):
+        return False, False
+
+    qemu_keys = [k for k in ("qemu_x86_64", "qemu_aarch64") if k in raw_hashes]
+    if not qemu_keys:
+        return True, False
+
+    for qkey in qemu_keys:
+        qpath = discovered.get(qkey)
+        if qpath is None:
+            return True, False
+        actual_qhash = _hash_regular_file_sha256(qpath)
+        if actual_qhash is None or not hmac.compare_digest(actual_qhash, raw_hashes[qkey].lower()):
+            return True, False
+    return True, True
 
 
 def _load_manifest(engine_root: Path | None) -> tuple[Path | None, dict[str, Any]]:
@@ -1471,12 +1601,11 @@ def get_engine_status(paths: SimboxPaths) -> EngineStatus:
                 engine_root = candidate_root
 
     manifest_path, manifest = _load_manifest(engine_root)
+    qemu_verified = True
     if not manifest and reims_ctl is not None and not reims_under_current:
         src_manifest_path, src_manifest = _load_manifest_file(_source_manifest_path(paths))
-        if (
-            src_manifest_path is not None
-            and src_manifest
-            and _source_manifest_matches_binaries(
+        if src_manifest_path is not None and src_manifest:
+            manifest_ok, src_qemu_verified = _verify_source_manifest_binaries(
                 src_manifest,
                 {
                     "reims_ctl": reims_ctl,
@@ -1484,13 +1613,14 @@ def get_engine_status(paths: SimboxPaths) -> EngineStatus:
                     "qemu_aarch64": qemu_arm64,
                 },
             )
-        ):
-            manifest_path, manifest = src_manifest_path, src_manifest
-            try:
-                if engine_root is None and paths.engine_source_dir.is_dir():
-                    engine_root = paths.engine_source_dir
-            except OSError:
-                pass
+            if manifest_ok:
+                manifest_path, manifest = src_manifest_path, src_manifest
+                qemu_verified = src_qemu_verified
+                try:
+                    if engine_root is None and paths.engine_source_dir.is_dir():
+                        engine_root = paths.engine_source_dir
+                except OSError:
+                    pass
 
     raw_tb = manifest.get("tcg_tb_size_mb")
     tcg_tb_size_mb = (
@@ -1502,22 +1632,26 @@ def get_engine_status(paths: SimboxPaths) -> EngineStatus:
         )
         else None
     )
-    raw_qemu_march = manifest.get("qemu_native_march")
+    raw_qemu_march = manifest.get("qemu_native_march") if qemu_verified else None
     qemu_native_march = raw_qemu_march if isinstance(raw_qemu_march, bool) else None
     raw_rust_native = manifest.get("rust_native_cpu")
     rust_native_cpu = raw_rust_native if isinstance(raw_rust_native, bool) else None
     if qemu_native_march is not None or rust_native_cpu is not None:
         native_cpu = _derive_native_cpu(qemu_native_march, rust_native_cpu)
-    else:
+    elif qemu_verified:
         raw_native = manifest.get("native_cpu")
         native_cpu = raw_native if isinstance(raw_native, bool) else None
-    raw_qom = manifest.get("qom_cast_debug_disabled")
+    else:
+        native_cpu = None
+    raw_qom = manifest.get("qom_cast_debug_disabled") if qemu_verified else None
     qom_cast_debug_disabled = raw_qom if isinstance(raw_qom, bool) else None
-    raw_uring = manifest.get("io_uring_enabled")
+    raw_uring = manifest.get("io_uring_enabled") if qemu_verified else None
     io_uring_enabled = raw_uring if isinstance(raw_uring, bool) else None
-    raw_uring_state = manifest.get("io_uring_state")
-    if io_uring_enabled is True:
-        io_uring_state: str | None = "enabled"
+    raw_uring_state = manifest.get("io_uring_state") if qemu_verified else None
+    if not qemu_verified:
+        io_uring_state: str | None = None
+    elif io_uring_enabled is True:
+        io_uring_state = "enabled"
     elif io_uring_enabled is False:
         io_uring_state = "disabled"
     elif (
@@ -2375,15 +2509,42 @@ def install_engine_from_source(
             _remove_path_force(paths.engine_current_link)
 
         binary_sha256: dict[str, str] = {}
-        for bin_key, bin_path in (
-            ("reims_ctl", find_reims_ctl(paths)),
-            ("qemu_x86_64", find_qemu_binary("x86_64", paths)),
-            ("qemu_aarch64", find_qemu_binary("aarch64", paths)),
-        ):
+        installed_reims_ctl = _resolve_source_installed_reims_ctl(env, src_dir)
+        ctl_digest = (
+            _hash_regular_file_sha256(installed_reims_ctl)
+            if installed_reims_ctl is not None
+            else None
+        )
+        if ctl_digest is not None:
+            binary_sha256["reims_ctl"] = ctl_digest
+
+        qemu_targets: tuple[tuple[str, str], ...] = (
+            (("qemu_aarch64", "aarch64"),)
+            if host_key in ("Linux/aarch64", "Darwin/arm64")
+            else (("qemu_x86_64", "x86_64"), ("qemu_aarch64", "aarch64"))
+        )
+        qemu_hash_failed = False
+        for bin_key, qemu_arch in qemu_targets:
+            bin_path = _resolve_source_installed_qemu_binary(qemu_arch, env, src_dir)
             if bin_path is not None:
                 digest = _hash_regular_file_sha256(bin_path)
                 if digest is not None:
                     binary_sha256[bin_key] = digest
+                else:
+                    qemu_hash_failed = True
+
+        has_qemu_digest = any(k in binary_sha256 for k in ("qemu_x86_64", "qemu_aarch64"))
+        qemu_digests_valid = has_qemu_digest and not qemu_hash_failed
+        manifest_spice_disabled: bool | None = (
+            effective_disable_spice if qemu_digests_valid else None
+        )
+        if not qemu_digests_valid:
+            for qkey in ("qemu_x86_64", "qemu_aarch64"):
+                binary_sha256.pop(qkey, None)
+            qemu_native_march = None
+            qom_cast_debug_disabled = None
+            io_uring_enabled = None
+            io_uring_state = None
 
         atomic_write_json(
             _source_manifest_path(paths),
@@ -2391,7 +2552,7 @@ def install_engine_from_source(
                 "source": "source",
                 "tag": validated_ref,
                 "version": None,
-                "spice_disabled": effective_disable_spice,
+                "spice_disabled": manifest_spice_disabled,
                 "tcg_tb_size_mb": applied_tcg_tb_size_mb,
                 "native_cpu": _derive_native_cpu(qemu_native_march, rust_native_cpu),
                 "qemu_native_march": qemu_native_march,

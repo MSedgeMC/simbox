@@ -14,8 +14,13 @@ from pathlib import Path
 from typing import Any
 
 from simbox.engine import EngineStatus, get_engine_status
-from simbox.errors import HostCheckError
-from simbox.optimize import _MAX_TOML_BYTES, _read_bounded_regular_bytes, detect_btrfs_nocomp
+from simbox.errors import HostCheckError, VmError
+from simbox.optimize import (
+    _MAX_TOML_BYTES,
+    MAX_VM_CPUS,
+    _read_bounded_regular_bytes,
+    detect_btrfs_nocomp,
+)
 from simbox.paths import (
     SimboxPaths,
     find_engine_tool,
@@ -25,6 +30,7 @@ from simbox.paths import (
     reims_data_dir,
 )
 from simbox.profiles import Architecture, VmProfile, get_profile, recommend_resources
+from simbox.vm import validate_vm_name
 
 MIN_KERNEL_VERSION: tuple[int, int, int] = (7, 2, 0)
 DEFAULT_MIN_FREE_GB = 80
@@ -580,7 +586,7 @@ def _check_disk(paths: SimboxPaths, min_free_gb: int) -> tuple[CheckResult, floa
                 _read_bounded_text(_PROC_MOUNTS, _MAX_PROC_BYTES),
                 target.resolve(),
             )
-        except (OSError, UnicodeDecodeError):
+        except (OSError, RuntimeError, UnicodeDecodeError):
             fstype = None
 
     cow_supported = fstype in COW_REFLINK_FSTYPES
@@ -933,7 +939,11 @@ def _collect_reims_vm_dirs() -> list[tuple[Path, str | None]]:
                     continue
                 raw_name = item.get("name")
                 reg_name = (
-                    raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else None
+                    raw_name.strip()
+                    if isinstance(raw_name, str)
+                    and raw_name.strip()
+                    and not any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_name)
+                    else None
                 )
                 try:
                     expanded_dir = Path(raw_dir).expanduser()
@@ -956,7 +966,7 @@ def _collect_reims_vm_dirs() -> list[tuple[Path, str | None]]:
     for cand_dir, reg_name in candidates:
         try:
             resolved = cand_dir.resolve()
-        except OSError:
+        except (OSError, RuntimeError):
             continue
         if resolved in seen_resolved or not resolved.is_dir():
             continue
@@ -1018,7 +1028,7 @@ def _check_vm_storage() -> CheckResult:
 
         try:
             resolved_disk = disk_path.resolve()
-        except OSError:
+        except (OSError, RuntimeError):
             continue
         if not disk_p.is_absolute() and not resolved_disk.is_relative_to(entry):
             continue
@@ -1120,12 +1130,22 @@ def _read_source_manifest_tb_size(
     return None
 
 
+def _valid_optimize_vm_name(reg_name: str | None) -> str | None:
+    """Return reg_name if it is a registered name accepted by validate_vm_name(), else None."""
+    if reg_name is None:
+        return None
+    try:
+        return validate_vm_name(reg_name)
+    except VmError:
+        return None
+
+
 def _check_arm64_tcg(
     paths: SimboxPaths,
     engine_status: EngineStatus | None | _EngineStatusUnsetType = _ENGINE_STATUS_UNSET,
 ) -> CheckResult:
     vm_dirs = _collect_reims_vm_dirs()
-    arm64_vms: list[tuple[str, dict[str, Any]]] = []
+    arm64_vms: list[tuple[str, str | None, dict[str, Any]]] = []
     for entry, reg_name in vm_dirs:
         vm_toml = entry / "vm.toml"
         try:
@@ -1142,7 +1162,7 @@ def _check_arm64_tcg(
             vm_label = reg_name
         else:
             vm_label = entry.name
-        arm64_vms.append((vm_label, doc))
+        arm64_vms.append((vm_label, reg_name, doc))
 
     if not arm64_vms:
         return CheckResult(
@@ -1164,18 +1184,21 @@ def _check_arm64_tcg(
         else None
     )
 
-    net_disabled_vms: list[str] = []
-    high_cpu_vms: list[tuple[str, int]] = []
-    for vm_label, doc in arm64_vms:
+    net_disabled_vms: list[tuple[str, str | None]] = []
+    high_cpu_vms: list[tuple[str, str | None, int]] = []
+    out_of_range_cpu_vms: list[tuple[str, str | None]] = []
+    for vm_label, reg_name, doc in arm64_vms:
         net_tbl = doc.get("network")
         if isinstance(net_tbl, dict) and net_tbl.get("enabled") is False:
-            net_disabled_vms.append(vm_label)
-        if not is_arm64:
-            raw_cpus = doc.get("cpus")
-            if isinstance(raw_cpus, int) and not isinstance(raw_cpus, bool) and raw_cpus > 4:
-                high_cpu_vms.append((vm_label, raw_cpus))
+            net_disabled_vms.append((vm_label, reg_name))
+        raw_cpus = doc.get("cpus")
+        if isinstance(raw_cpus, int) and not isinstance(raw_cpus, bool):
+            if raw_cpus <= 0 or raw_cpus > MAX_VM_CPUS:
+                out_of_range_cpu_vms.append((vm_label, reg_name))
+            elif not is_arm64 and raw_cpus > 4:
+                high_cpu_vms.append((vm_label, reg_name, raw_cpus))
 
-    if net_disabled_vms or high_cpu_vms:
+    if net_disabled_vms or high_cpu_vms or out_of_range_cpu_vms:
         summary_parts: list[str] = []
         detail_parts: list[str] = []
         hint_parts: list[str] = []
@@ -1189,29 +1212,54 @@ def _check_arm64_tcg(
                 reims_ctl_path = resolved_status.reims_ctl
             else:
                 reims_ctl_path = None
-            summary_parts.append(f"network.enabled=false on {', '.join(net_disabled_vms)}")
+            summary_parts.append(
+                f"network.enabled=false on {', '.join(label for label, _ in net_disabled_vms)}"
+            )
             detail_parts.append(
                 "Disabling networking on vmapple-arm64 shifts reims-graphics-pci from "
                 "PCI slot 00:05.0 to 00:04.0 and can hang macOS 27 boot at 50%."
             )
-            if reims_ctl_path is not None:
+            target_reg_name = net_disabled_vms[0][1]
+            if (
+                reims_ctl_path is not None
+                and target_reg_name is not None
+                and not target_reg_name.startswith("-")
+            ):
                 hint_parts.append(
                     f"{shlex.quote(str(reims_ctl_path))} set "
-                    f"{shlex.quote(net_disabled_vms[0])} --network true"
+                    f"{shlex.quote(target_reg_name)} --network true"
                 )
+            elif reims_ctl_path is not None:
+                hint_parts.append("Set [network] enabled = true in the VM's vm.toml")
             else:
                 hint_parts.append(
                     "Install the engine ('simbox engine install') or set "
                     "[network] enabled = true in the VM's vm.toml"
                 )
         if high_cpu_vms:
-            cpu_desc = ", ".join(f"{name} ({cnt} vCPUs)" for name, cnt in high_cpu_vms)
+            cpu_desc = ", ".join(f"{name} ({cnt} vCPUs)" for name, _, cnt in high_cpu_vms)
             summary_parts.append(f"cpus > 4 on {cpu_desc}")
             detail_parts.append(
                 ">4 vCPUs under ARM64 TCG causes >2x slower boot due to host APU "
                 "all-core downclocking and MTTCG contention."
             )
-            hint_parts.append(f"simbox vm optimize {shlex.quote(high_cpu_vms[0][0])} --cpus 4")
+            target_cpu_name = _valid_optimize_vm_name(high_cpu_vms[0][1])
+            if target_cpu_name is not None:
+                hint_parts.append(f"simbox vm optimize {shlex.quote(target_cpu_name)} --cpus 4")
+            else:
+                hint_parts.append("Set cpus = 4 in the VM's vm.toml")
+        if out_of_range_cpu_vms:
+            oor_desc = ", ".join(
+                f"{name} (out-of-range vCPU count)" for name, _ in out_of_range_cpu_vms
+            )
+            summary_parts.append(f"invalid cpus on {oor_desc}")
+            detail_parts.append(f"Configured vCPU count must be between 1 and {MAX_VM_CPUS}.")
+            if not high_cpu_vms:
+                target_oor_name = _valid_optimize_vm_name(out_of_range_cpu_vms[0][1])
+                if target_oor_name is not None:
+                    hint_parts.append(f"simbox vm optimize {shlex.quote(target_oor_name)} --cpus 4")
+                else:
+                    hint_parts.append("Set cpus = 4 in the VM's vm.toml")
         if tb_size_mb is not None:
             detail_parts.append(f"Source build configured with tb-size={tb_size_mb}.")
         summary_prefix = "ARM64 vmapple issue(s)" if is_arm64 else "ARM64 TCG issue(s)"

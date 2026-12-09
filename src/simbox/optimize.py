@@ -452,9 +452,9 @@ def resolve_live_vm_pid(vm_dir: Path, *, proc_root: Path = Path("/proc")) -> int
         return None
 
     pid_strs = {str(pid_file)}
-    with contextlib.suppress(OSError):
+    with contextlib.suppress(OSError, RuntimeError):
         pid_strs.add(str(pid_file.resolve()))
-    with contextlib.suppress(OSError):
+    with contextlib.suppress(OSError, RuntimeError):
         pid_strs.add(str(vm_dir.resolve() / "qemu.pid"))
 
     if any(_arg_references_pidfile(arg, pid_strs) for arg in argv):
@@ -932,7 +932,13 @@ def _resolve_vm_toml_file_path(
     if _has_control_chars(raw_value):
         raise VmError(f"Invalid {label} path in {toml_path}: {raw_value!r}")
     raw_p = Path(raw_value)
-    if not raw_p.name:
+    raw_stripped = raw_value.rstrip("/")
+    if (
+        not raw_stripped
+        or raw_p.name in {"", ".", ".."}
+        or raw_stripped in {".", ".."}
+        or raw_stripped.endswith(("/.", "/.."))
+    ):
         raise VmError(f"Invalid {label} path in {toml_path}: {raw_value!r} must refer to a file")
     if raw_p.is_absolute():
         return raw_p, False
@@ -941,9 +947,21 @@ def _resolve_vm_toml_file_path(
             f"Refusing relative {label} path containing '..' in {toml_path}: {raw_value!r}"
         )
     candidate = vm_dir / raw_p
+    cur_ancestor = vm_dir
+    for part in raw_p.parent.parts:
+        cur_ancestor = cur_ancestor / part
+        try:
+            resolved_ancestor = cur_ancestor.resolve()
+        except (OSError, RuntimeError) as exc:
+            raise VmError(f"Cannot resolve {label} path {candidate}: {exc}") from exc
+        if not resolved_ancestor.is_relative_to(resolved_vm_dir):
+            raise VmError(
+                f"Refusing relative {label} path with ancestor escaping VM directory "
+                f"{resolved_vm_dir}: {raw_value!r}"
+            )
     try:
         resolved_candidate = candidate.resolve()
-    except OSError as exc:
+    except (OSError, RuntimeError) as exc:
         raise VmError(f"Cannot resolve {label} path {candidate}: {exc}") from exc
     if not resolved_candidate.is_relative_to(resolved_vm_dir):
         raise VmError(
@@ -953,7 +971,7 @@ def _resolve_vm_toml_file_path(
         raise VmError(
             f"Invalid {label} path in {toml_path}: {raw_value!r} resolves to the VM directory"
         )
-    return candidate, True
+    return resolved_vm_dir / raw_p, True
 
 
 def _detect_path_fstype(target_path: Path, mounts_path: Path) -> str | None:
@@ -965,7 +983,7 @@ def _detect_path_fstype(target_path: Path, mounts_path: Path) -> str | None:
         return None
     try:
         resolved = target_path.resolve()
-    except OSError:
+    except (OSError, RuntimeError):
         resolved = target_path
     return parse_mount_fstype(mounts_text, resolved)
 
@@ -988,7 +1006,7 @@ def _defrag_btrfs_disk(vm_dir: Path, vm_name: str, disk_path: Path, fstype: str 
     try:
         resolved_vm_dir = vm_dir.resolve()
         resolved_disk = disk_path.resolve()
-    except OSError as exc:
+    except (OSError, RuntimeError) as exc:
         raise VmError(f"Cannot resolve disk image {disk_path} for defragmentation: {exc}") from exc
 
     if not resolved_disk.is_relative_to(resolved_vm_dir):
@@ -1144,7 +1162,7 @@ def optimize_vm(
     profile = str(doc.get("profile") or "unknown")
     try:
         resolved_vm_dir = vm_dir.resolve()
-    except OSError as exc:
+    except (OSError, RuntimeError) as exc:
         raise VmError(f"Cannot resolve VM directory {vm_dir}: {exc}") from exc
     disk_path, _ = _resolve_vm_toml_file_path(
         doc.get("disk"), vm_dir, resolved_vm_dir, toml_path, "disk"
@@ -1304,14 +1322,32 @@ def optimize_vm(
             aux_failed.append(f"{trimmed_candidate.name} ({exc})")
 
         if trimmed_st is not None:
-            if stat.S_ISLNK(trimmed_st.st_mode):
+            ancestor_escaped_reason: str | None = None
+            if aux_is_relative:
+                try:
+                    rel_parent_parts = trimmed_candidate.relative_to(resolved_vm_dir).parent.parts
+                    cur_ancestor = resolved_vm_dir
+                    for part in rel_parent_parts:
+                        cur_ancestor = cur_ancestor / part
+                        if not cur_ancestor.resolve(strict=True).is_relative_to(resolved_vm_dir):
+                            ancestor_escaped_reason = (
+                                "refusing relative trimmed aux path with ancestor escaping "
+                                f"VM directory {resolved_vm_dir}"
+                            )
+                            break
+                except (OSError, RuntimeError, ValueError) as exc:
+                    ancestor_escaped_reason = f"cannot resolve path: {exc}"
+
+            if ancestor_escaped_reason is not None:
+                aux_failed.append(f"{trimmed_candidate.name} ({ancestor_escaped_reason})")
+            elif stat.S_ISLNK(trimmed_st.st_mode):
                 if aux_is_relative:
                     try:
                         try:
                             resolved_trimmed = trimmed_candidate.resolve(strict=True)
                         except FileNotFoundError:
                             resolved_trimmed = trimmed_candidate.resolve(strict=False)
-                    except OSError as exc:
+                    except (OSError, RuntimeError) as exc:
                         aux_failed.append(
                             f"{trimmed_candidate.name} (cannot resolve symlink: {exc})"
                         )
@@ -1326,7 +1362,38 @@ def optimize_vm(
                                 f"{resolved_vm_dir})"
                             )
             elif stat.S_ISREG(trimmed_st.st_mode):
-                _tune_regular_aux(trimmed_candidate)
+                if aux_is_relative:
+                    escaped_reason: str | None = None
+                    resolved_trimmed_reg: Path | None = None
+                    try:
+                        resolved_trimmed_reg = trimmed_candidate.resolve(strict=True)
+                        if (
+                            not resolved_trimmed_reg.is_relative_to(resolved_vm_dir)
+                            or resolved_trimmed_reg == resolved_vm_dir
+                        ):
+                            escaped_reason = (
+                                f"refusing relative trimmed aux path escaping VM directory "
+                                f"{resolved_vm_dir}"
+                            )
+                    except (OSError, RuntimeError, ValueError) as exc:
+                        escaped_reason = f"cannot resolve path: {exc}"
+
+                    if escaped_reason is not None or resolved_trimmed_reg is None:
+                        aux_failed.append(
+                            f"{trimmed_candidate.name} ({escaped_reason or 'invalid path'})"
+                        )
+                    else:
+                        try:
+                            final_st = os.lstat(resolved_trimmed_reg)
+                        except OSError as exc:
+                            aux_failed.append(f"{trimmed_candidate.name} ({exc})")
+                        else:
+                            if not stat.S_ISLNK(final_st.st_mode) and stat.S_ISREG(
+                                final_st.st_mode
+                            ):
+                                _tune_regular_aux(resolved_trimmed_reg)
+                else:
+                    _tune_regular_aux(trimmed_candidate)
 
         deferred_suffix = (
             f" ({trimmed_deferred} not yet created; rerun after first start)"
@@ -1637,13 +1704,20 @@ def optimize_vm(
             effective_cpus = (
                 raw_cpus if (isinstance(raw_cpus, int) and not isinstance(raw_cpus, bool)) else None
             )
-        if effective_cpus is not None and effective_cpus > 4:
+        if effective_cpus is not None:
             arch_label = host_arch or "non-arm64"
-            notes.append(
-                f"ARM64 TCG on {arch_label} is configured with {effective_cpus} vCPUs; >4 vCPUs "
-                "causes host APU all-core downclocking and MTTCG contention "
-                f"(run 'simbox vm optimize {clean_name} --cpus 4' while stopped)."
-            )
+            if effective_cpus <= 0 or effective_cpus > MAX_VM_CPUS:
+                notes.append(
+                    f"ARM64 TCG on {arch_label} has an out-of-range vCPU count in vm.toml "
+                    f"(valid range 1..{MAX_VM_CPUS}; run "
+                    f"'simbox vm optimize {clean_name} --cpus 4' while stopped)."
+                )
+            elif effective_cpus > 4:
+                notes.append(
+                    f"ARM64 TCG on {arch_label} is configured with {effective_cpus} vCPUs; "
+                    ">4 vCPUs causes host APU all-core downclocking and MTTCG contention "
+                    f"(run 'simbox vm optimize {clean_name} --cpus 4' while stopped)."
+                )
 
     return OptimizeReport(
         vm_name=clean_name,
