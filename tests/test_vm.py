@@ -1246,3 +1246,49 @@ class TestWave2VmLifecycle:
         ):
             mgr.start_vm("macos26", headless=True, timeout=10.0)
         mock_run_expired.assert_not_called()
+
+    def test_invalid_reims_dir_overrides_raise_structured_errors_and_toml_recursion_parity(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from simbox.errors import QmpError
+        from simbox.qmp import discover_qmp_socket
+
+        paths = SimboxPaths(home=tmp_path / "simbox_bad_reims")
+        _install_fake_engine(paths)
+        mgr = VmManager(paths)
+
+        # 1. Invalid REIMS_CTL_DATA_DIR translates ValueError -> VmError / QmpError
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", "~simbox_nonexistent_user_999999/data")
+        with pytest.raises(VmError, match="Failed to resolve reims-ctl data directory"):
+            mgr.create_vm("macos26", "macos26-x64")
+        with (
+            pytest.raises(QmpError, match="Failed to resolve reims-ctl directories"),
+            mgr.qmp_session("macos26"),
+        ):
+            pass
+
+        # 2. Invalid REIMS_CTL_CONFIG_DIR translates ValueError -> QmpError in _open_qmp_session
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(tmp_path / "valid_data"))
+        monkeypatch.setenv("REIMS_CTL_CONFIG_DIR", "~simbox_nonexistent_user_999999/cfg")
+        with (
+            pytest.raises(QmpError, match="Failed to resolve reims-ctl directories"),
+            mgr.qmp_session("macos26"),
+        ):
+            pass
+
+        # 3. Direct discover_qmp_socket with unexpandable vm_dir raises QmpError
+        with pytest.raises(QmpError, match="Failed to resolve VM directory"):
+            discover_qmp_socket("macos26", vm_dir=Path("~simbox_nonexistent_user_999999/vm"))
+
+        # 4. Deeply nested vm.toml triggering RecursionError returns port=None cleanly
+        valid_cfg = tmp_path / "valid_cfg_rec"
+        valid_cfg.mkdir()
+        nested_vm = tmp_path / "valid_data" / "vms" / "nested"
+        nested_vm.mkdir(parents=True)
+        (nested_vm / "vm.toml").write_text(
+            "a = " + ("[" * 2000) + ("]" * 2000) + "\n", encoding="utf-8"
+        )
+        monkeypatch.setenv("REIMS_CTL_CONFIG_DIR", str(valid_cfg))
+        res = mgr._resolve_vm_toml_ssh_port("nested")
+        assert res.port is None
+        assert res.network_disabled is False

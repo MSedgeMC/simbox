@@ -21,6 +21,7 @@ from simbox.qmp import (
     QmpClient,
     discover_qmp_socket,
     fnv1a_64,
+    parse_qemu_jit_info,
 )
 
 HandlerFn = Callable[[dict[str, Any]], list[dict[str, Any]]]
@@ -649,3 +650,266 @@ class TestQueryCpus:
                 pytest.raises(QmpError),
             ):
                 qmp.query_cpus()
+
+
+class TestClickAtAndJitTelemetry:
+    def test_click_at_moves_settles_and_clicks_separately(self) -> None:
+        with _short_tmp_dir() as td:
+            sock_path = td / "qmp.sock"
+            with (
+                _MockQmpServer(sock_path) as server,
+                QmpClient(sock_path) as qmp,
+                patch("simbox.qmp.time.sleep") as mock_sleep,
+            ):
+                qmp.click_at(640, 360, 1280, 720, button="right", settle_ms=40, hold_ms=30)
+
+        input_cmds = [m for m in server.received if m.get("execute") == "input-send-event"]
+        assert len(input_cmds) == 3
+        assert input_cmds[0]["arguments"]["events"] == [
+            {"type": "abs", "data": {"axis": "x", "value": 16384}},
+            {"type": "abs", "data": {"axis": "y", "value": 16384}},
+        ]
+        assert input_cmds[1]["arguments"]["events"] == [
+            {"type": "btn", "data": {"down": True, "button": "right"}}
+        ]
+        assert input_cmds[2]["arguments"]["events"] == [
+            {"type": "btn", "data": {"down": False, "button": "right"}}
+        ]
+        assert [call.args[0] for call in mock_sleep.call_args_list] == [0.04, 0.03]
+
+    def test_click_at_zero_delays_skips_sleep(self) -> None:
+        with _short_tmp_dir() as td:
+            sock_path = td / "qmp.sock"
+            with (
+                _MockQmpServer(sock_path) as server,
+                QmpClient(sock_path) as qmp,
+                patch("simbox.qmp.time.sleep") as mock_sleep,
+            ):
+                qmp.click_at(0, 0, 100, 100, settle_ms=0, hold_ms=0)
+        assert len([m for m in server.received if m.get("execute") == "input-send-event"]) == 3
+        mock_sleep.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("args", "kwargs"),
+        [
+            ((-1, 0, 100, 100), {}),
+            ((0, -1, 100, 100), {}),
+            ((101, 0, 100, 100), {}),
+            ((0, 101, 100, 100), {}),
+            ((0, 0, 0, 100), {}),
+            ((0, 0, 100, 0), {}),
+            ((True, 0, 100, 100), {}),
+            ((0, False, 100, 100), {}),
+            ((0, 0, True, 100), {}),
+            ((0, 0, 100, True), {}),
+            ((10, 10, 100, 100), {"button": "extra"}),
+            ((10, 10, 100, 100), {"button": ["left"]}),
+            ((10, 10, 100, 100), {"settle_ms": -1}),
+            ((10, 10, 100, 100), {"settle_ms": True}),
+            ((10, 10, 100, 100), {"settle_ms": 60_001}),
+            pytest.param((10, 10, 100, 100), {"settle_ms": 10**400}, id="settle_1e400"),
+            pytest.param((10, 10, 100, 100), {"settle_ms": 10**5000}, id="settle_1e5000"),
+            ((10, 10, 100, 100), {"settle_ms": float("nan")}),
+            ((10, 10, 100, 100), {"settle_ms": float("inf")}),
+            ((10, 10, 100, 100), {"hold_ms": -1}),
+            ((10, 10, 100, 100), {"hold_ms": False}),
+            ((10, 10, 100, 100), {"hold_ms": 60_001}),
+            pytest.param((10, 10, 100, 100), {"hold_ms": 10**400}, id="hold_1e400"),
+            pytest.param((10, 10, 100, 100), {"hold_ms": 10**5000}, id="hold_1e5000"),
+            ((10, 10, 100, 100), {"hold_ms": float("nan")}),
+            ((10, 10, 100, 100), {"hold_ms": float("inf")}),
+        ],
+    )
+    def test_click_at_validates_upfront_without_sending_qmp(
+        self, args: tuple[Any, ...], kwargs: dict[str, Any]
+    ) -> None:
+        with _short_tmp_dir() as td:
+            sock_path = td / "qmp.sock"
+            with (
+                _MockQmpServer(sock_path) as server,
+                QmpClient(sock_path) as qmp,
+                pytest.raises(QmpError),
+            ):
+                qmp.click_at(*args, **kwargs)
+        assert [m["execute"] for m in server.received] == ["qmp_capabilities"]
+
+    @pytest.mark.parametrize(
+        "bad_hold",
+        [
+            60_001,
+            pytest.param(10**400, id="1e400"),
+            pytest.param(10**5000, id="1e5000"),
+            float("nan"),
+            float("inf"),
+        ],
+    )
+    def test_mouse_click_rejects_huge_and_non_finite_hold_ms_before_press(
+        self, bad_hold: Any
+    ) -> None:
+        with _short_tmp_dir() as td:
+            sock_path = td / "qmp.sock"
+            with (
+                _MockQmpServer(sock_path) as server,
+                QmpClient(sock_path) as qmp,
+                pytest.raises(QmpError, match="hold_ms"),
+            ):
+                qmp.mouse_click("left", hold_ms=bad_hold)
+        assert [m["execute"] for m in server.received] == ["qmp_capabilities"]
+
+    def test_human_monitor_command_validation_and_execution(self) -> None:
+        def handler(req: dict[str, Any]) -> list[dict[str, Any]]:
+            if req.get("execute") == "human-monitor-command":
+                cmd = req.get("arguments", {}).get("command-line")
+                if cmd == "bad-type":
+                    return [{"return": {"unexpected": 1}}]
+                if cmd == "qmp-error":
+                    return [{"error": {"class": "GenericError", "desc": "unknown HMP command"}}]
+                return [{"return": f"ok:{cmd}\r\n"}]
+            return [{"return": {}}]
+
+        with _short_tmp_dir() as td:
+            sock_path = td / "qmp.sock"
+            with _MockQmpServer(sock_path, handler=handler) as server, QmpClient(sock_path) as qmp:
+                assert qmp.human_monitor_command("info status") == "ok:info status\r\n"
+
+                for bad_cmd in ("", "   ", "info jit\nquit", "info\x00jit", "info\x7f", 123, None):
+                    with pytest.raises(QmpError):
+                        qmp.human_monitor_command(bad_cmd)  # type: ignore[arg-type]
+
+                with pytest.raises(QmpError, match="expected str"):
+                    qmp.human_monitor_command("bad-type")
+
+                with pytest.raises(QmpError, match="unknown HMP command"):
+                    qmp.human_monitor_command("qmp-error")
+
+        hmp_calls = [m for m in server.received if m.get("execute") == "human-monitor-command"]
+        assert [c["arguments"]["command-line"] for c in hmp_calls] == [
+            "info status",
+            "bad-type",
+            "qmp-error",
+        ]
+
+    def test_parse_qemu_jit_info_tcg_kvm_and_edge_cases(self) -> None:
+        tcg_output = (
+            "Translation buffer state:\r\n"
+            "gen code size       536870912/2147483648\r\n"
+            "TB count            1234567\r\n"
+            "TB avg target size  28 max=2048 bytes\r\n"
+            "Statistics:\r\n"
+            "TB flush count      2\r\n"
+            "TB invalidate count 98765\r\n"
+            "TLB full flushes    44444\r\n"
+            "TLB partial flushes 55555\r\n"
+            "TLB elided flushes  66666\r\n"
+        )
+        parsed = parse_qemu_jit_info(tcg_output)
+        assert parsed["tcg_active"] is True
+        assert parsed["gen_code_bytes"] == 536870912
+        assert parsed["tb_capacity_bytes"] == 2147483648
+        assert parsed["utilization_pct"] == 25.0
+        assert parsed["tb_count"] == 1234567
+        assert parsed["tb_flush_count"] == 2
+        assert parsed["tb_invalidate_count"] == 98765
+        assert parsed["tlb_full_flushes"] == 44444
+        assert parsed["tlb_partial_flushes"] == 55555
+        assert parsed["tlb_elided_flushes"] == 66666
+
+        # Zero capacity does not divide by zero
+        zero_cap = parse_qemu_jit_info("gen code size 0/0\n")
+        assert zero_cap["tcg_active"] is True
+        assert zero_cap["utilization_pct"] is None
+        assert zero_cap["tb_count"] is None
+
+        # KVM VM returns clean inactive dict with None numeric fields
+        kvm_parsed = parse_qemu_jit_info("JIT information is only available with accel=tcg\r\n")
+        assert kvm_parsed["tcg_active"] is False
+        assert kvm_parsed["gen_code_bytes"] is None
+        assert kvm_parsed["tb_capacity_bytes"] is None
+        assert kvm_parsed["utilization_pct"] is None
+        assert kvm_parsed["tb_count"] is None
+        assert kvm_parsed["tb_flush_count"] is None
+        assert kvm_parsed["tb_invalidate_count"] is None
+        assert kvm_parsed["tlb_full_flushes"] is None
+        assert kvm_parsed["tlb_partial_flushes"] is None
+        assert kvm_parsed["tlb_elided_flushes"] is None
+        assert "accel=tcg" in str(kvm_parsed["message"])
+
+        with pytest.raises(QmpError):
+            parse_qemu_jit_info(None)  # type: ignore[arg-type]
+
+    def test_query_jit_stats_over_qmp_tcg_and_kvm(self) -> None:
+        responses = [
+            (
+                "gen code size 1073741824/2147483648\r\n"
+                "TB count 500000\r\n"
+                "TB flush count 0\r\n"
+                "TB invalidate count 42\r\n"
+                "TLB full flushes 10\r\n"
+                "TLB partial flushes 20\r\n"
+                "TLB elided flushes 30\r\n"
+            ),
+            "JIT information is only available with accel=tcg\r\n",
+        ]
+
+        def handler(req: dict[str, Any]) -> list[dict[str, Any]]:
+            if req.get("execute") == "human-monitor-command":
+                assert req["arguments"]["command-line"] == "info jit"
+                return [{"return": responses.pop(0)}]
+            return [{"return": {}}]
+
+        with _short_tmp_dir() as td:
+            sock_path = td / "qmp.sock"
+            with _MockQmpServer(sock_path, handler=handler), QmpClient(sock_path) as qmp:
+                tcg_stats = qmp.query_jit_stats()
+                kvm_stats = qmp.query_jit_stats()
+
+        assert tcg_stats["tcg_active"] is True
+        assert tcg_stats["utilization_pct"] == 50.0
+        assert tcg_stats["tb_flush_count"] == 0
+        assert kvm_stats["tcg_active"] is False
+        assert kvm_stats["gen_code_bytes"] is None
+
+    def test_parse_qemu_jit_info_hardens_huge_ints_overflow_infinity_and_anchors(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # 1. 5000-digit ints exceed CPython's 4300-digit limit -> safely return None (no ValueError)
+        huge_5000 = "9" * 5000
+        parsed_5000 = parse_qemu_jit_info(f"gen code size {huge_5000}/1\nTB count {huge_5000}\n")
+        assert parsed_5000["tcg_active"] is True
+        assert parsed_5000["gen_code_bytes"] is None
+        assert parsed_5000["tb_capacity_bytes"] == 1
+        assert parsed_5000["utilization_pct"] is None
+        assert parsed_5000["tb_count"] is None
+
+        # 2. 400-digit int and 5*10**307 under default 30-digit cap -> None
+        huge_400 = "1" + ("0" * 399)
+        near_inf = str(5 * 10**307)
+        for sample in (huge_400, near_inf):
+            res = parse_qemu_jit_info(f"gen code size {sample}/1\n")
+            assert res["tcg_active"] is True
+            assert res["gen_code_bytes"] is None
+            assert res["utilization_pct"] is None
+
+        # 3. Defense-in-depth: even if digit cap were raised, OverflowError (400-digit) and
+        #    Infinity (5*10**307 * 100.0) produce utilization_pct=None instead of crashing or inf
+        monkeypatch.setattr("simbox.qmp._MAX_JIT_INT_DIGITS", 500)
+        res_overflow = parse_qemu_jit_info(f"gen code size {huge_400}/1\n")
+        assert res_overflow["gen_code_bytes"] == 10**399
+        assert res_overflow["utilization_pct"] is None
+
+        res_inf = parse_qemu_jit_info(f"gen code size {near_inf}/1\n")
+        assert res_inf["gen_code_bytes"] == 5 * 10**307
+        assert res_inf["utilization_pct"] is None
+
+        # 4. Tightened trailing anchors allow parenthetical suffixes and reject trailing junk
+        paren_parsed = parse_qemu_jit_info(
+            "gen code size 512/1024 (50%)\r\nTB count 100 (active)\r\nTB flush count 2 (0 full)\r\n"
+        )
+        assert paren_parsed["tcg_active"] is True
+        assert paren_parsed["utilization_pct"] == 50.0
+        assert paren_parsed["tb_count"] == 100
+        assert paren_parsed["tb_flush_count"] == 2
+
+        junk_parsed = parse_qemu_jit_info("gen code size 512/1024-bogus\nTB count 123.45\n")
+        assert junk_parsed["tcg_active"] is False
+        assert junk_parsed["tb_count"] is None

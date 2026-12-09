@@ -13,9 +13,17 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from simbox.errors import HostCheckError
-from simbox.optimize import _MAX_TOML_BYTES, _read_bounded_regular_bytes, detect_btrfs_nocomp
+from simbox.engine import EngineStatus, get_engine_status
+from simbox.errors import HostCheckError, VmError
+from simbox.optimize import (
+    _MAX_TOML_BYTES,
+    MAX_VM_CPUS,
+    _read_bounded_regular_bytes,
+    detect_btrfs_nocomp,
+)
 from simbox.paths import (
+    REIMS_CTL_CONFIG_DIR_ENV,
+    REIMS_CTL_DATA_DIR_ENV,
     SimboxPaths,
     find_engine_tool,
     find_qemu_binary,
@@ -24,6 +32,7 @@ from simbox.paths import (
     reims_data_dir,
 )
 from simbox.profiles import Architecture, VmProfile, get_profile, recommend_resources
+from simbox.vm import validate_vm_name
 
 MIN_KERNEL_VERSION: tuple[int, int, int] = (7, 2, 0)
 DEFAULT_MIN_FREE_GB = 80
@@ -79,6 +88,7 @@ _KIB_PER_GIB = 1024.0 * 1024.0
 _BYTES_PER_GIB = 1024.0**3
 _MAX_SYSFS_BYTES = 64 * 1024
 _MAX_PROC_BYTES = 4 * 1024 * 1024
+_REIMS_MAX_SAVE_CPUS = 256
 
 
 def _read_bounded_text(path: Path, max_bytes: int) -> str:
@@ -579,7 +589,7 @@ def _check_disk(paths: SimboxPaths, min_free_gb: int) -> tuple[CheckResult, floa
                 _read_bounded_text(_PROC_MOUNTS, _MAX_PROC_BYTES),
                 target.resolve(),
             )
-        except (OSError, UnicodeDecodeError):
+        except (OSError, RuntimeError, UnicodeDecodeError):
             fstype = None
 
     cow_supported = fstype in COW_REFLINK_FSTYPES
@@ -700,14 +710,52 @@ def _check_host_libs() -> CheckResult:
     )
 
 
-def _check_engine(paths: SimboxPaths, profile: VmProfile | None = None) -> CheckResult:
-    reims_ctl = find_reims_ctl(paths)
-    qemu_x64 = find_qemu_binary("x86_64", paths)
-    qemu_arm64 = find_qemu_binary("aarch64", paths)
-    companions = {
-        tool: find_engine_tool(tool, paths)
-        for tool in ("reims-vgpu-compile", "reims-restore", "reims-util")
-    }
+class _EngineStatusUnsetType:
+    pass
+
+
+_ENGINE_STATUS_UNSET = _EngineStatusUnsetType()
+
+
+def _check_engine(
+    paths: SimboxPaths,
+    profile: VmProfile | None = None,
+    *,
+    engine_status: EngineStatus | None | _EngineStatusUnsetType = _ENGINE_STATUS_UNSET,
+) -> CheckResult:
+    if engine_status is None:
+        return CheckResult(
+            name="engine",
+            severity=Severity.WARN,
+            summary="Could not inspect reims-vgpu engine installation",
+            detail="Engine status lookup failed due to a filesystem or path error.",
+            fix_hint="Run 'simbox engine status' or check permissions under SIMBOX_HOME.",
+        )
+    if isinstance(engine_status, _EngineStatusUnsetType):
+        try:
+            reims_ctl = find_reims_ctl(paths)
+            qemu_x64 = find_qemu_binary("x86_64", paths)
+            qemu_arm64 = find_qemu_binary("aarch64", paths)
+            companions = {
+                tool: find_engine_tool(tool, paths)
+                for tool in ("reims-vgpu-compile", "reims-restore", "reims-util")
+            }
+        except (OSError, ValueError, RuntimeError) as exc:
+            return CheckResult(
+                name="engine",
+                severity=Severity.WARN,
+                summary="Could not inspect reims-vgpu engine installation",
+                detail=f"Engine binary discovery failed: {exc}",
+                fix_hint="Run 'simbox engine status' or check permissions under SIMBOX_HOME.",
+            )
+    else:
+        reims_ctl = engine_status.reims_ctl
+        qemu_x64 = engine_status.qemu_x86_64
+        qemu_arm64 = engine_status.qemu_aarch64
+        companions = {
+            tool: engine_status.tools.get(tool)
+            for tool in ("reims-vgpu-compile", "reims-restore", "reims-util")
+        }
 
     if reims_ctl is None:
         return CheckResult(
@@ -874,61 +922,286 @@ def _check_kvm_tuning() -> CheckResult:
     )
 
 
-def _collect_reims_vm_dirs() -> list[tuple[Path, str | None]]:
+def _format_discovery_error(env_var: str, fallback_label: str, exc: Exception) -> str:
+    msg = _escape_control_chars(str(exc)) or type(exc).__name__
+    if os.environ.get(env_var, "").strip():
+        if msg.startswith((f"{env_var}:", f"Invalid {env_var} ")):
+            return msg
+        return f"{env_var}: {msg}"
+    return f"{fallback_label}: {msg}"
+
+
+def _discovery_fix_hint(discovery_errors: list[str]) -> str:
+    failed_env_vars = [
+        var
+        for var in (REIMS_CTL_CONFIG_DIR_ENV, REIMS_CTL_DATA_DIR_ENV)
+        if any(err.startswith((f"{var}:", f"Invalid {var} ")) for err in discovery_errors)
+    ]
+    if len(failed_env_vars) == 1:
+        return f"Fix or unset invalid {failed_env_vars[0]} environment variable"
+    if len(failed_env_vars) > 1:
+        return f"Fix or unset invalid {' and '.join(failed_env_vars)} environment variables"
+    return (
+        "Verify HOME, XDG_CONFIG_HOME, XDG_DATA_HOME, vms.toml validity, "
+        "vm.toml files, and reims-ctl directory permissions"
+    )
+
+
+def _valid_registry_name(raw_name: object) -> str | None:
+    if (
+        isinstance(raw_name, str)
+        and raw_name.strip()
+        and not any(
+            ord(ch) < 0x20
+            or ord(ch) == 0x7F
+            or 0x80 <= ord(ch) <= 0x9F
+            or ord(ch) in (0x2028, 0x2029)
+            for ch in raw_name
+        )
+    ):
+        return raw_name
+    return None
+
+
+def _collect_reims_vm_dirs(
+    errors: list[str] | None = None,
+    registered_labels: dict[Path, str] | None = None,
+) -> list[tuple[Path, str | None]]:
     """Collect deduplicated reims-ctl VM directories from vms.toml and <reims_data_dir>/vms."""
-    candidates: list[tuple[Path, str | None]] = []
+    candidates: list[tuple[Path, str | None, str | None]] = []
 
-    registry_path = reims_config_dir() / "vms.toml"
     try:
-        reg_bytes = _read_bounded_regular_bytes(registry_path, _MAX_TOML_BYTES)
-        reg_doc = tomllib.loads(reg_bytes.decode("utf-8"))
-        raw_vms = reg_doc.get("vm", [])
-        if isinstance(raw_vms, list):
-            for item in raw_vms:
-                if not isinstance(item, dict):
-                    continue
-                raw_dir = item.get("dir")
-                if not isinstance(raw_dir, str) or not raw_dir.strip():
-                    continue
-                if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_dir):
-                    continue
-                raw_name = item.get("name")
-                reg_name = (
-                    raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else None
+        registry_path: Path | None = reims_config_dir() / "vms.toml"
+    except (ValueError, RuntimeError, OSError) as exc:
+        registry_path = None
+        if errors is not None:
+            errors.append(
+                _format_discovery_error(REIMS_CTL_CONFIG_DIR_ENV, "reims-ctl config directory", exc)
+            )
+    if registry_path is not None and "\x00" in str(registry_path):
+        if errors is not None:
+            errors.append(
+                _format_discovery_error(
+                    REIMS_CTL_CONFIG_DIR_ENV,
+                    "reims-ctl config directory",
+                    ValueError("embedded null byte in path"),
                 )
-                try:
-                    expanded_dir = Path(raw_dir).expanduser()
-                except (RuntimeError, ValueError, OSError):
-                    continue
-                candidates.append((expanded_dir, reg_name))
-    except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError, ValueError):
-        pass
+            )
+        registry_path = None
+    if registry_path is not None:
+        try:
+            reg_bytes = _read_bounded_regular_bytes(registry_path, _MAX_TOML_BYTES)
+            reg_doc = tomllib.loads(reg_bytes.decode("utf-8"))
+            raw_vms = reg_doc.get("vm", [])
+            if isinstance(raw_vms, list):
+                seen_reg_names: set[str] = set()
+                duplicate_reg_names: set[str] = set()
+                for item in raw_vms:
+                    if not isinstance(item, dict):
+                        continue
+                    item_reg_name = _valid_registry_name(item.get("name"))
+                    if item_reg_name is not None:
+                        if item_reg_name in seen_reg_names:
+                            if item_reg_name not in duplicate_reg_names and errors is not None:
+                                errors.append(
+                                    f"reims-ctl registry entry '{item_reg_name}': duplicate VM name"
+                                )
+                            duplicate_reg_names.add(item_reg_name)
+                        else:
+                            seen_reg_names.add(item_reg_name)
 
-    vms_root = reims_data_dir() / "vms"
-    if vms_root.is_dir():
+                for idx, item in enumerate(raw_vms):
+                    if not isinstance(item, dict):
+                        if errors is not None:
+                            errors.append(f"reims-ctl registry entry #{idx + 1}: invalid VM table")
+                        continue
+                    raw_name = item.get("name")
+                    reg_name = _valid_registry_name(raw_name)
+                    if reg_name is None and errors is not None:
+                        errors.append(
+                            f"reims-ctl registry entry #{idx + 1}: missing or invalid name"
+                        )
+                    effective_reg_name = (
+                        None
+                        if reg_name is not None and reg_name in duplicate_reg_names
+                        else reg_name
+                    )
+                    entry_label = _safe_display_label(
+                        raw_name if isinstance(raw_name, str) else "",
+                        f"entry #{idx + 1}",
+                    )
+                    raw_dir = item.get("dir")
+                    if not isinstance(raw_dir, str) or not raw_dir.strip():
+                        if errors is not None:
+                            errors.append(
+                                f"reims-ctl registry entry '{entry_label}': "
+                                "missing or non-string dir"
+                            )
+                        continue
+                    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_dir):
+                        if errors is not None:
+                            errors.append(
+                                f"reims-ctl registry entry '{entry_label}' "
+                                f"({_escape_control_chars(raw_dir)}): "
+                                "invalid control character in dir"
+                            )
+                        continue
+                    try:
+                        expanded_dir = Path(raw_dir).expanduser()
+                    except (RuntimeError, ValueError, OSError) as exc:
+                        if errors is not None:
+                            err_detail = _escape_control_chars(str(exc)) or type(exc).__name__
+                            errors.append(
+                                f"reims-ctl registry entry '{entry_label}' "
+                                f"({_escape_control_chars(raw_dir)}): {err_detail}"
+                            )
+                        continue
+                    candidates.append((expanded_dir, effective_reg_name, entry_label))
+            elif "vm" in reg_doc and errors is not None:
+                errors.append(
+                    f"reims-ctl registry ({_escape_control_chars(str(registry_path))}): "
+                    "invalid 'vm' section (expected list)"
+                )
+        except FileNotFoundError:
+            pass
+        except (
+            OSError,
+            tomllib.TOMLDecodeError,
+            UnicodeDecodeError,
+            ValueError,
+            RecursionError,
+        ) as exc:
+            if errors is not None:
+                err_detail = _escape_control_chars(str(exc)) or type(exc).__name__
+                errors.append(
+                    f"reims-ctl registry ({_escape_control_chars(str(registry_path))}): "
+                    f"{err_detail}"
+                )
+
+    try:
+        vms_root: Path | None = reims_data_dir() / "vms"
+    except (ValueError, RuntimeError, OSError) as exc:
+        vms_root = None
+        if errors is not None:
+            errors.append(
+                _format_discovery_error(REIMS_CTL_DATA_DIR_ENV, "reims-ctl data directory", exc)
+            )
+    if vms_root is not None and "\x00" in str(vms_root):
+        if errors is not None:
+            errors.append(
+                _format_discovery_error(
+                    REIMS_CTL_DATA_DIR_ENV,
+                    "reims-ctl data directory",
+                    ValueError("embedded null byte in path"),
+                )
+            )
+        vms_root = None
+    if vms_root is not None:
         try:
             for entry in sorted(vms_root.iterdir()):
-                candidates.append((entry, None))
-        except OSError:
+                candidates.append((entry, None, None))
+        except FileNotFoundError:
             pass
+        except (ValueError, RuntimeError, OSError) as exc:
+            if errors is not None:
+                errors.append(
+                    _format_discovery_error(REIMS_CTL_DATA_DIR_ENV, "reims-ctl data directory", exc)
+                )
 
     deduped: list[tuple[Path, str | None]] = []
     seen_resolved: set[Path] = set()
-    for cand_dir, reg_name in candidates:
+    for cand_dir, reg_name, reg_label in candidates:
         try:
-            resolved = cand_dir.resolve()
-        except OSError:
+            resolved = cand_dir.resolve(strict=True)
+            st = os.stat(resolved)
+        except FileNotFoundError as exc:
+            if errors is not None and reg_label is not None:
+                err_detail = _escape_control_chars(str(exc)) or type(exc).__name__
+                safe_path = _escape_control_chars(str(cand_dir))
+                errors.append(f"reims-ctl registry entry '{reg_label}' ({safe_path}): {err_detail}")
             continue
-        if resolved in seen_resolved or not resolved.is_dir():
+        except (OSError, RuntimeError) as exc:
+            if errors is not None:
+                err_detail = _escape_control_chars(str(exc)) or type(exc).__name__
+                safe_path = _escape_control_chars(str(cand_dir))
+                if reg_label is not None:
+                    errors.append(
+                        f"reims-ctl registry entry '{reg_label}' ({safe_path}): {err_detail}"
+                    )
+                else:
+                    errors.append(f"reims-ctl VM directory ({safe_path}): {err_detail}")
+            continue
+        if not stat.S_ISDIR(st.st_mode):
+            if errors is not None and reg_label is not None:
+                safe_path = _escape_control_chars(str(cand_dir))
+                errors.append(
+                    f"reims-ctl registry entry '{reg_label}' ({safe_path}): not a directory"
+                )
+            continue
+        if resolved in seen_resolved:
             continue
         seen_resolved.add(resolved)
+        if registered_labels is not None and reg_label is not None:
+            registered_labels[resolved] = reg_label
         deduped.append((resolved, reg_name))
     return deduped
 
 
+def _load_vm_toml_for_doctor(
+    entry: Path,
+    reg_name: str | None,
+    discovery_errors: list[str],
+    *,
+    reg_label: str | None = None,
+) -> dict[str, Any] | None:
+    """Read and parse ``<entry>/vm.toml``, recording failed inspections in ``discovery_errors``."""
+    vm_toml = entry / "vm.toml"
+    fallback_raw = reg_name if reg_name else (reg_label or "")
+    try:
+        raw_toml = _read_bounded_regular_bytes(vm_toml, _MAX_TOML_BYTES)
+        return tomllib.loads(raw_toml.decode("utf-8"))
+    except FileNotFoundError as exc:
+        if reg_name is not None or reg_label is not None:
+            vm_label = _safe_display_label(fallback_raw, entry.name)
+            err_detail = _escape_control_chars(str(exc)) or type(exc).__name__
+            discovery_errors.append(
+                f"VM '{vm_label}' ({_escape_control_chars(str(vm_toml))}): {err_detail}"
+            )
+        return None
+    except (
+        OSError,
+        tomllib.TOMLDecodeError,
+        UnicodeDecodeError,
+        ValueError,
+        RecursionError,
+    ) as exc:
+        vm_label = _safe_display_label(fallback_raw, entry.name)
+        err_detail = _escape_control_chars(str(exc)) or type(exc).__name__
+        discovery_errors.append(
+            f"VM '{vm_label}' ({_escape_control_chars(str(vm_toml))}): {err_detail}"
+        )
+        return None
+
+
 def _check_vm_storage() -> CheckResult:
-    vm_dirs = _collect_reims_vm_dirs()
+    discovery_errors: list[str] = []
+    registered_labels: dict[Path, str] = {}
+    vm_dirs = _collect_reims_vm_dirs(
+        errors=discovery_errors,
+        registered_labels=registered_labels,
+    )
     if not vm_dirs:
+        if discovery_errors:
+            return CheckResult(
+                name="vm_storage",
+                severity=Severity.WARN,
+                summary=f"VM discovery failed ({'; '.join(discovery_errors)})",
+                detail=(
+                    "Could not inspect one or more reims-ctl VM locations; "
+                    "VM disk inventory may be incomplete."
+                ),
+                fix_hint=_discovery_fix_hint(discovery_errors),
+            )
         return CheckResult(
             name="vm_storage",
             severity=Severity.OK,
@@ -943,22 +1216,38 @@ def _check_vm_storage() -> CheckResult:
             mounts_text = None
 
     if not mounts_text:
+        if discovery_errors:
+            return CheckResult(
+                name="vm_storage",
+                severity=Severity.WARN,
+                summary=(
+                    "Mount table unavailable; VM discovery incomplete "
+                    f"({'; '.join(discovery_errors)})"
+                ),
+                detail=(
+                    "Skipped btrfs VM disk compression check and could not inspect "
+                    "all reims-ctl VM locations."
+                ),
+                fix_hint=_discovery_fix_hint(discovery_errors),
+            )
         return CheckResult(
             name="vm_storage",
             severity=Severity.OK,
             summary="Mount table unavailable; skipped btrfs VM disk compression check",
         )
 
-    unoptimized: list[str] = []
-    unverified_btrfs: list[str] = []
+    unoptimized: list[tuple[str, str | None]] = []
+    unverified_btrfs: list[tuple[str, str | None]] = []
     confirmed_nocomp = 0
 
     for entry, reg_name in vm_dirs:
-        vm_toml = entry / "vm.toml"
-        try:
-            raw_toml = _read_bounded_regular_bytes(vm_toml, _MAX_TOML_BYTES)
-            doc = tomllib.loads(raw_toml.decode("utf-8"))
-        except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError, ValueError):
+        doc = _load_vm_toml_for_doctor(
+            entry,
+            reg_name,
+            discovery_errors,
+            reg_label=registered_labels.get(entry),
+        )
+        if doc is None:
             continue
 
         raw_disk = doc.get("disk")
@@ -979,7 +1268,7 @@ def _check_vm_storage() -> CheckResult:
 
         try:
             resolved_disk = disk_path.resolve()
-        except OSError:
+        except (OSError, RuntimeError):
             continue
         if not disk_p.is_absolute() and not resolved_disk.is_relative_to(entry):
             continue
@@ -993,29 +1282,40 @@ def _check_vm_storage() -> CheckResult:
             confirmed_nocomp += 1
         else:
             vm_name = doc.get("name")
-            if isinstance(vm_name, str) and vm_name.strip():
-                vm_label = vm_name.strip()
-            elif reg_name:
-                vm_label = reg_name
-            else:
-                vm_label = entry.name
+            fallback_label = reg_name if reg_name else entry.name
+            vm_label = _safe_display_label(
+                vm_name if isinstance(vm_name, str) else "",
+                fallback_label,
+            )
             if nocomp is False:
-                unoptimized.append(vm_label)
+                unoptimized.append((vm_label, reg_name))
             else:
-                unverified_btrfs.append(vm_label)
+                unverified_btrfs.append((vm_label, reg_name))
 
     if unoptimized:
-        names_str = ", ".join(unoptimized)
+        names_str = ", ".join(label for label, _ in unoptimized)
         detail = (
             "Transparent btrfs compression adds CPU overhead and extent fragmentation to "
             "VM disk images while CoW reflinks remain intact with compression=none."
         )
         if unverified_btrfs:
-            unverified_str = ", ".join(unverified_btrfs)
+            unverified_str = ", ".join(label for label, _ in unverified_btrfs)
             detail += (
                 f" Additionally, compression flags could not be verified on "
                 f"{len(unverified_btrfs)} btrfs VM disk(s): {unverified_str}."
             )
+        if discovery_errors:
+            detail += f" VM discovery was incomplete ({'; '.join(discovery_errors)})."
+        target_opt_name = _valid_optimize_vm_name(unoptimized[0][1])
+        if target_opt_name is not None:
+            fix_hint = f"simbox vm optimize {shlex.quote(target_opt_name)}"
+        else:
+            fix_hint = (
+                "Run 'simbox vm optimize <registered-vm-name>' or "
+                "'btrfs property set -- <disk-image> compression none'"
+            )
+        if discovery_errors:
+            fix_hint = f"{fix_hint}; {_discovery_fix_hint(discovery_errors)}"
         return CheckResult(
             name="vm_storage",
             severity=Severity.WARN,
@@ -1023,11 +1323,11 @@ def _check_vm_storage() -> CheckResult:
                 f"btrfs compression still enabled on {len(unoptimized)} VM disk(s): {names_str}"
             ),
             detail=detail,
-            fix_hint=f"simbox vm optimize {shlex.quote(unoptimized[0])}",
+            fix_hint=fix_hint,
         )
 
     if unverified_btrfs:
-        unverified_str = ", ".join(unverified_btrfs)
+        unverified_str = ", ".join(label for label, _ in unverified_btrfs)
         if confirmed_nocomp > 0:
             summary = (
                 f"Confirmed compression=none on {confirmed_nocomp} btrfs VM disk(s); "
@@ -1037,28 +1337,431 @@ def _check_vm_storage() -> CheckResult:
             summary = (
                 f"Could not verify btrfs compression flags on {len(unverified_btrfs)} VM disk(s)"
             )
+        target_unverified_name = _valid_optimize_vm_name(unverified_btrfs[0][1])
+        if target_unverified_name is not None:
+            unverified_hint = f"simbox vm optimize {shlex.quote(target_unverified_name)}"
+        else:
+            unverified_hint = (
+                "Check disk permissions or run 'simbox vm optimize <registered-vm-name>' "
+                "/ 'btrfs property set -- <disk-image> compression none'"
+            )
+        unverified_detail = (
+            f"Unable to read btrfs inode compression flags for: {unverified_str}. "
+            "Check disk file permissions or kernel FS_IOC_GETFLAGS support."
+        )
+        if discovery_errors:
+            unverified_detail += f" VM discovery was incomplete ({'; '.join(discovery_errors)})."
+            unverified_hint = f"{unverified_hint}; {_discovery_fix_hint(discovery_errors)}"
         return CheckResult(
             name="vm_storage",
             severity=Severity.WARN,
             summary=summary,
-            detail=(
-                f"Unable to read btrfs inode compression flags for: {unverified_str}. "
-                "Check disk file permissions or kernel FS_IOC_GETFLAGS support."
-            ),
-            fix_hint=f"simbox vm optimize {shlex.quote(unverified_btrfs[0])}",
+            detail=unverified_detail,
+            fix_hint=unverified_hint,
         )
 
     if confirmed_nocomp > 0:
+        if discovery_errors:
+            return CheckResult(
+                name="vm_storage",
+                severity=Severity.WARN,
+                summary=(
+                    f"Confirmed compression=none on {confirmed_nocomp} btrfs VM disk(s), "
+                    "but VM discovery was incomplete"
+                ),
+                detail=f"VM discovery failed for: {'; '.join(discovery_errors)}.",
+                fix_hint=_discovery_fix_hint(discovery_errors),
+            )
         return CheckResult(
             name="vm_storage",
             severity=Severity.OK,
             summary=f"All {confirmed_nocomp} btrfs VM disk(s) have compression=none",
         )
 
+    if discovery_errors:
+        return CheckResult(
+            name="vm_storage",
+            severity=Severity.WARN,
+            summary=f"VM discovery incomplete ({'; '.join(discovery_errors)})",
+            detail=(
+                "No btrfs VM disks requiring compression tuning found in accessible "
+                "locations, but VM discovery was incomplete."
+            ),
+            fix_hint=_discovery_fix_hint(discovery_errors),
+        )
+
     return CheckResult(
         name="vm_storage",
         severity=Severity.OK,
         summary="No btrfs VM disks requiring compression tuning",
+    )
+
+
+def _read_source_manifest_tb_size(
+    paths: SimboxPaths,
+    engine_status: EngineStatus | None | _EngineStatusUnsetType = _ENGINE_STATUS_UNSET,
+) -> int | None:
+    if isinstance(engine_status, _EngineStatusUnsetType):
+        try:
+            status: EngineStatus | None = get_engine_status(paths)
+        except (OSError, ValueError, RuntimeError):
+            return None
+    else:
+        status = engine_status
+    if status is None or not status.installed or status.source != "source":
+        return None
+    tb_size = status.tcg_tb_size_mb
+    if isinstance(tb_size, int) and not isinstance(tb_size, bool) and 0 < tb_size <= 1_048_576:
+        return tb_size
+    return None
+
+
+def _escape_control_chars(text: str) -> str:
+    out: list[str] = []
+    for ch in text:
+        code = ord(ch)
+        if code < 0x20 or code == 0x7F or 0x80 <= code <= 0x9F:
+            if ch == "\n":
+                out.append("\\n")
+            elif ch == "\r":
+                out.append("\\r")
+            elif ch == "\t":
+                out.append("\\t")
+            else:
+                out.append(f"\\x{code:02x}")
+        elif code in (0x2028, 0x2029):
+            out.append(f"\\u{code:04x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _safe_display_label(raw_label: str, fallback: str) -> str:
+    """Return a single-line printable display label with control characters escaped."""
+    stripped = raw_label.strip()
+    if stripped:
+        return _escape_control_chars(stripped)
+    fallback_stripped = fallback.strip()
+    if fallback_stripped:
+        return _escape_control_chars(fallback_stripped)
+    return "<unnamed>"
+
+
+def _valid_optimize_vm_name(reg_name: str | None) -> str | None:
+    """Return reg_name if it is a registered name accepted by validate_vm_name(), else None."""
+    if reg_name is None:
+        return None
+    try:
+        return validate_vm_name(reg_name)
+    except VmError:
+        return None
+
+
+def _check_arm64_tcg(
+    paths: SimboxPaths,
+    engine_status: EngineStatus | None | _EngineStatusUnsetType = _ENGINE_STATUS_UNSET,
+) -> CheckResult:
+    discovery_errors: list[str] = []
+    registered_labels: dict[Path, str] = {}
+    vm_dirs = _collect_reims_vm_dirs(
+        errors=discovery_errors,
+        registered_labels=registered_labels,
+    )
+    arm64_vms: list[tuple[str, str | None, dict[str, Any]]] = []
+    for entry, reg_name in vm_dirs:
+        doc = _load_vm_toml_for_doctor(
+            entry,
+            reg_name,
+            discovery_errors,
+            reg_label=registered_labels.get(entry),
+        )
+        if doc is None:
+            continue
+        if doc.get("profile") != "vmapple-arm64":
+            continue
+        vm_name = doc.get("name")
+        fallback_label = reg_name if reg_name else entry.name
+        vm_label = _safe_display_label(
+            vm_name if isinstance(vm_name, str) else "",
+            fallback_label,
+        )
+        arm64_vms.append((vm_label, reg_name, doc))
+
+    if not arm64_vms:
+        if discovery_errors:
+            return CheckResult(
+                name="arm64_tcg",
+                severity=Severity.WARN,
+                summary=f"VM discovery failed ({'; '.join(discovery_errors)})",
+                detail=(
+                    "Could not inspect one or more reims-ctl VM locations; "
+                    "arm64 vmapple VM inventory may be incomplete."
+                ),
+                fix_hint=_discovery_fix_hint(discovery_errors),
+            )
+        return CheckResult(
+            name="arm64_tcg",
+            severity=Severity.OK,
+            summary="No arm64 vmapple VMs configured",
+        )
+
+    is_arm64 = platform.machine().lower() in {"aarch64", "arm64"}
+    resolved_status: EngineStatus | None | _EngineStatusUnsetType = engine_status
+    if not is_arm64 and isinstance(resolved_status, _EngineStatusUnsetType):
+        try:
+            resolved_status = get_engine_status(paths)
+        except (OSError, ValueError, RuntimeError):
+            resolved_status = None
+    tb_size_mb = (
+        _read_source_manifest_tb_size(paths, engine_status=resolved_status)
+        if not is_arm64
+        else None
+    )
+
+    net_disabled_vms: list[tuple[str, str | None, bool, bool]] = []
+    malformed_net_table_vms: list[tuple[str, str | None]] = []
+    malformed_net_enabled_vms: list[tuple[str, str | None]] = []
+    malformed_net_ssh_port_vms: list[tuple[str, str | None]] = []
+    high_cpu_vms: list[tuple[str, str | None, int, bool]] = []
+    out_of_range_cpu_vms: list[tuple[str, str | None]] = []
+    malformed_cpu_vms: list[tuple[str, str | None]] = []
+    missing_cpu_vms: list[tuple[str, str | None]] = []
+    for vm_label, reg_name, doc in arm64_vms:
+        cpus_valid = False
+        cpus_saveable = False
+        high_cpus: int | None = None
+        if "cpus" not in doc:
+            missing_cpu_vms.append((vm_label, reg_name))
+        else:
+            raw_cpus = doc["cpus"]
+            if isinstance(raw_cpus, bool) or not isinstance(raw_cpus, int):
+                malformed_cpu_vms.append((vm_label, reg_name))
+            elif raw_cpus <= 0 or raw_cpus > MAX_VM_CPUS:
+                out_of_range_cpu_vms.append((vm_label, reg_name))
+            else:
+                cpus_valid = True
+                cpus_saveable = raw_cpus <= _REIMS_MAX_SAVE_CPUS
+                if not is_arm64 and raw_cpus > 4:
+                    high_cpus = raw_cpus
+
+        network_valid = True
+        net_disabled = False
+        if "network" in doc:
+            net_tbl = doc["network"]
+            if not isinstance(net_tbl, dict):
+                network_valid = False
+                malformed_net_table_vms.append((vm_label, reg_name))
+            else:
+                if "enabled" in net_tbl:
+                    raw_enabled = net_tbl["enabled"]
+                    if not isinstance(raw_enabled, bool):
+                        network_valid = False
+                        malformed_net_enabled_vms.append((vm_label, reg_name))
+                    elif raw_enabled is False:
+                        net_disabled = True
+                if "ssh_port" in net_tbl:
+                    raw_ssh_port = net_tbl["ssh_port"]
+                    if (
+                        isinstance(raw_ssh_port, bool)
+                        or not isinstance(raw_ssh_port, int)
+                        or raw_ssh_port < 0
+                        or raw_ssh_port > 65535
+                    ):
+                        network_valid = False
+                        malformed_net_ssh_port_vms.append((vm_label, reg_name))
+        if net_disabled:
+            net_disabled_vms.append(
+                (vm_label, reg_name, cpus_valid and network_valid, cpus_saveable)
+            )
+
+        if high_cpus is not None:
+            high_cpu_vms.append((vm_label, reg_name, high_cpus, network_valid))
+
+    if (
+        net_disabled_vms
+        or malformed_net_table_vms
+        or malformed_net_enabled_vms
+        or malformed_net_ssh_port_vms
+        or high_cpu_vms
+        or out_of_range_cpu_vms
+        or malformed_cpu_vms
+        or missing_cpu_vms
+    ):
+        summary_parts: list[str] = []
+        detail_parts: list[str] = []
+        hint_parts: list[str] = []
+
+        def _add_hint(hint: str) -> None:
+            if hint not in hint_parts:
+                hint_parts.append(hint)
+
+        if net_disabled_vms:
+            if isinstance(resolved_status, _EngineStatusUnsetType):
+                try:
+                    reims_ctl_path = find_reims_ctl(paths)
+                except (OSError, ValueError, RuntimeError):
+                    reims_ctl_path = None
+            elif resolved_status is not None:
+                reims_ctl_path = resolved_status.reims_ctl
+            else:
+                reims_ctl_path = None
+            net_disabled_labels = ", ".join(label for label, _, _, _ in net_disabled_vms)
+            summary_parts.append(f"network.enabled=false on {net_disabled_labels}")
+            detail_parts.append(
+                "Disabling networking on vmapple-arm64 shifts reims-graphics-pci from "
+                "PCI slot 00:05.0 to 00:04.0 and can hang macOS 27 boot at 50%."
+            )
+            cli_net_targets = [
+                reg
+                for _, reg, cfg_ok, cpus_saveable in net_disabled_vms
+                if cfg_ok and cpus_saveable and reg is not None and not reg.startswith("-")
+            ]
+            has_invalid_cfg_net = any(not cfg_ok for _, _, cfg_ok, _ in net_disabled_vms)
+            has_over_save_cpus_net = any(
+                cfg_ok and not cpus_saveable for _, _, cfg_ok, cpus_saveable in net_disabled_vms
+            )
+            has_unreg_valid_net = any(
+                cfg_ok and cpus_saveable and (reg is None or reg.startswith("-"))
+                for _, reg, cfg_ok, cpus_saveable in net_disabled_vms
+            )
+            if reims_ctl_path is not None and cli_net_targets:
+                net_cmd = (
+                    f"{shlex.quote(str(reims_ctl_path))} set "
+                    f"{shlex.quote(cli_net_targets[0])} --network true"
+                )
+                _add_hint(f"Run `{net_cmd}` or set [network] enabled = true in vm.toml")
+            if has_invalid_cfg_net:
+                _add_hint(
+                    "Fix invalid/missing fields and set [network] enabled = true "
+                    "in the VM's vm.toml"
+                )
+            if has_over_save_cpus_net:
+                if is_arm64:
+                    _add_hint(
+                        f"Set cpus <= {_REIMS_MAX_SAVE_CPUS} and [network] enabled = true "
+                        "in the VM's vm.toml"
+                    )
+                else:
+                    _add_hint(
+                        f"Set cpus <= 4 (max {_REIMS_MAX_SAVE_CPUS} for reims-ctl) and "
+                        "[network] enabled = true in the VM's vm.toml"
+                    )
+            if (
+                not has_invalid_cfg_net
+                and not has_over_save_cpus_net
+                and has_unreg_valid_net
+                and reims_ctl_path is not None
+            ):
+                _add_hint("Set [network] enabled = true in the VM's vm.toml")
+            elif not has_invalid_cfg_net and not has_over_save_cpus_net and reims_ctl_path is None:
+                _add_hint(
+                    "Install the engine ('simbox engine install') or set "
+                    "[network] enabled = true in the VM's vm.toml"
+                )
+        if malformed_net_table_vms:
+            malformed_tbl_desc = ", ".join(label for label, _ in malformed_net_table_vms)
+            summary_parts.append(f"malformed [network] table on {malformed_tbl_desc}")
+        if malformed_net_enabled_vms:
+            malformed_en_desc = ", ".join(label for label, _ in malformed_net_enabled_vms)
+            summary_parts.append(f"malformed network.enabled setting on {malformed_en_desc}")
+        if malformed_net_table_vms or malformed_net_enabled_vms:
+            detail_parts.append("Configured [network] must be a table with boolean enabled = true.")
+            _add_hint("Set [network] enabled = true in the VM's vm.toml")
+        if malformed_net_ssh_port_vms:
+            malformed_port_desc = ", ".join(label for label, _ in malformed_net_ssh_port_vms)
+            summary_parts.append(f"malformed network.ssh_port setting on {malformed_port_desc}")
+            detail_parts.append(
+                "Configured network.ssh_port must be an integer between 0 and 65535."
+            )
+            _add_hint(
+                "Fix invalid network.ssh_port (0-65535) in the VM's vm.toml "
+                "before running reims-ctl"
+            )
+        if high_cpu_vms:
+            cpu_desc = ", ".join(f"{name} ({cnt} vCPUs)" for name, _, cnt, _ in high_cpu_vms)
+            summary_parts.append(f"cpus > 4 on {cpu_desc}")
+            detail_parts.append(
+                ">4 vCPUs under ARM64 TCG causes >2x slower boot due to host APU "
+                "all-core downclocking and MTTCG contention."
+            )
+            cli_cpu_targets = [
+                valid_name
+                for _, reg, _, net_ok in high_cpu_vms
+                if net_ok and (valid_name := _valid_optimize_vm_name(reg)) is not None
+            ]
+            has_manual_cpu = any(
+                not net_ok or _valid_optimize_vm_name(reg) is None
+                for _, reg, _, net_ok in high_cpu_vms
+            )
+            if cli_cpu_targets:
+                cpu_cmd = f"simbox vm optimize {shlex.quote(cli_cpu_targets[0])} --cpus 4"
+                _add_hint(f"Run `{cpu_cmd}` or set cpus = 4 in vm.toml")
+            if has_manual_cpu:
+                _add_hint("Set cpus = 4 in the VM's vm.toml")
+        if out_of_range_cpu_vms:
+            oor_desc = ", ".join(
+                f"{name} (out-of-range vCPU count)" for name, _ in out_of_range_cpu_vms
+            )
+            summary_parts.append(f"invalid cpus on {oor_desc}")
+            detail_parts.append(f"Configured vCPU count must be between 1 and {MAX_VM_CPUS}.")
+            _add_hint("Set cpus = 4 in the VM's vm.toml")
+        if malformed_cpu_vms:
+            malformed_cpu_desc = ", ".join(label for label, _ in malformed_cpu_vms)
+            summary_parts.append(f"malformed cpus setting on {malformed_cpu_desc}")
+            detail_parts.append(f"Configured cpus must be an integer between 1 and {MAX_VM_CPUS}.")
+            _add_hint("Set cpus = 4 in the VM's vm.toml")
+        if missing_cpu_vms:
+            missing_cpu_desc = ", ".join(label for label, _ in missing_cpu_vms)
+            summary_parts.append(f"missing cpus setting on {missing_cpu_desc}")
+            detail_parts.append(
+                f"reims-ctl requires an explicit cpus setting between 1 and {MAX_VM_CPUS}."
+            )
+            _add_hint("Set cpus = 4 in the VM's vm.toml")
+        if tb_size_mb is not None:
+            detail_parts.append(f"Source build configured with tb-size={tb_size_mb}.")
+        if discovery_errors:
+            detail_parts.append(f"VM discovery was incomplete ({'; '.join(discovery_errors)}).")
+            _add_hint(_discovery_fix_hint(discovery_errors))
+        summary_prefix = "ARM64 vmapple issue(s)" if is_arm64 else "ARM64 TCG issue(s)"
+        return CheckResult(
+            name="arm64_tcg",
+            severity=Severity.WARN,
+            summary=f"{summary_prefix}: {'; '.join(summary_parts)}",
+            detail=" ".join(detail_parts),
+            fix_hint="; ".join(hint_parts),
+        )
+
+    if discovery_errors:
+        tb_suffix = (
+            f", source build tb-size={tb_size_mb}"
+            if (not is_arm64 and tb_size_mb is not None)
+            else ""
+        )
+        return CheckResult(
+            name="arm64_tcg",
+            severity=Severity.WARN,
+            summary=(
+                f"{len(arm64_vms)} discovered arm64 vmapple VM(s) healthy{tb_suffix}, "
+                "but VM discovery was incomplete"
+            ),
+            detail=f"VM discovery failed for: {'; '.join(discovery_errors)}.",
+            fix_hint=_discovery_fix_hint(discovery_errors),
+        )
+
+    if not is_arm64:
+        tb_suffix = f", source build tb-size={tb_size_mb}" if tb_size_mb is not None else ""
+        return CheckResult(
+            name="arm64_tcg",
+            severity=Severity.OK,
+            summary=(
+                f"{len(arm64_vms)} arm64 vmapple VM(s) healthy "
+                f"(<=4 vCPUs, network enabled{tb_suffix})"
+            ),
+        )
+    return CheckResult(
+        name="arm64_tcg",
+        severity=Severity.OK,
+        summary=f"{len(arm64_vms)} arm64 vmapple VM(s) configured (native host)",
     )
 
 
@@ -1109,10 +1812,16 @@ def run_doctor(paths: SimboxPaths, profile_name: str | None = None) -> DoctorRep
 
     disk_check, disk_free_gib, disk_fstype = _check_disk(paths, min_free_gb)
     host_libs_check = _check_host_libs()
-    engine_check = _check_engine(paths, profile=profile)
+    engine_status: EngineStatus | None
+    try:
+        engine_status = get_engine_status(paths)
+    except (OSError, ValueError, RuntimeError):
+        engine_status = None
+    engine_check = _check_engine(paths, profile=profile, engine_status=engine_status)
     mglru_check = _check_mglru()
     kvm_tuning_check = _check_kvm_tuning()
     vm_storage_check = _check_vm_storage()
+    arm64_tcg_check = _check_arm64_tcg(paths, engine_status=engine_status)
 
     host_info = HostInfo(
         kernel_release=kernel_release,
@@ -1138,6 +1847,7 @@ def run_doctor(paths: SimboxPaths, profile_name: str | None = None) -> DoctorRep
         mglru_check,
         kvm_tuning_check,
         vm_storage_check,
+        arm64_tcg_check,
     )
     return DoctorReport(host=host_info, checks=checks, profile_name=profile_name)
 

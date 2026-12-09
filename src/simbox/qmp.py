@@ -34,6 +34,38 @@ _VM_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 _VALID_SCREENDUMP_FORMATS = frozenset({"png", "ppm"})
 _VALID_MOUSE_BUTTONS = frozenset({"left", "right", "middle"})
 
+_MAX_INPUT_DELAY_MS = 60_000
+_MAX_JIT_INT_DIGITS = 30
+
+_JIT_GEN_CODE_RE = re.compile(
+    r"^[ \t]*gen code size[ \t]+([0-9]+)/([0-9]+)(?=[ \t]*(?:\r?$|\())",
+    re.MULTILINE,
+)
+_JIT_TB_COUNT_RE = re.compile(
+    r"^[ \t]*TB count[ \t]+([0-9]+)(?=[ \t]*(?:\r?$|\())",
+    re.MULTILINE,
+)
+_JIT_TB_FLUSH_RE = re.compile(
+    r"^[ \t]*TB flush count[ \t]+([0-9]+)(?=[ \t]*(?:\r?$|\())",
+    re.MULTILINE,
+)
+_JIT_TB_INVALIDATE_RE = re.compile(
+    r"^[ \t]*TB invalidate count[ \t]+([0-9]+)(?=[ \t]*(?:\r?$|\())",
+    re.MULTILINE,
+)
+_JIT_TLB_FULL_RE = re.compile(
+    r"^[ \t]*TLB full flushes[ \t]+([0-9]+)(?=[ \t]*(?:\r?$|\())",
+    re.MULTILINE,
+)
+_JIT_TLB_PARTIAL_RE = re.compile(
+    r"^[ \t]*TLB partial flushes[ \t]+([0-9]+)(?=[ \t]*(?:\r?$|\())",
+    re.MULTILINE,
+)
+_JIT_TLB_ELIDED_RE = re.compile(
+    r"^[ \t]*TLB elided flushes[ \t]+([0-9]+)(?=[ \t]*(?:\r?$|\())",
+    re.MULTILINE,
+)
+
 _QMP_CONTENTION_HINT = (
     "Verify the VM is running and no other QMP client (such as reims-ctl) is holding "
     "QEMU's single-client QMP monitor socket open."
@@ -104,22 +136,37 @@ def _validate_raw_path(path: Path | str, label: str) -> Path:
     return Path(raw)
 
 
+def _safe_value_repr(value: Any) -> str:
+    if isinstance(value, int) and not isinstance(value, bool) and value.bit_length() > 1024:
+        return f"<int ({value.bit_length()} bits)>"
+    return repr(value)
+
+
 def _validate_positive_timeout(value: float, label: str) -> float:
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, (int, float))
-        or not math.isfinite(value)
-        or value <= 0
-    ):
-        raise QmpError(f"{label} must be a finite number > 0, got {value!r}")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise QmpError(f"{label} must be a finite number > 0, got {_safe_value_repr(value)}")
+    try:
+        finite = math.isfinite(value)
+    except OverflowError:
+        finite = False
+    if not finite or value <= 0:
+        raise QmpError(f"{label} must be a finite number > 0, got {_safe_value_repr(value)}")
     return float(value)
 
 
-def _validate_int(value: int, label: str, *, minimum: int | None = None) -> int:
+def _validate_int(
+    value: int,
+    label: str,
+    *,
+    minimum: int | None = None,
+    maximum: int | None = None,
+) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
-        raise QmpError(f"{label} must be an integer, got {value!r}")
+        raise QmpError(f"{label} must be an integer, got {_safe_value_repr(value)}")
     if minimum is not None and value < minimum:
-        raise QmpError(f"{label} must be >= {minimum}, got {value}")
+        raise QmpError(f"{label} must be >= {minimum}, got {_safe_value_repr(value)}")
+    if maximum is not None and value > maximum:
+        raise QmpError(f"{label} must be <= {maximum}, got {_safe_value_repr(value)}")
     return value
 
 
@@ -138,6 +185,68 @@ def fnv1a_64(data: bytes) -> int:
     for byte in data:
         h = ((h ^ byte) * _FNV1A_64_PRIME) & _FNV1A_64_MASK
     return h
+
+
+def _parse_jit_int_digits(raw_digits: str) -> int | None:
+    if len(raw_digits) > _MAX_JIT_INT_DIGITS:
+        return None
+    try:
+        return int(raw_digits)
+    except ValueError:
+        return None
+
+
+def _parse_optional_jit_int(pattern: re.Pattern[str], raw_text: str) -> int | None:
+    match = pattern.search(raw_text)
+    return _parse_jit_int_digits(match.group(1)) if match is not None else None
+
+
+def parse_qemu_jit_info(raw_text: str) -> dict[str, bool | int | float | str | None]:
+    """Parse QEMU HMP `info jit` output into structured TCG JIT cache and TLB statistics."""
+    if not isinstance(raw_text, str):
+        raise QmpError(f"raw_text must be a string, got {type(raw_text).__name__}")
+
+    gen_match = _JIT_GEN_CODE_RE.search(raw_text)
+    if gen_match is None:
+        cleaned_msg = raw_text.strip() or None
+        return {
+            "tcg_active": False,
+            "gen_code_bytes": None,
+            "tb_capacity_bytes": None,
+            "utilization_pct": None,
+            "tb_count": None,
+            "tb_flush_count": None,
+            "tb_invalidate_count": None,
+            "tlb_full_flushes": None,
+            "tlb_partial_flushes": None,
+            "tlb_elided_flushes": None,
+            "message": cleaned_msg,
+        }
+
+    gen_code_bytes = _parse_jit_int_digits(gen_match.group(1))
+    tb_capacity_bytes = _parse_jit_int_digits(gen_match.group(2))
+    utilization_pct: float | None = None
+    if gen_code_bytes is not None and tb_capacity_bytes is not None and tb_capacity_bytes > 0:
+        try:
+            pct = (gen_code_bytes / tb_capacity_bytes) * 100.0
+        except OverflowError:
+            pct = math.nan
+        if math.isfinite(pct):
+            utilization_pct = round(pct, 2)
+
+    return {
+        "tcg_active": True,
+        "gen_code_bytes": gen_code_bytes,
+        "tb_capacity_bytes": tb_capacity_bytes,
+        "utilization_pct": utilization_pct,
+        "tb_count": _parse_optional_jit_int(_JIT_TB_COUNT_RE, raw_text),
+        "tb_flush_count": _parse_optional_jit_int(_JIT_TB_FLUSH_RE, raw_text),
+        "tb_invalidate_count": _parse_optional_jit_int(_JIT_TB_INVALIDATE_RE, raw_text),
+        "tlb_full_flushes": _parse_optional_jit_int(_JIT_TLB_FULL_RE, raw_text),
+        "tlb_partial_flushes": _parse_optional_jit_int(_JIT_TLB_PARTIAL_RE, raw_text),
+        "tlb_elided_flushes": _parse_optional_jit_int(_JIT_TLB_ELIDED_RE, raw_text),
+        "message": None,
+    }
 
 
 def _is_unix_socket(path: Path) -> bool:
@@ -164,19 +273,22 @@ def discover_qmp_socket(
     clean_name = _validate_vm_name_for_qmp(vm_name)
 
     if vm_dir is not None:
-        resolved_vm_dir = _validate_raw_path(vm_dir, "vm_dir").expanduser()
-    else:
-        data_override = (
-            _validate_raw_path(reims_data_dir, "reims_data_dir").expanduser()
-            if reims_data_dir is not None
-            else None
-        )
-        cfg_override = (
-            _validate_raw_path(reims_config_dir, "reims_config_dir").expanduser()
-            if reims_config_dir is not None
-            else None
-        )
         try:
+            resolved_vm_dir = _validate_raw_path(vm_dir, "vm_dir").expanduser()
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise QmpError(f"Failed to resolve VM directory for {clean_name!r}: {exc}") from exc
+    else:
+        try:
+            data_override = (
+                _validate_raw_path(reims_data_dir, "reims_data_dir").expanduser()
+                if reims_data_dir is not None
+                else None
+            )
+            cfg_override = (
+                _validate_raw_path(reims_config_dir, "reims_config_dir").expanduser()
+                if reims_config_dir is not None
+                else None
+            )
             resolved_vm_dir = lookup_reims_vm_dir(
                 clean_name,
                 config_dir=cfg_override,
@@ -581,9 +693,13 @@ class QmpClient:
         px = _validate_int(x, "x", minimum=0)
         py = _validate_int(y, "y", minimum=0)
         if px > w:
-            raise QmpError(f"x coordinate {px} exceeds screen width {w}")
+            raise QmpError(
+                f"x coordinate {_safe_value_repr(px)} exceeds screen width {_safe_value_repr(w)}"
+            )
         if py > h:
-            raise QmpError(f"y coordinate {py} exceeds screen height {h}")
+            raise QmpError(
+                f"y coordinate {_safe_value_repr(py)} exceeds screen height {_safe_value_repr(h)}"
+            )
 
         abs_x = min(_QEMU_ABS_MAX, max(0, round((px / w) * _QEMU_ABS_MAX)))
         abs_y = min(_QEMU_ABS_MAX, max(0, round((py / h) * _QEMU_ABS_MAX)))
@@ -600,11 +716,12 @@ class QmpClient:
 
     def mouse_click(self, button: str = "left", hold_ms: int = 20) -> None:
         """Press and release a mouse button as two separate QMP `input-send-event` calls."""
-        if button not in _VALID_MOUSE_BUTTONS:
+        if not isinstance(button, str) or button not in _VALID_MOUSE_BUTTONS:
             raise QmpError(
-                f"Invalid mouse button {button!r}; expected one of {sorted(_VALID_MOUSE_BUTTONS)}"
+                f"Invalid mouse button {_safe_value_repr(button)}; "
+                f"expected one of {sorted(_VALID_MOUSE_BUTTONS)}"
             )
-        hold = _validate_int(hold_ms, "hold_ms", minimum=0)
+        hold = _validate_int(hold_ms, "hold_ms", minimum=0, maximum=_MAX_INPUT_DELAY_MS)
 
         self.execute(
             "input-send-event",
@@ -616,6 +733,67 @@ class QmpClient:
             "input-send-event",
             {"events": [{"type": "btn", "data": {"down": False, "button": button}}]},
         )
+
+    def click_at(
+        self,
+        x: int,
+        y: int,
+        width: int,
+        height: int,
+        *,
+        button: str = "left",
+        settle_ms: int = 50,
+        hold_ms: int = 50,
+    ) -> None:
+        """Move absolute pointer to (x, y) on a (width x height) screen and click."""
+        w = _validate_int(width, "width", minimum=1)
+        h = _validate_int(height, "height", minimum=1)
+        px = _validate_int(x, "x", minimum=0)
+        py = _validate_int(y, "y", minimum=0)
+        if px > w:
+            raise QmpError(
+                f"x coordinate {_safe_value_repr(px)} exceeds screen width {_safe_value_repr(w)}"
+            )
+        if py > h:
+            raise QmpError(
+                f"y coordinate {_safe_value_repr(py)} exceeds screen height {_safe_value_repr(h)}"
+            )
+        if not isinstance(button, str) or button not in _VALID_MOUSE_BUTTONS:
+            raise QmpError(
+                f"Invalid mouse button {_safe_value_repr(button)}; "
+                f"expected one of {sorted(_VALID_MOUSE_BUTTONS)}"
+            )
+        settle = _validate_int(settle_ms, "settle_ms", minimum=0, maximum=_MAX_INPUT_DELAY_MS)
+        hold = _validate_int(hold_ms, "hold_ms", minimum=0, maximum=_MAX_INPUT_DELAY_MS)
+
+        self.mouse_move_abs(px, py, w, h)
+        if settle > 0:
+            time.sleep(settle / 1000.0)
+        self.mouse_click(button=button, hold_ms=hold)
+
+    def human_monitor_command(self, command_line: str) -> str:
+        """Execute a QEMU HMP command via QMP `human-monitor-command` and return its text output."""
+        if (
+            not isinstance(command_line, str)
+            or not command_line.strip()
+            or _has_control_chars(command_line)
+        ):
+            raise QmpError(
+                f"HMP command_line must be a non-empty string without control chars, "
+                f"got {_safe_value_repr(command_line)}"
+            )
+        result = self.execute("human-monitor-command", {"command-line": command_line})
+        if not isinstance(result, str):
+            raise QmpError(
+                f"Unexpected human-monitor-command response: expected str, "
+                f"got {type(result).__name__}"
+            )
+        return result
+
+    def query_jit_stats(self) -> dict[str, bool | int | float | str | None]:
+        """Query QEMU TCG JIT cache and TLB statistics via HMP `info jit`."""
+        raw_output = self.human_monitor_command("info jit")
+        return parse_qemu_jit_info(raw_output)
 
 
 QmpTarget = Path | QmpClient | Callable[[], AbstractContextManager[QmpClient]]

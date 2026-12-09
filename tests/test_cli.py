@@ -14,6 +14,7 @@ from simbox.drivers import DriverArtifact, DriverBundleManifest
 from simbox.engine import EngineStatus, LibCheckResult
 from simbox.iphone import GuestEnvironmentInfo, SimulatorDevice
 from simbox.macos27 import EacsMonitorResult
+from simbox.optimize import OptimizeReport, OptimizeStep
 from simbox.smoke import SmokeTestResult
 from simbox.vm import EacsResult, VmRecord
 
@@ -193,11 +194,30 @@ class TestCliCommands:
             _, kwargs = mock_src.call_args
             assert kwargs == {"ref": "master"}
 
+        with patch("simbox.cli.install_engine_from_source", return_value=fake_status) as mock_src:
+            assert (
+                main(
+                    [
+                        "engine",
+                        "install",
+                        "--from-source",
+                        "--native",
+                        "--no-optimize-tcg",
+                    ]
+                )
+                == 0
+            )
+            mock_src.assert_called_once()
+            _, kwargs = mock_src.call_args
+            assert kwargs == {"ref": "master", "native_cpu": True, "optimize_tcg": False}
+
     @pytest.mark.parametrize(
         "argv",
         [
             ["engine", "install", "--ref", "main", "--json"],
             ["engine", "install", "--disable-spice", "--json"],
+            ["engine", "install", "--native", "--json"],
+            ["engine", "install", "--no-optimize-tcg", "--json"],
             ["engine", "install", "--from-source", "--tag", "v1.0.0", "--json"],
             ["engine", "install", "--from-source", "--force", "--json"],
             ["engine", "install", "--from-source", "--prerelease", "--json"],
@@ -1019,3 +1039,356 @@ class TestMilestone3CliCommands:
 
         assert main(["iphone", "ssh-config", "offline-reg", "--port", "2266"]) == 0
         assert "Port 2266" in capsys.readouterr().out
+
+
+class TestWave3CliCommands:
+    def test_vm_jit_stats_text_and_json_for_tcg_and_kvm(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        import contextlib
+
+        tcg_stats = {
+            "tcg_active": True,
+            "gen_code_bytes": 536870912,
+            "tb_capacity_bytes": 2147483648,
+            "utilization_pct": 25.0,
+            "tb_count": 123456,
+            "tb_flush_count": 1,
+            "tb_invalidate_count": 789,
+            "tlb_full_flushes": 100,
+            "tlb_partial_flushes": 200,
+            "tlb_elided_flushes": 300,
+            "message": None,
+        }
+        kvm_stats = {
+            "tcg_active": False,
+            "gen_code_bytes": None,
+            "tb_capacity_bytes": None,
+            "utilization_pct": None,
+            "tb_count": None,
+            "tb_flush_count": None,
+            "tb_invalidate_count": None,
+            "tlb_full_flushes": None,
+            "tlb_partial_flushes": None,
+            "tlb_elided_flushes": None,
+            "message": "JIT information is only available with accel=tcg",
+        }
+
+        class _FakeQmp:
+            def __init__(self, payload: dict[str, object]) -> None:
+                self._payload = payload
+
+            def query_jit_stats(self) -> dict[str, object]:
+                return dict(self._payload)
+
+        @contextlib.contextmanager
+        def fake_tcg_session(_self: object, _name: str, **_kwargs: object) -> object:
+            yield _FakeQmp(tcg_stats)
+
+        @contextlib.contextmanager
+        def fake_kvm_session(_self: object, _name: str, **_kwargs: object) -> object:
+            yield _FakeQmp(kvm_stats)
+
+        with patch("simbox.cli.VmManager.qmp_session", fake_tcg_session):
+            assert main(["vm", "jit-stats", "macos27"]) == 0
+            text_out = capsys.readouterr().out
+            assert "TCG JIT Stats for VM 'macos27' (active)" in text_out
+            assert "512.0 / 2048.0 MiB" in text_out
+            assert "25.00%" in text_out
+            assert "123,456" in text_out
+
+            assert main(["vm", "jit-stats", "macos27", "--json"]) == 0
+            json_out = json.loads(capsys.readouterr().out)
+            assert json_out["ok"] is True
+            assert json_out["vm_name"] == "macos27"
+            assert json_out["tcg_active"] is True
+            assert json_out["tb_capacity_bytes"] == 2147483648
+
+        with patch("simbox.cli.VmManager.qmp_session", fake_kvm_session):
+            assert main(["vm", "jit-stats", "macos26"]) == 0
+            kvm_out = capsys.readouterr().out
+            assert "inactive" in kvm_out
+            assert "accel=tcg" in kvm_out
+
+            assert main(["vm", "jit-stats", "macos26", "--json"]) == 0
+            kvm_json = json.loads(capsys.readouterr().out)
+            assert kvm_json["ok"] is True
+            assert kvm_json["vm_name"] == "macos26"
+            assert kvm_json["tcg_active"] is False
+            assert kvm_json["gen_code_bytes"] is None
+
+        # Error exit returns exit code 1 and structured {"ok": False, ...} under --json
+        from simbox.errors import QmpError
+
+        @contextlib.contextmanager
+        def fake_err_session(_self: object, _name: str, **_kwargs: object) -> object:
+            raise QmpError("QMP socket not found", hint="Start the VM first.")
+            yield  # pragma: no cover
+
+        with patch("simbox.cli.VmManager.qmp_session", fake_err_session):
+            assert main(["vm", "jit-stats", "macos27", "--json"]) == 1
+            err_json = json.loads(capsys.readouterr().out)
+            assert err_json["ok"] is False
+            assert err_json["type"] == "QmpError"
+            assert "QMP socket not found" in err_json["error"]
+
+            assert main(["vm", "jit-stats", "macos27"]) == 1
+            err_text = capsys.readouterr().err
+            assert "QMP socket not found" in err_text
+
+        # _format_jit_stats rejects bools and non-finite utilization_pct cleanly
+        from simbox.cli import _format_jit_stats
+
+        bool_out = _format_jit_stats(
+            "macos27",
+            {
+                "tcg_active": True,
+                "gen_code_bytes": True,
+                "tb_capacity_bytes": True,
+                "utilization_pct": True,
+            },
+        )
+        assert "TB Cache:       -" in bool_out
+
+        nan_out = _format_jit_stats(
+            "macos27",
+            {
+                "tcg_active": True,
+                "gen_code_bytes": 1024 * 1024,
+                "tb_capacity_bytes": 2 * 1024 * 1024,
+                "utilization_pct": float("nan"),
+            },
+        )
+        assert "1.0 / 2.0 MiB" in nan_out
+        assert "nan" not in nan_out.lower()
+
+        inf_out = _format_jit_stats(
+            "macos27",
+            {
+                "tcg_active": True,
+                "gen_code_bytes": 1024 * 1024,
+                "tb_capacity_bytes": 2 * 1024 * 1024,
+                "utilization_pct": float("inf"),
+            },
+        )
+        assert "inf" not in inf_out.lower()
+
+    def test_engine_status_displays_wave3_build_metadata(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        status = EngineStatus(
+            installed=True,
+            version=None,
+            tag="master",
+            source="source",
+            engine_root=Path("/tmp/src"),
+            reims_ctl=Path("/tmp/bin/reims-ctl"),
+            qemu_x86_64=Path("/tmp/qemu/qemu-system-x86_64"),
+            qemu_aarch64=Path("/tmp/qemu/qemu-system-aarch64"),
+            tools={},
+            manifest_path=Path("/tmp/source-manifest.json"),
+            tcg_tb_size_mb=2048,
+            native_cpu=True,
+            qemu_native_march=True,
+            rust_native_cpu=True,
+            qom_cast_debug_disabled=True,
+            io_uring_enabled=True,
+        )
+        with patch("simbox.cli.get_engine_status", return_value=status):
+            assert main(["engine", "status"]) == 0
+            out = capsys.readouterr().out
+            assert "2048 MiB" in out
+            assert "Native CPU:" in out
+            assert "yes" in out
+            assert "QOM Cast Debug:" in out
+            assert "Linux io_uring:" in out
+            assert "enabled" in out
+
+        # Partial native targeting + auto io_uring + restore warning rendering
+        partial_status = EngineStatus(
+            installed=True,
+            version=None,
+            tag="master",
+            source="source",
+            engine_root=Path("/tmp/src"),
+            reims_ctl=Path("/tmp/bin/reims-ctl"),
+            qemu_x86_64=Path("/tmp/qemu/qemu-system-x86_64"),
+            qemu_aarch64=Path("/tmp/qemu/qemu-system-aarch64"),
+            tools={},
+            manifest_path=Path("/tmp/source-manifest.json"),
+            tcg_tb_size_mb=None,
+            native_cpu=False,
+            qemu_native_march=True,
+            rust_native_cpu=False,
+            qom_cast_debug_disabled=False,
+            io_uring_enabled=None,
+            io_uring_state="auto",
+            warnings=(
+                "Failed to restore host.rs; recover with git -C /tmp/src checkout -- host.rs",
+            ),
+        )
+        with patch("simbox.cli.install_engine_from_source", return_value=partial_status):
+            assert main(["engine", "install", "--from-source", "--native"]) == 0
+            out_partial = capsys.readouterr().out
+            assert "partial (QEMU: native, Rust: non-native)" in out_partial
+            assert "auto" in out_partial
+            assert "Warnings:" in out_partial
+            assert "host.rs" in out_partial
+
+            assert main(["engine", "install", "--from-source", "--native", "--json"]) == 0
+            json_partial = json.loads(capsys.readouterr().out)
+            assert json_partial["qemu_native_march"] is True
+            assert json_partial["rust_native_cpu"] is False
+            assert json_partial["native_cpu"] is False
+            assert json_partial["io_uring_enabled"] is None
+            assert json_partial["io_uring_state"] == "auto"
+            assert json_partial["warnings"] == list(partial_status.warnings)
+
+        # Non-native QEMU + native Rust + explicitly disabled io_uring
+        rust_only_status = EngineStatus(
+            installed=True,
+            version=None,
+            tag="master",
+            source="source",
+            engine_root=Path("/tmp/src"),
+            reims_ctl=Path("/tmp/bin/reims-ctl"),
+            qemu_x86_64=None,
+            qemu_aarch64=None,
+            tools={},
+            manifest_path=Path("/tmp/source-manifest.json"),
+            native_cpu=False,
+            qemu_native_march=False,
+            rust_native_cpu=True,
+            io_uring_enabled=False,
+            io_uring_state="disabled",
+        )
+        with patch("simbox.cli.get_engine_status", return_value=rust_only_status):
+            assert main(["engine", "status"]) == 0
+            out_rust_only = capsys.readouterr().out
+            assert "partial (QEMU: non-native, Rust: native)" in out_rust_only
+            assert "disabled" in out_rust_only
+
+        # Mixed unknown component states & legacy/missing io_uring_state suppression
+        from simbox.cli import _format_engine_status
+
+        def _mk_status(**kwargs: object) -> EngineStatus:
+            base: dict[str, object] = {
+                "installed": True,
+                "version": None,
+                "tag": "master",
+                "source": "source",
+                "engine_root": Path("/tmp/src"),
+                "reims_ctl": Path("/tmp/bin/reims-ctl"),
+                "qemu_x86_64": None,
+                "qemu_aarch64": None,
+                "tools": {},
+                "manifest_path": Path("/tmp/source-manifest.json"),
+            }
+            base.update(kwargs)
+            return EngineStatus(**base)  # type: ignore[arg-type]
+
+        # (False, None) and (None, False) MUST render "no (...)", never "partial (...)"
+        out_q_false = _format_engine_status(
+            _mk_status(native_cpu=False, qemu_native_march=False, rust_native_cpu=None)
+        )
+        assert "no (QEMU: non-native, Rust: unknown)" in out_q_false
+        assert "partial (" not in out_q_false
+        assert "Linux io_uring:" not in out_q_false
+
+        out_r_false = _format_engine_status(
+            _mk_status(native_cpu=False, qemu_native_march=None, rust_native_cpu=False)
+        )
+        assert "no (QEMU: unknown, Rust: non-native)" in out_r_false
+        assert "partial (" not in out_r_false
+
+        # (True, None) and (None, True) render "partial (...)" AND to_dict() reports native_cpu=None
+        st_q_true = _mk_status(native_cpu=True, qemu_native_march=True, rust_native_cpu=None)
+        out_q_true = _format_engine_status(st_q_true)
+        assert "partial (QEMU: native, Rust: unknown)" in out_q_true
+        assert st_q_true.to_dict()["native_cpu"] is None
+
+        st_r_true = _mk_status(native_cpu=False, qemu_native_march=None, rust_native_cpu=True)
+        out_r_true = _format_engine_status(st_r_true)
+        assert "partial (QEMU: unknown, Rust: native)" in out_r_true
+        assert st_r_true.to_dict()["native_cpu"] is None
+
+        # Exhaustive 9-combination matrix: text and JSON to_dict() always agree
+        expected_matrix: dict[tuple[bool | None, bool | None], tuple[bool | None, str]] = {
+            (True, True): (True, "yes"),
+            (False, False): (False, "no"),
+            (True, False): (False, "partial (QEMU: native, Rust: non-native)"),
+            (False, True): (False, "partial (QEMU: non-native, Rust: native)"),
+            (True, None): (None, "partial (QEMU: native, Rust: unknown)"),
+            (None, True): (None, "partial (QEMU: unknown, Rust: native)"),
+            (False, None): (False, "no (QEMU: non-native, Rust: unknown)"),
+            (None, False): (False, "no (QEMU: unknown, Rust: non-native)"),
+            (None, None): (True, "yes"),
+        }
+        for (q_flag, r_flag), (exp_json, exp_text) in expected_matrix.items():
+            st_case = _mk_status(
+                native_cpu=True,
+                qemu_native_march=q_flag,
+                rust_native_cpu=r_flag,
+            )
+            assert st_case.to_dict()["native_cpu"] is exp_json
+            formatted_case = _format_engine_status(st_case)
+            native_line = next(
+                line for line in formatted_case.splitlines() if "Native CPU:" in line
+            )
+            assert native_line.strip().endswith(exp_text)
+
+        # Legacy fallback when both component fields are None
+        assert "Native CPU:" in _format_engine_status(_mk_status(native_cpu=True))
+        assert "yes" in _format_engine_status(_mk_status(native_cpu=True))
+        assert "no" in _format_engine_status(_mk_status(native_cpu=False))
+
+        # vm optimize prints [FAIL] for failed aux compression while showing [DONE] vm_settings
+        fail_opt = OptimizeReport(
+            vm_name="macos27",
+            vm_dir=Path("/tmp/macos27"),
+            profile="vmapple-arm64",
+            running=False,
+            steps=(
+                OptimizeStep(
+                    "btrfs_aux_compression",
+                    "failed",
+                    "Failed to set btrfs compression=none on aux.img.trimmed (EACCES)",
+                ),
+                OptimizeStep("vm_settings", "applied", "Applied cpus=4"),
+            ),
+            notes=("Failed to disable btrfs compression on auxiliary image(s): aux.img.trimmed",),
+        )
+        with patch("simbox.cli.optimize_vm", return_value=fail_opt):
+            assert main(["vm", "optimize", "macos27", "--cpus", "4"]) == 1
+            opt_out = capsys.readouterr().out
+            assert "[FAIL] btrfs_aux_compression  Failed to set btrfs" in opt_out
+            assert "[DONE] vm_settings            Applied cpus=4" in opt_out
+
+    def test_invalid_reims_data_dir_emits_structured_json_errors(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        simbox_home = tmp_path / "simbox_bad_reims_cli"
+        bin_dir = simbox_home / "engine" / "current" / "bin"
+        bin_dir.mkdir(parents=True)
+        reims_ctl = bin_dir / "reims-ctl"
+        reims_ctl.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        reims_ctl.chmod(0o755)
+        monkeypatch.setenv("SIMBOX_HOME", str(simbox_home))
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", "~simbox_nonexistent_user_999999/data")
+
+        rc_create = main(["vm", "create", "macos26", "--profile", "macos26-x64", "--json"])
+        assert rc_create == 1
+        create_payload = json.loads(capsys.readouterr().out)
+        assert create_payload["ok"] is False
+        assert create_payload["type"] == "VmError"
+        assert "REIMS_CTL_DATA_DIR" in create_payload["error"]
+
+        rc_jit = main(["vm", "jit-stats", "macos26", "--json"])
+        assert rc_jit == 1
+        jit_payload = json.loads(capsys.readouterr().out)
+        assert jit_payload["ok"] is False
+        assert jit_payload["type"] == "QmpError"
+        assert "REIMS_CTL_DATA_DIR" in jit_payload["error"]

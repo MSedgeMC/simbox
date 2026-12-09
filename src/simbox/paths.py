@@ -27,6 +27,22 @@ _QEMU_ARCH_ALIASES: dict[str, str] = {
 }
 
 
+def _safe_home() -> Path | None:
+    """Return Path.home(), or None if the user's home directory cannot be determined."""
+    try:
+        return Path.home()
+    except (RuntimeError, OSError):
+        return None
+
+
+def _safe_reims_data_dir() -> Path | None:
+    """Return reims_data_dir(), or None if override is invalid or HOME cannot be resolved."""
+    try:
+        return reims_data_dir()
+    except (ValueError, RuntimeError, OSError):
+        return None
+
+
 def xdg_data_home() -> Path:
     """Return $XDG_DATA_HOME if absolute and non-empty, otherwise ~/.local/share."""
     env_xdg = os.environ.get(XDG_DATA_HOME_ENV, "").strip()
@@ -47,11 +63,23 @@ def xdg_config_home() -> Path:
     return Path.home() / ".config"
 
 
+def _safe_expanduser(raw: str) -> Path | None:
+    """Expand leading ``~`` safely, returning None when ``~user`` cannot be expanded."""
+    path = Path(raw)
+    try:
+        return path.expanduser()
+    except (RuntimeError, ValueError, OSError):
+        return None
+
+
 def reims_data_dir() -> Path:
     """Return reims-ctl's data directory (REIMS_CTL_DATA_DIR, else $XDG_DATA_HOME/reims-ctl)."""
     env_dir = os.environ.get(REIMS_CTL_DATA_DIR_ENV, "").strip()
     if env_dir:
-        return Path(env_dir).expanduser()
+        expanded = _safe_expanduser(env_dir)
+        if expanded is None:
+            raise ValueError(f"Invalid {REIMS_CTL_DATA_DIR_ENV} override: {env_dir!r}")
+        return expanded
     return xdg_data_home() / "reims-ctl"
 
 
@@ -59,7 +87,10 @@ def reims_config_dir() -> Path:
     """Return reims-ctl's config directory (REIMS_CTL_CONFIG_DIR -> XDG_CONFIG_HOME/reims-ctl)."""
     env_dir = os.environ.get(REIMS_CTL_CONFIG_DIR_ENV, "").strip()
     if env_dir:
-        return Path(env_dir).expanduser()
+        expanded = _safe_expanduser(env_dir)
+        if expanded is None:
+            raise ValueError(f"Invalid {REIMS_CTL_CONFIG_DIR_ENV} override: {env_dir!r}")
+        return expanded
     return xdg_config_home() / "reims-ctl"
 
 
@@ -117,14 +148,20 @@ def is_generic_system_root(root: Path) -> bool:
     """Return True for shared system/toolchain prefixes (/, /usr, /usr/local, ~/.cargo)."""
     try:
         resolved = root.resolve()
-    except OSError:
+    except (OSError, RuntimeError):
         resolved = root
     generic_roots = {
         Path("/"),
         Path("/usr"),
         Path("/usr/local"),
-        (Path.home() / ".cargo").resolve(),
     }
+    home = _safe_home()
+    if home is not None:
+        cargo_root = home / ".cargo"
+        try:
+            generic_roots.add(cargo_root.resolve())
+        except (OSError, RuntimeError):
+            generic_roots.add(cargo_root)
     return resolved in generic_roots
 
 
@@ -202,8 +239,11 @@ def _append_unique(items: list[Path], candidate: Path) -> None:
         items.append(candidate)
 
 
-def _reims_ctl_qemu_current_dir() -> Path:
-    return reims_data_dir() / "qemu" / "current"
+def _reims_ctl_qemu_current_dir() -> Path | None:
+    reims_data = _safe_reims_data_dir()
+    if reims_data is None:
+        return None
+    return reims_data / "qemu" / "current"
 
 
 def find_reims_ctl(paths: SimboxPaths | None = None) -> Path | None:
@@ -211,9 +251,11 @@ def find_reims_ctl(paths: SimboxPaths | None = None) -> Path | None:
     resolved_paths = paths or SimboxPaths()
     candidates = [
         resolved_paths.engine_current_link / "bin" / "reims-ctl",
-        Path.home() / ".cargo" / "bin" / "reims-ctl",
-        _OPT_REIMS_DIR / "bin" / "reims-ctl",
     ]
+    home = _safe_home()
+    if home is not None:
+        candidates.append(home / ".cargo" / "bin" / "reims-ctl")
+    candidates.append(_OPT_REIMS_DIR / "bin" / "reims-ctl")
     for candidate in candidates:
         if _is_executable_file(candidate):
             return candidate
@@ -258,9 +300,10 @@ def find_qemu_binary(arch: str, paths: SimboxPaths | None = None) -> Path | None
         _append_unique(candidates, root / "qemu" / "bin" / binary_name)
         _append_unique(candidates, root / "qemu" / binary_name)
 
-    # 3. Source-built / reims-ctl managed QEMU under $XDG_DATA_HOME/reims-ctl/qemu/current
-    _append_unique(candidates, reims_qemu_current / "bin" / binary_name)
-    _append_unique(candidates, reims_qemu_current / binary_name)
+    # 3. Source-built / reims-ctl managed QEMU under $REIMS_CTL_DATA_DIR or $XDG_DATA_HOME/reims-ctl
+    if reims_qemu_current is not None:
+        _append_unique(candidates, reims_qemu_current / "bin" / binary_name)
+        _append_unique(candidates, reims_qemu_current / binary_name)
 
     # 4. System /opt/reims-vgpu/qemu/bin
     _append_unique(candidates, _OPT_REIMS_DIR / "qemu" / "bin" / binary_name)
@@ -300,8 +343,9 @@ def find_engine_tool(tool_name: str, paths: SimboxPaths | None = None) -> Path |
                 _append_unique(candidates, root / "qemu" / tool_name)
 
     reims_qemu_current = _reims_ctl_qemu_current_dir()
-    _append_unique(candidates, reims_qemu_current / "bin" / tool_name)
-    _append_unique(candidates, reims_qemu_current / tool_name)
+    if reims_qemu_current is not None:
+        _append_unique(candidates, reims_qemu_current / "bin" / tool_name)
+        _append_unique(candidates, reims_qemu_current / tool_name)
 
     # Check parent directories of discovered QEMU binaries (where reims-vgpu-compile lives).
     for arch in ("x86_64", "aarch64"):
@@ -310,7 +354,9 @@ def find_engine_tool(tool_name: str, paths: SimboxPaths | None = None) -> Path |
             _append_unique(candidates, qemu_bin.parent / tool_name)
             _append_unique(candidates, qemu_bin.resolve().parent / tool_name)
 
-    _append_unique(candidates, Path.home() / ".cargo" / "bin" / tool_name)
+    home = _safe_home()
+    if home is not None:
+        _append_unique(candidates, home / ".cargo" / "bin" / tool_name)
     _append_unique(candidates, _OPT_REIMS_DIR / "bin" / tool_name)
     _append_unique(candidates, _OPT_REIMS_DIR / "qemu" / "bin" / tool_name)
 

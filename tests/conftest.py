@@ -13,10 +13,12 @@ def _isolate_host_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iter
     fake_home = tmp_path / "_isolated_home"
     fake_xdg_data = tmp_path / "_isolated_xdg_data"
     fake_xdg_config = tmp_path / "_isolated_xdg_config"
+    fake_xdg_cache = tmp_path / "_isolated_xdg_cache"
     fake_opt = tmp_path / "_isolated_opt_reims"
     fake_home.mkdir(parents=True, exist_ok=True)
     fake_xdg_data.mkdir(parents=True, exist_ok=True)
     fake_xdg_config.mkdir(parents=True, exist_ok=True)
+    fake_xdg_cache.mkdir(parents=True, exist_ok=True)
 
     # Use a short /tmp root for XDG_RUNTIME_DIR and TMPDIR so Unix sockets (QMP & SSH ControlPath)
     # stay strictly under 100 bytes without ever touching real host mux sockets.
@@ -30,18 +32,28 @@ def _isolate_host_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iter
         monkeypatch.setenv("HOME", str(fake_home))
         monkeypatch.setenv("XDG_DATA_HOME", str(fake_xdg_data))
         monkeypatch.setenv("XDG_CONFIG_HOME", str(fake_xdg_config))
+        monkeypatch.setenv("XDG_CACHE_HOME", str(fake_xdg_cache))
         monkeypatch.setenv("XDG_RUNTIME_DIR", str(fake_xdg_runtime))
         monkeypatch.setenv("TMPDIR", str(fake_tmpdir))
         monkeypatch.setattr(tempfile, "tempdir", str(fake_tmpdir))
         monkeypatch.delenv("SIMBOX_HOME", raising=False)
         monkeypatch.delenv("REIMS_CTL_DATA_DIR", raising=False)
         monkeypatch.delenv("REIMS_CTL_CONFIG_DIR", raising=False)
+        monkeypatch.delenv("PKG_CONFIG", raising=False)
+        monkeypatch.delenv("PKG_CONFIG_PATH", raising=False)
+        monkeypatch.delenv("PKG_CONFIG_LIBDIR", raising=False)
+        monkeypatch.delenv("RUSTFLAGS", raising=False)
+        monkeypatch.delenv("CARGO_ENCODED_RUSTFLAGS", raising=False)
+        monkeypatch.delenv("CARGO_INSTALL_ROOT", raising=False)
+        monkeypatch.delenv("CARGO_HOME", raising=False)
+        monkeypatch.delenv("CARGO_TARGET_DIR", raising=False)
         monkeypatch.setenv("SIMBOX_SSHD_ETC_DIR", str(tmp_path / "_isolated_etc_ssh"))
         monkeypatch.setenv("SIMBOX_GUEST_STATE_DIR", str(tmp_path / "_isolated_guest_state"))
         monkeypatch.setattr("simbox.paths._OPT_REIMS_DIR", fake_opt)
         monkeypatch.setattr("simbox.paths.shutil.which", lambda _name: None)
         monkeypatch.setattr("simbox.engine._SPICE_LIB_CANDIDATES", ())
         monkeypatch.setattr("simbox.engine._LDCONFIG_FALLBACK_PATHS", ())
+        monkeypatch.setattr("simbox.engine._PROC_MEMINFO", tmp_path / "_isolated_proc_meminfo")
         fake_sys = tmp_path / "_isolated_sys"
         monkeypatch.setattr("simbox.doctor._SYS_MGLRU_MIN_TTL_MS", fake_sys / "mglru_min_ttl_ms")
         monkeypatch.setattr("simbox.doctor._SYS_THP_ENABLED", fake_sys / "thp_enabled")

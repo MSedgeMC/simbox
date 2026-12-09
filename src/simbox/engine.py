@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import errno
+import fcntl
 import hashlib
 import hmac
 import http.client
@@ -11,7 +13,9 @@ import os
 import platform
 import re
 import secrets
+import shlex
 import shutil
+import stat
 import subprocess
 import tarfile
 import tempfile
@@ -19,7 +23,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO
@@ -33,6 +38,7 @@ from simbox.errors import (
     UnsafeArchiveError,
 )
 from simbox.paths import (
+    XDG_DATA_HOME_ENV,
     SimboxPaths,
     atomic_write_json,
     atomic_write_text,
@@ -67,7 +73,7 @@ logger = logging.getLogger(__name__)
 
 _SHA256_CHUNK_SIZE = 1024 * 1024  # 1 MiB
 _DOWNLOAD_CHUNK_SIZE = 256 * 1024  # 256 KiB
-_HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}\Z")
 _SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _GIT_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
 _FULL_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$")
@@ -93,13 +99,38 @@ _SPICE_LIB_CANDIDATES: tuple[Path, ...] = (
     Path("/usr/lib/libspice-server.so"),
     Path("/usr/lib/libspice-server.so.1"),
 )
+_CASE_ARM_BODY_RE = r"(?:(?!;;|;&|^[ \t]*esac(?:\s|;|#|$)).)*?"
 _LINUX_X64_CASE_RE = re.compile(
-    r"(Linux/x86_64\)(?:(?!;;).)*?^[ \t]*QEMU_CONFIGURE=)(\([^)]*\))",
+    rf"(^[ \t]*Linux/x86_64\){_CASE_ARM_BODY_RE}^[ \t]*QEMU_CONFIGURE=)(\([^)]*\))",
     flags=re.DOTALL | re.MULTILINE,
 )
-_ENABLE_SPICE_FLAG_RE = re.compile(r"(?<=[\s(])--enable-spice(?=\s|\)|$)")
-_DISABLE_SPICE_FLAG_RE = re.compile(r"(?<=[\s(])--disable-spice(?=\s|\)|$)")
-_ENABLE_SPICE_PROTOCOL_FLAG_RE = re.compile(r"(?<=[\s(])--enable-spice-protocol(?=\s|\)|$)")
+_MARCH_FLAG_RE = re.compile(r"(?:^|\s)-march=(\S+)")
+_RUSTFLAGS_TARGET_CPU_RE = re.compile(r"(?:^|\s)(?:-C\s*|--codegen(?:\s+|=))target[-_]cpu=")
+_TARGET_CPU_PREFIXES: tuple[str, ...] = ("target-cpu=", "target_cpu=")
+_COMBINED_TARGET_CPU_PREFIXES: tuple[str, ...] = (
+    "-Ctarget-cpu=",
+    "-Ctarget_cpu=",
+    "--codegen=target-cpu=",
+    "--codegen=target_cpu=",
+)
+_MAX_SOURCE_PATCH_FILE_BYTES = 2 * 1024 * 1024  # 2 MiB
+_MAX_MANIFEST_BYTES = 256 * 1024  # 256 KiB
+_BINARY_HASH_CHUNK_SIZE = 64 * 1024  # 64 KiB
+_MAX_BINARY_HASH_BYTES = 512 * 1024 * 1024  # 512 MiB
+_MAX_TCG_TB_SIZE_MB = 1_048_576
+_PKG_CONFIG_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}\Z")
+_PKG_CONFIG_VERSION_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)*\Z")
+_MIN_LIBURING_VERSION = "0.3"
+_BASH_UNQUOTED_SEPARATORS: tuple[str, ...] = (" ", "\t", "\n")
+_MEMTOTAL_RE = re.compile(r"^MemTotal:\s+([0-9]+)\s*kB\s*$")
+_PROC_MEMINFO = Path("/proc/meminfo")
+_MAX_MEMINFO_BYTES = 256 * 1024
+_MAX_MEMINFO_KB_DIGITS = 20
+_MIN_TCG_TB_2G_RAM_BYTES = 12 * 1024 * 1024 * 1024  # 12 GiB
+_DEFAULT_TCG_TB_SIZE_MB = 2048
+_SOURCE_INSTALL_LOCK_NAME = ".source-install.lock"
+_SHARED_SOURCE_INSTALL_LOCK_NAME = ".simbox-source-install.lock"
+_HOST_RS_VMAPPLE_TCG_LINE = '(Profile::VmappleArm64, "tcg") => "tcg,thread=multi",'
 _COMPANION_TOOLS: tuple[str, ...] = ("reims-vgpu-compile", "reims-restore", "reims-util")
 _BIN_COMPANION_TOOLS: tuple[str, ...] = ("reims-restore", "reims-util")
 
@@ -161,8 +192,21 @@ class EngineStatus:
     manifest_path: Path | None
     sha256: str | None = None
     installed_at: str | None = None
+    tcg_tb_size_mb: int | None = None
+    native_cpu: bool | None = None
+    qemu_native_march: bool | None = None
+    rust_native_cpu: bool | None = None
+    qom_cast_debug_disabled: bool | None = None
+    io_uring_enabled: bool | None = None
+    io_uring_state: str | None = None
+    warnings: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
+        effective_native_cpu = (
+            _derive_native_cpu(self.qemu_native_march, self.rust_native_cpu)
+            if (self.qemu_native_march is not None or self.rust_native_cpu is not None)
+            else self.native_cpu
+        )
         return {
             "installed": self.installed,
             "version": self.version,
@@ -176,6 +220,14 @@ class EngineStatus:
             "manifest_path": str(self.manifest_path) if self.manifest_path else None,
             "sha256": self.sha256,
             "installed_at": self.installed_at,
+            "tcg_tb_size_mb": self.tcg_tb_size_mb,
+            "native_cpu": effective_native_cpu,
+            "qemu_native_march": self.qemu_native_march,
+            "rust_native_cpu": self.rust_native_cpu,
+            "qom_cast_debug_disabled": self.qom_cast_debug_disabled,
+            "io_uring_enabled": self.io_uring_enabled,
+            "io_uring_state": self.io_uring_state,
+            "warnings": list(self.warnings),
         }
 
 
@@ -774,45 +826,1161 @@ def should_disable_spice_for_source_build() -> bool:
     return detect_spice_openssl_mismatch(f"{proc.stdout}\n{proc.stderr}")
 
 
-def _patch_install_ctl_disable_spice(script_text: str) -> tuple[str, bool]:
-    """Patch Linux/x86_64 QEMU_CONFIGURE in scripts/install-ctl.sh to disable SPICE server."""
-    match = _LINUX_X64_CASE_RE.search(script_text)
+def _trailing_backslash_count(text: str) -> int:
+    """Count consecutive trailing backslashes at the end of ``text``."""
+    count = 0
+    idx = len(text) - 1
+    while idx >= 0 and text[idx] == "\\":
+        count += 1
+        idx -= 1
+    return count
+
+
+def _ends_with_unescaped_separator(text: str) -> bool:
+    """Return True if ``text`` ends with an unescaped bash separator."""
+    if not text or text[-1] not in _BASH_UNQUOTED_SEPARATORS:
+        return False
+    return (_trailing_backslash_count(text[:-1]) % 2) == 0
+
+
+def _append_configure_flags(configure_block: str, flags: Sequence[str]) -> str:
+    """Append flags inside a bash `(...)` configure array while preserving formatting."""
+    if not flags:
+        return configure_block
+    inner = configure_block[:-1]
+    if "\n" in inner:
+        before_last_nl, closing_indent = inner.rsplit("\n", 1)
+        if closing_indent.strip(" \t") == "":
+            flag_indent = "      "
+            for line in reversed(before_last_nl.splitlines()):
+                stripped = line.lstrip(" \t")
+                if stripped and not stripped.startswith(("(", "#")):
+                    flag_indent = line[: len(line) - len(stripped)]
+                    break
+            injected = "".join(f"{flag_indent}{flag}\n" for flag in flags)
+            continuation_break = (
+                "\n"
+                if not flag_indent and (_trailing_backslash_count(before_last_nl) % 2) == 1
+                else ""
+            )
+            return f"{before_last_nl}\n{continuation_break}{injected}{closing_indent})"
+        sep = "" if _ends_with_unescaped_separator(inner) else " "
+        return f"{inner}{sep}{' '.join(flags)})"
+    sep = "" if inner == "(" or _ends_with_unescaped_separator(inner) else " "
+    return f"{inner}{sep}{' '.join(flags)})"
+
+
+def _scan_configure_block_spans(configure_block: str) -> list[tuple[int, int, str]] | None:
+    """Scan standalone bash array elements inside `(...)`, returning ``(start, end, value)``."""
+    if not (configure_block.startswith("(") and configure_block.endswith(")")):
+        return None
+    spans: list[tuple[int, int, str]] = []
+    i = 1
+    end = len(configure_block) - 1
+    while i < end:
+        ch = configure_block[i]
+        if ch in _BASH_UNQUOTED_SEPARATORS:
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < end and configure_block[i + 1] == "\n":
+            i += 2
+            continue
+        if ch == "#":
+            while i < end and configure_block[i] != "\n":
+                i += 1
+            continue
+        start = i
+        buf: list[str] = []
+        while i < end and configure_block[i] not in _BASH_UNQUOTED_SEPARATORS:
+            cur = configure_block[i]
+            if cur == "'":
+                i += 1
+                while i < end and configure_block[i] != "'":
+                    buf.append(configure_block[i])
+                    i += 1
+                if i >= end:
+                    return None
+                i += 1
+            elif cur == '"':
+                i += 1
+                while i < end and configure_block[i] != '"':
+                    if configure_block[i] == "\\" and i + 1 < end:
+                        nxt = configure_block[i + 1]
+                        if nxt == "\n":
+                            i += 2
+                            continue
+                        if nxt in ('"', "\\", "$", "`"):
+                            buf.append(nxt)
+                            i += 2
+                            continue
+                    buf.append(configure_block[i])
+                    i += 1
+                if i >= end:
+                    return None
+                i += 1
+            elif cur == "\\":
+                if i + 1 < end:
+                    nxt = configure_block[i + 1]
+                    if nxt == "\n":
+                        i += 2
+                        continue
+                    buf.append(nxt)
+                    i += 2
+                else:
+                    buf.append("\\")
+                    i += 1
+            else:
+                buf.append(cur)
+                i += 1
+        spans.append((start, i, "".join(buf)))
+    return spans
+
+
+def _patch_install_ctl_disable_spice(
+    script_text: str,
+    *,
+    host_key: str | None = "Linux/x86_64",
+) -> tuple[str, bool]:
+    """Patch host_key's QEMU_CONFIGURE in scripts/install-ctl.sh to disable SPICE server."""
+    target_label = host_key or f"{platform.system()}/{platform.machine()}"
+    match = _find_qemu_configure_block(script_text, host_key=host_key)
     if match is None:
         raise EngineInstallError(
-            "Could not locate Linux/x86_64 QEMU_CONFIGURE=(...) block in scripts/install-ctl.sh",
+            f"Could not locate {target_label} QEMU_CONFIGURE=(...) block in scripts/install-ctl.sh",
             hint="Upstream reims-vgpu scripts/install-ctl.sh format may have changed.",
         )
 
     prefix = match.group(1)
     configure_block = match.group(2)
-    has_enable = bool(_ENABLE_SPICE_FLAG_RE.search(configure_block))
-    has_disable = bool(_DISABLE_SPICE_FLAG_RE.search(configure_block))
-    if not has_enable and not has_disable:
-        raise EngineInstallError(
-            "Linux/x86_64 QEMU_CONFIGURE=(...) block in scripts/install-ctl.sh contains "
-            "neither --enable-spice nor --disable-spice",
-            hint="Upstream reims-vgpu scripts/install-ctl.sh format may have changed.",
-        )
-    if not has_enable:
+    tokens = _tokenize_configure_block(configure_block)
+    if _configure_tri_state_flag(tokens, "--disable-spice", "--enable-spice") is True:
         return script_text, False
 
-    has_protocol = bool(_ENABLE_SPICE_PROTOCOL_FLAG_RE.search(configure_block))
-    replacement = "--disable-spice" if has_protocol else "--disable-spice --enable-spice-protocol"
-    new_block = _ENABLE_SPICE_FLAG_RE.sub(replacement, configure_block)
+    has_enable_spice = "--enable-spice" in tokens
+    has_protocol = "--enable-spice-protocol" in tokens
+    fallback_flags = (
+        ["--disable-spice", "--enable-spice-protocol"]
+        if (has_enable_spice and not has_protocol)
+        else ["--disable-spice"]
+    )
+
+    new_block: str | None = None
+    if has_enable_spice:
+        spans = _scan_configure_block_spans(configure_block)
+        matching_spans = (
+            [(start, end) for start, end, value in spans if value == "--enable-spice"]
+            if spans is not None
+            else []
+        )
+        if matching_spans:
+            pieces: list[str] = []
+            cursor = 0
+            for idx, (span_start, span_end) in enumerate(matching_spans):
+                pieces.append(configure_block[cursor:span_start])
+                if idx == 0 and not has_protocol:
+                    pieces.append("--disable-spice --enable-spice-protocol")
+                else:
+                    pieces.append("--disable-spice")
+                cursor = span_end
+            pieces.append(configure_block[cursor:])
+            candidate_block = "".join(pieces)
+            if (
+                _configure_tri_state_flag(
+                    _tokenize_configure_block(candidate_block),
+                    "--disable-spice",
+                    "--enable-spice",
+                )
+                is True
+            ):
+                new_block = candidate_block
+
+    if new_block is None:
+        new_block = _append_configure_flags(configure_block, fallback_flags)
+
     patched = script_text[: match.start()] + prefix + new_block + script_text[match.end() :]
     return patched, patched != script_text
 
 
-def _load_manifest_file(manifest_path: Path) -> tuple[Path | None, dict[str, Any]]:
-    if not manifest_path.is_file():
-        return None, {}
+def _detect_host_ram_bytes() -> int | None:
+    """Return total host RAM in bytes from /proc/meminfo, or None if unavailable."""
     try:
-        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        with _PROC_MEMINFO.open("rb") as fh:
+            raw = fh.read(_MAX_MEMINFO_BYTES).decode("utf-8", errors="replace")
+        for line in raw.splitlines():
+            match = _MEMTOTAL_RE.match(line.strip())
+            if match:
+                kb_token = match.group(1)
+                if len(kb_token) > _MAX_MEMINFO_KB_DIGITS:
+                    return None
+                kib = int(kb_token)
+                return kib * 1024 if kib > 0 else None
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _has_unsafe_pkg_config_chars(value: str) -> bool:
+    """Return True if value contains control chars or any whitespace.
+
+    QEMU's configure writes ``${PKG_CONFIG}`` unquoted into Meson's executable array,
+    so any path containing whitespace or control characters cannot be safely shared
+    between the host probe and QEMU/Meson configure.
+    """
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in value)
+
+
+def _has_path_separator(value: str) -> bool:
+    return "/" in value or (os.sep != "/" and os.sep in value)
+
+
+def _is_executable_file(path: str | Path) -> bool:
+    try:
+        return os.path.isfile(path) and os.access(path, os.X_OK)
+    except (OSError, ValueError):
+        return False
+
+
+def _which_in_path(cmd: str, path: str | None) -> str | None:
+    """Resolve a bare command name via ``shutil.which``, supporting 1-arg test stubs."""
+    which_fn = shutil.which
+    if path is None:
+        return which_fn(cmd)
+    if path == "":
+        return None
+    try:
+        return which_fn(cmd, path=path)
+    except TypeError:
+        return which_fn(cmd)
+
+
+def _normalize_search_path(
+    raw_path: str,
+    get_anchor: Callable[[], Path | None],
+) -> str | None:
+    """Absolutize relative (and empty/CWD) ``PATH`` entries against ``get_anchor``."""
+    if not raw_path:
+        return ""
+    parts = raw_path.split(os.pathsep)
+    normalized: list[str] = []
+    for entry in parts:
+        if entry and os.path.isabs(entry):
+            normalized.append(entry)
+            continue
+        resolved_anchor = get_anchor()
+        if resolved_anchor is None:
+            return None
+        normalized.append(str(resolved_anchor / entry) if entry else str(resolved_anchor))
+    return os.pathsep.join(normalized)
+
+
+def _resolve_effective_pkg_config(
+    env: Mapping[str, str],
+    *,
+    base_dir: Path | None = None,
+    require_executable_relative: bool = False,
+) -> tuple[str | None, bool]:
+    """Resolve the effective space-free absolute ``pkg-config`` executable for ``env``.
+
+    Returns ``(resolved_abs_path, should_export_to_env)``. Returns ``(None, False)``
+    when ``PKG_CONFIG`` (or its resolved path) is missing, non-executable, or contains
+    whitespace/control characters that QEMU/Meson would split.
+    """
+    anchor: Path | None = None
+
+    def _get_anchor() -> Path | None:
+        nonlocal anchor
+        if anchor is None:
+            try:
+                anchor = (base_dir if base_dir is not None else Path.cwd()).absolute()
+            except OSError:
+                return None
+        return anchor
+
+    raw_pkg_config = env.get("PKG_CONFIG", "")
+    if raw_pkg_config:
+        if _has_unsafe_pkg_config_chars(raw_pkg_config):
+            return None, False
+        if _has_path_separator(raw_pkg_config):
+            if Path(raw_pkg_config).is_absolute():
+                return raw_pkg_config, False
+            resolved_anchor = _get_anchor()
+            if resolved_anchor is None:
+                return None, False
+            candidate = resolved_anchor / raw_pkg_config
+            candidate_str = str(candidate)
+            if _has_unsafe_pkg_config_chars(candidate_str):
+                return None, False
+            if require_executable_relative and not _is_executable_file(candidate):
+                return None, False
+            return candidate_str, True
+        cmd = raw_pkg_config
+    else:
+        cmd = "pkg-config"
+
+    if "PATH" in env:
+        search_path = _normalize_search_path(env["PATH"], _get_anchor)
+        if not search_path:
+            return None, False
+    else:
+        search_path = os.defpath
+
+    resolved = _which_in_path(cmd, search_path)
+    if not resolved:
+        return None, False
+    if not os.path.isabs(resolved):
+        resolved_anchor = _get_anchor()
+        if resolved_anchor is None:
+            return None, False
+        resolved = str(resolved_anchor / resolved)
+    if _has_unsafe_pkg_config_chars(resolved):
+        return None, False
+    return resolved, True
+
+
+def _normalize_pkg_config_env(
+    env: dict[str, str],
+    *,
+    base_dir: Path | None = None,
+) -> None:
+    """Resolve space-free PKG_CONFIG and absolutize PKG_CONFIG_PATH/PKG_CONFIG_LIBDIR."""
+    resolved_pkg_config, should_export = _resolve_effective_pkg_config(
+        env,
+        base_dir=base_dir,
+        require_executable_relative=True,
+    )
+    if resolved_pkg_config is not None and should_export:
+        env["PKG_CONFIG"] = resolved_pkg_config
+
+    anchor: Path | None = None
+
+    def _get_anchor() -> Path | None:
+        nonlocal anchor
+        if anchor is None:
+            try:
+                anchor = (base_dir if base_dir is not None else Path.cwd()).absolute()
+            except OSError:
+                return None
+        return anchor
+
+    for var_name in ("PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR"):
+        raw = env.get(var_name)
+        if not raw:
+            continue
+        parts = raw.split(os.pathsep)
+        changed = False
+        normalized: list[str] = []
+        for entry in parts:
+            if not entry or os.path.isabs(entry):
+                normalized.append(entry)
+                continue
+            resolved_anchor = _get_anchor()
+            if resolved_anchor is None:
+                return
+            normalized.append(str(resolved_anchor / entry))
+            changed = True
+        if changed:
+            env[var_name] = os.pathsep.join(normalized)
+
+
+def _pkg_config_exists(
+    pkg: str,
+    *,
+    min_version: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True if ``${PKG_CONFIG:-pkg-config}`` confirms ``pkg`` (>= ``min_version``) exists."""
+    if not isinstance(pkg, str) or not _PKG_CONFIG_NAME_RE.match(pkg):
+        return False
+    if min_version is not None:
+        if not isinstance(min_version, str) or not _PKG_CONFIG_VERSION_RE.match(min_version):
+            return False
+        probe_flag = f"--atleast-version={min_version}"
+    else:
+        probe_flag = "--exists"
+    probe_env = dict(os.environ if env is None else env)
+    probe_env["LC_ALL"] = "C"
+    pkg_config, _ = _resolve_effective_pkg_config(probe_env)
+    if pkg_config is None:
+        return False
+    try:
+        proc = subprocess.run(
+            [pkg_config, probe_flag, "--", pkg],
+            capture_output=True,
+            text=True,
+            env=probe_env,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return proc.returncode == 0
+
+
+def _tokenize_configure_block(configure_block: str) -> list[str]:
+    """Tokenize the interior of a bash `QEMU_CONFIGURE=(...)` array."""
+    wrapped = (
+        configure_block
+        if configure_block.startswith("(") and configure_block.endswith(")")
+        else f"({configure_block})"
+    )
+    spans = _scan_configure_block_spans(wrapped)
+    if spans is not None:
+        return [value for _, _, value in spans]
+
+    body = wrapped[1:-1]
+    try:
+        return shlex.split(body, comments=True, posix=True)
+    except ValueError:
+        tokens: list[str] = []
+        for line in body.splitlines():
+            stripped = line.split("#", 1)[0].strip()
+            if not stripped:
+                continue
+            for part in stripped.split():
+                cleaned = part.strip("'\"")
+                if cleaned:
+                    tokens.append(cleaned)
+        return tokens
+
+
+def _configure_tri_state_flag(
+    tokens: Sequence[str],
+    enable_flag: str,
+    disable_flag: str,
+) -> bool | None:
+    """Return True if enable_flag wins, False if disable_flag wins, or None if neither is set."""
+    state: bool | None = None
+    for tok in tokens:
+        if tok == enable_flag:
+            state = True
+        elif tok == disable_flag:
+            state = False
+    return state
+
+
+def _configure_has_march(tokens: Sequence[str], *, native_only: bool = False) -> bool:
+    """Return True if configure tokens specify `-march=...` (or last `-march=` is `native`)."""
+    last_march: str | None = None
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok.startswith("--extra-cflags="):
+            for match in _MARCH_FLAG_RE.finditer(tok.split("=", 1)[1]):
+                last_march = match.group(1)
+        elif tok == "--extra-cflags" and idx + 1 < len(tokens):
+            idx += 1
+            for match in _MARCH_FLAG_RE.finditer(tokens[idx]):
+                last_march = match.group(1)
+        else:
+            for match in _MARCH_FLAG_RE.finditer(tok):
+                last_march = match.group(1)
+        idx += 1
+    if native_only:
+        return last_march == "native"
+    return last_march is not None
+
+
+def _detect_install_ctl_host_key() -> str | None:
+    """Map the current build host (OS, arch) to its scripts/install-ctl.sh case label."""
+    system = platform.system()
+    machine = platform.machine().lower()
+    if system == "Linux":
+        if machine in ("x86_64", "amd64"):
+            return "Linux/x86_64"
+        if machine in ("aarch64", "arm64"):
+            return "Linux/aarch64"
+    elif system == "Darwin" and machine in ("arm64", "aarch64"):
+        return "Darwin/arm64"
+    return None
+
+
+def _find_qemu_configure_block(
+    script_text: str,
+    host_key: str | None = "Linux/x86_64",
+) -> re.Match[str] | None:
+    """Locate the QEMU_CONFIGURE=(...) block for host_key in scripts/install-ctl.sh."""
+    if not host_key:
+        return None
+    if host_key == "Linux/x86_64":
+        return _LINUX_X64_CASE_RE.search(script_text)
+    pattern = re.compile(
+        rf"(^[ \t]*{re.escape(host_key)}\){_CASE_ARM_BODY_RE}^[ \t]*QEMU_CONFIGURE=)(\([^)]*\))",
+        flags=re.DOTALL | re.MULTILINE,
+    )
+    return pattern.search(script_text)
+
+
+def _patch_install_ctl_perf_flags(
+    script_text: str,
+    *,
+    disable_qom_cast_debug: bool = True,
+    enable_io_uring: bool = False,
+    native_march: bool = False,
+    host_key: str | None = "Linux/x86_64",
+) -> tuple[str, bool]:
+    """Inject missing performance configure flags into the host's QEMU_CONFIGURE=(...)."""
+    if not isinstance(disable_qom_cast_debug, bool):
+        raise EngineInstallError(
+            f"disable_qom_cast_debug must be a bool, got {disable_qom_cast_debug!r}"
+        )
+    if not isinstance(enable_io_uring, bool):
+        raise EngineInstallError(f"enable_io_uring must be a bool, got {enable_io_uring!r}")
+    if not isinstance(native_march, bool):
+        raise EngineInstallError(f"native_march must be a bool, got {native_march!r}")
+
+    if not (disable_qom_cast_debug or enable_io_uring or native_march):
+        return script_text, False
+
+    match = _find_qemu_configure_block(script_text, host_key=host_key)
+    if match is None:
+        return script_text, False
+
+    prefix = match.group(1)
+    configure_block = match.group(2)
+    tokens = _tokenize_configure_block(configure_block)
+
+    missing_flags: list[str] = []
+    if (
+        disable_qom_cast_debug
+        and _configure_tri_state_flag(
+            tokens,
+            "--disable-qom-cast-debug",
+            "--enable-qom-cast-debug",
+        )
+        is not True
+    ):
+        missing_flags.append("--disable-qom-cast-debug")
+    if (
+        enable_io_uring
+        and _configure_tri_state_flag(
+            tokens,
+            "--enable-linux-io-uring",
+            "--disable-linux-io-uring",
+        )
+        is not True
+    ):
+        missing_flags.append("--enable-linux-io-uring")
+    if native_march and not _configure_has_march(tokens):
+        # Never inject -O3 or --enable-lto: empirical Zen 3 benchmarks showed L1i bloat
+        # slows ARM64 TCG boot by +4.7% and QMP latency by +35%.
+        missing_flags.append("'--extra-cflags=-march=native'")
+
+    if not missing_flags:
+        return script_text, False
+
+    new_block = _append_configure_flags(configure_block, missing_flags)
+    patched = script_text[: match.start()] + prefix + new_block + script_text[match.end() :]
+    return patched, patched != script_text
+
+
+def _patch_reims_ctl_tcg_tb_size(
+    host_rs_text: str,
+    tb_size_mb: int = _DEFAULT_TCG_TB_SIZE_MB,
+) -> tuple[str, bool]:
+    """Patch crates/reims-ctl/src/host.rs to raise VmappleArm64 TCG TB cache size."""
+    if (
+        isinstance(tb_size_mb, bool)
+        or not isinstance(tb_size_mb, int)
+        or not (64 <= tb_size_mb <= 16384)
+    ):
+        display = (
+            f"<int ({tb_size_mb.bit_length()} bits)>"
+            if isinstance(tb_size_mb, int)
+            and not isinstance(tb_size_mb, bool)
+            and tb_size_mb.bit_length() > 1024
+            else repr(tb_size_mb)
+        )
+        raise EngineInstallError(
+            f"tb_size_mb must be an integer between 64 and 16384, got {display}"
+        )
+    replacement = f'(Profile::VmappleArm64, "tcg") => "tcg,thread=multi,tb-size={tb_size_mb}",'
+    if replacement in host_rs_text or _HOST_RS_VMAPPLE_TCG_LINE not in host_rs_text:
+        return host_rs_text, False
+    patched = host_rs_text.replace(_HOST_RS_VMAPPLE_TCG_LINE, replacement, 1)
+    return patched, patched != host_rs_text
+
+
+def _append_native_rustflags(existing: str | None) -> str:
+    """Append `-C target-cpu=native` to RUSTFLAGS unless target-cpu is already set."""
+    raw = (existing or "").strip()
+    if _RUSTFLAGS_TARGET_CPU_RE.search(raw):
+        return raw
+    return f"{raw} -C target-cpu=native".strip()
+
+
+def _encoded_rustflags_has_target_cpu(tokens: Sequence[str]) -> bool:
+    for idx, tok in enumerate(tokens):
+        if tok.startswith(_COMBINED_TARGET_CPU_PREFIXES):
+            return True
+        if (
+            tok in ("-C", "--codegen")
+            and idx + 1 < len(tokens)
+            and tokens[idx + 1].startswith(_TARGET_CPU_PREFIXES)
+        ):
+            return True
+    return False
+
+
+def _extract_target_cpu_from_tokens(tokens: Sequence[str]) -> str | None:
+    """Return the effective rustc target-cpu value from a flag token sequence, or None."""
+    last_cpu: str | None = None
+    for idx, tok in enumerate(tokens):
+        matched_prefix = next(
+            (prefix for prefix in _COMBINED_TARGET_CPU_PREFIXES if tok.startswith(prefix)),
+            None,
+        )
+        if matched_prefix is not None:
+            last_cpu = tok[len(matched_prefix) :]
+        elif tok in ("-C", "--codegen") and idx + 1 < len(tokens):
+            nxt = tokens[idx + 1]
+            for prefix in _TARGET_CPU_PREFIXES:
+                if nxt.startswith(prefix):
+                    last_cpu = nxt[len(prefix) :]
+                    break
+    return last_cpu
+
+
+def _derive_native_cpu(
+    qemu_native_march: bool | None,
+    rust_native_cpu: bool | None,
+) -> bool | None:
+    """Derive aggregate native_cpu from component flags without contradicting partial states."""
+    if qemu_native_march is True and rust_native_cpu is True:
+        return True
+    if qemu_native_march is False or rust_native_cpu is False:
+        return False
+    return None
+
+
+def _rust_env_targets_native_cpu(env: Mapping[str, str]) -> bool | None:
+    """Return True/False if Cargo env flags deterministically control target-cpu, else None.
+
+    Cargo ignores ``RUSTFLAGS`` and ``.cargo/config.toml`` whenever
+    ``CARGO_ENCODED_RUSTFLAGS`` is present (even if empty). A non-empty ``RUSTFLAGS`` also
+    overrides config files. When neither overrides config, Cargo may still read
+    ``[build].rustflags`` from config, so return ``None`` (unknown).
+    """
+    if "CARGO_ENCODED_RUSTFLAGS" in env:
+        encoded = env["CARGO_ENCODED_RUSTFLAGS"]
+        tokens = encoded.split("\x1f") if encoded else []
+        return _extract_target_cpu_from_tokens(tokens) == "native"
+    rustflags = env.get("RUSTFLAGS")
+    if rustflags is not None and rustflags.strip():
+        return _extract_target_cpu_from_tokens(rustflags.split()) == "native"
+    return None
+
+
+def _append_native_encoded_rustflags(existing: str) -> str:
+    """Append `-C\\x1ftarget-cpu=native` to CARGO_ENCODED_RUSTFLAGS unless target-cpu is set."""
+    if not existing:
+        return "-C\x1ftarget-cpu=native"
+    tokens = existing.split("\x1f")
+    if _encoded_rustflags_has_target_cpu(tokens):
+        return existing
+    return f"{existing}\x1f-C\x1ftarget-cpu=native"
+
+
+@contextlib.contextmanager
+def _acquire_dir_lock(
+    lock_dir: Path,
+    lock_name: str,
+    *,
+    reject_dir_symlink: bool,
+    optional_dir: bool,
+) -> Iterator[None]:
+    """Acquire an exclusive non-blocking advisory lock file inside ``lock_dir``."""
+    lock_path = lock_dir / lock_name
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    if reject_dir_symlink:
+        dir_flags |= getattr(os, "O_NOFOLLOW", 0)
+    lock_flags = (
+        os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    )
+    dir_fd = -1
+    fd = -1
+    acquired = False
+    try:
+        try:
+            dir_fd = os.open(lock_dir, dir_flags)
+        except OSError as exc:
+            if reject_dir_symlink:
+                is_symlink = False
+                if exc.errno == errno.ENOTDIR:
+                    with contextlib.suppress(OSError):
+                        is_symlink = lock_dir.is_symlink()
+                if exc.errno == errno.ELOOP or is_symlink:
+                    raise EngineInstallError(
+                        f"Refusing symlinked engine directory: {lock_dir}",
+                        hint="Use a regular directory for SIMBOX_HOME/engine.",
+                    ) from exc
+            if optional_dir:
+                logger.debug("Skipping optional source install lock for %s: %s", lock_dir, exc)
+            else:
+                raise EngineInstallError(
+                    f"Failed to open engine directory {lock_dir} for lock: {exc}",
+                    hint="Verify permissions and ensure SIMBOX_HOME/engine is a regular directory.",
+                ) from exc
+
+        if dir_fd >= 0:
+            try:
+                fd = os.open(lock_name, lock_flags, 0o600, dir_fd=dir_fd)
+            except OSError as exc:
+                if optional_dir and exc.errno not in (errno.ELOOP, errno.EISDIR):
+                    logger.debug(
+                        "Skipping optional source install lock file %s: %s", lock_path, exc
+                    )
+                else:
+                    raise EngineInstallError(
+                        f"Failed to acquire engine source install lock {lock_path}: {exc}",
+                        hint=(
+                            "Verify permissions and ensure the lock path is not a symlink "
+                            "or directory."
+                        ),
+                    ) from exc
+            finally:
+                os.close(dir_fd)
+                dir_fd = -1
+
+        if fd >= 0:
+            try:
+                st = os.fstat(fd)
+            except OSError as exc:
+                raise EngineInstallError(
+                    f"Failed to acquire engine source install lock {lock_path}: {exc}",
+                    hint="Verify permissions and ensure the lock path is not a symlink.",
+                ) from exc
+            if not stat.S_ISREG(st.st_mode):
+                raise EngineInstallError(
+                    f"Refusing non-regular engine source install lock file: {lock_path}",
+                    hint="Remove the unexpected non-regular lock file and retry.",
+                )
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                if isinstance(exc, BlockingIOError) or exc.errno in (
+                    errno.EAGAIN,
+                    errno.EWOULDBLOCK,
+                ):
+                    raise EngineInstallError(
+                        f"Another engine source install is already in progress ({lock_path})",
+                        hint="Wait for the concurrent 'simbox engine install --from-source' "
+                        "to finish and retry.",
+                    ) from exc
+                raise EngineInstallError(
+                    f"Failed to acquire engine source install lock {lock_path}: {exc}",
+                    hint="Verify filesystem lock support and permissions.",
+                ) from exc
+            acquired = True
+    except BaseException:
+        if dir_fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(dir_fd)
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        raise
+
+    try:
+        yield
+    finally:
+        if acquired:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+@contextlib.contextmanager
+def _source_install_locks(
+    paths: SimboxPaths,
+    lock_dirs: Sequence[Path] = (),
+) -> Iterator[None]:
+    """Acquire exclusive non-blocking locks on engine_dir and shared output dirs in sorted order."""
+    engine_dir = paths.engine_dir
+    try:
+        engine_key = (
+            str(engine_dir.absolute()) if engine_dir.is_symlink() else str(engine_dir.resolve())
+        )
+    except (OSError, RuntimeError, ValueError):
+        engine_key = str(engine_dir.absolute())
+
+    targets_by_key: dict[tuple[str, str], tuple[Path, str, bool, bool]] = {
+        (engine_key, _SOURCE_INSTALL_LOCK_NAME): (
+            engine_dir,
+            _SOURCE_INSTALL_LOCK_NAME,
+            True,
+            False,
+        ),
+    }
+
+    for extra_dir in lock_dirs:
+        try:
+            lock_root = extra_dir.resolve(strict=False)
+            lock_root.mkdir(parents=True, exist_ok=True)
+            resolved_extra = lock_root.resolve()
+        except (OSError, RuntimeError, ValueError) as exc:
+            logger.debug("Skipping unavailable source install lock root %s: %s", extra_dir, exc)
+            continue
+        extra_key = (str(resolved_extra), _SHARED_SOURCE_INSTALL_LOCK_NAME)
+        if extra_key not in targets_by_key:
+            targets_by_key[extra_key] = (
+                resolved_extra,
+                _SHARED_SOURCE_INSTALL_LOCK_NAME,
+                False,
+                True,
+            )
+
+    ordered_targets = sorted(targets_by_key.items(), key=lambda item: item[0])
+    with contextlib.ExitStack() as stack:
+        for _, (target_dir, lock_name, reject_dir_symlink, optional_dir) in ordered_targets:
+            stack.enter_context(
+                _acquire_dir_lock(
+                    target_dir,
+                    lock_name,
+                    reject_dir_symlink=reject_dir_symlink,
+                    optional_dir=optional_dir,
+                )
+            )
+        yield
+
+
+@contextlib.contextmanager
+def _source_install_lock(paths: SimboxPaths) -> Iterator[None]:
+    """Acquire an exclusive non-blocking lock serializing concurrent source installs."""
+    with _source_install_locks(paths):
+        yield
+
+
+def _read_repo_source_text(
+    path: Path,
+    src_dir: Path,
+    *,
+    max_bytes: int = _MAX_SOURCE_PATCH_FILE_BYTES,
+) -> tuple[str, int]:
+    """Read a regular, non-symlinked text file strictly contained inside src_dir.
+
+    Returns ``(text, orig_mode)`` where ``orig_mode`` is ``stat.S_IMODE(st.st_mode)``.
+    """
+    if path.is_symlink():
+        raise EngineInstallError(
+            f"Refusing to read or patch symlinked source file: {path}",
+            hint="Verify the reims-vgpu source checkout has not been tampered with.",
+        )
+
+    try:
+        rel_parts = path.relative_to(src_dir).parts
+    except ValueError as exc:
+        raise EngineInstallError(f"Source file {path} is not inside checkout {src_dir}") from exc
+
+    cur = src_dir
+    for part in rel_parts[:-1]:
+        cur = cur / part
+        if cur.is_symlink():
+            raise EngineInstallError(
+                f"Refusing symlinked directory in source checkout: {cur}",
+                hint="Verify no parent directories inside the source checkout are symlinks.",
+            )
+
+    try:
+        resolved_root = src_dir.resolve()
+        resolved_path = path.resolve()
+    except OSError as exc:
+        raise EngineInstallError(f"Cannot resolve source file {path}: {exc}") from exc
+
+    if not resolved_path.is_relative_to(resolved_root):
+        raise EngineInstallError(
+            f"Refusing source file escaping checkout {resolved_root}: {path}",
+            hint="Verify no parent directories inside the source checkout are symlinks.",
+        )
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise EngineInstallError(
+            f"Failed to read {path}: {exc}",
+            hint="Check read permissions on the cloned reims-vgpu source directory.",
+        ) from exc
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise EngineInstallError(f"Refusing non-regular source file: {path}")
+        orig_mode = stat.S_IMODE(st.st_mode)
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            data = handle.read(max_bytes + 1)
+    except EngineInstallError:
+        raise
+    except OSError as exc:
+        raise EngineInstallError(
+            f"Failed to read {path}: {exc}",
+            hint="Check read permissions on the cloned reims-vgpu source directory.",
+        ) from exc
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+    if len(data) > max_bytes:
+        raise EngineInstallError(
+            f"Source file {path} exceeds maximum readable size ({max_bytes} bytes)"
+        )
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise EngineInstallError(
+            f"Failed to read {path}: {exc}",
+            hint="Verify the cloned reims-vgpu checkout is intact.",
+        ) from exc
+    return text, orig_mode
+
+
+def _load_manifest_file(manifest_path: Path) -> tuple[Path | None, dict[str, Any]]:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = -1
+    try:
+        fd = os.open(manifest_path, flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, {}
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            raw = handle.read(_MAX_MANIFEST_BYTES + 1)
+    except OSError:
+        return None, {}
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+    if len(raw) > _MAX_MANIFEST_BYTES:
+        return manifest_path, {}
+
+    try:
+        data = json.loads(raw.decode("utf-8"))
         if isinstance(data, dict):
             return manifest_path, data
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
         pass
     return manifest_path, {}
+
+
+def _hash_regular_file_sha256(
+    path: Path,
+    *,
+    max_bytes: int = _MAX_BINARY_HASH_BYTES,
+) -> str | None:
+    """Compute SHA-256 of a regular file without blocking on FIFOs or device nodes."""
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    fd = -1
+    try:
+        fd = os.open(path, flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            return None
+        hasher = hashlib.sha256()
+        total = 0
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            while True:
+                chunk = handle.read(_BINARY_HASH_CHUNK_SIZE)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    return None
+                hasher.update(chunk)
+        return hasher.hexdigest()
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def _resolve_cargo_install_root(env: Mapping[str, str], src_dir: Path) -> Path | None:
+    """Resolve Cargo's install root matching scripts/install-ctl.sh precedence.
+
+    Mirrors ``${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}``. Relative paths
+    are anchored to ``src_dir.absolute()`` (the installer script's working directory)
+    so the resolved path is always absolute and idempotent.
+    """
+    install_root = env.get("CARGO_INSTALL_ROOT") or env.get("CARGO_HOME")
+    if install_root:
+        base = Path(install_root)
+        if not base.is_absolute():
+            base = src_dir.absolute() / base
+        return base
+    home_dir = env.get("HOME")
+    if home_dir:
+        base = Path(home_dir)
+        if not base.is_absolute():
+            base = src_dir.absolute() / base
+    else:
+        try:
+            base = Path.home()
+        except (RuntimeError, OSError):
+            return None
+    return base / ".cargo"
+
+
+def _resolve_source_installed_reims_ctl(env: Mapping[str, str], src_dir: Path) -> Path | None:
+    """Return the exact reims-ctl binary path installed by scripts/install-ctl.sh.
+
+    Mirrors upstream ``scripts/install-ctl.sh``:
+    ``BIN="${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin/reims-ctl"``.
+    Neither Cargo nor Bash tilde-expands these env values, and relative paths
+    are resolved against ``src_dir`` (the script's working directory).
+    """
+    install_root = _resolve_cargo_install_root(env, src_dir)
+    if install_root is None:
+        return None
+    return install_root / "bin" / "reims-ctl"
+
+
+def _resolve_cargo_target_dir(env: Mapping[str, str], src_dir: Path) -> Path | None:
+    """Return an explicit ``CARGO_TARGET_DIR`` anchored to ``src_dir`` when relative."""
+    raw_target = env.get("CARGO_TARGET_DIR", "")
+    if not raw_target or "\x00" in raw_target:
+        return None
+    target_path = Path(raw_target)
+    if not target_path.is_absolute():
+        target_path = src_dir.absolute() / target_path
+    return target_path
+
+
+def _resolve_source_installed_qemu_data_root(
+    env: Mapping[str, str],
+    src_dir: Path | None = None,
+) -> Path | None:
+    """Return the reims-ctl data root that scripts/install-ctl.sh installs QEMU into."""
+    env_home = env.get("HOME")
+    home_path: Path | None
+    if env_home:
+        home_path = Path(env_home)
+        if src_dir is not None and not home_path.is_absolute():
+            home_path = src_dir.absolute() / home_path
+    else:
+        try:
+            home_path = Path.home()
+        except (RuntimeError, OSError):
+            home_path = None
+
+    env_xdg = env.get(XDG_DATA_HOME_ENV, "")
+    xdg_base: Path | None
+    if env_xdg.startswith("/"):
+        xdg_base = Path(env_xdg)
+    elif home_path is not None:
+        xdg_base = home_path / ".local" / "share"
+    else:
+        xdg_base = None
+
+    if xdg_base is None:
+        return None
+    return xdg_base / "reims-ctl"
+
+
+def _resolve_source_installed_qemu_cache_root(
+    env: Mapping[str, str],
+    src_dir: Path | None = None,
+) -> Path | None:
+    """Return the reims-ctl cache root that scripts/install-ctl.sh builds QEMU inside."""
+    env_xdg_cache = env.get("XDG_CACHE_HOME", "")
+    if env_xdg_cache.startswith("/"):
+        return Path(env_xdg_cache) / "reims-ctl"
+
+    env_home = env.get("HOME")
+    home_path: Path | None
+    if env_home:
+        home_path = Path(env_home)
+        if src_dir is not None and not home_path.is_absolute():
+            home_path = src_dir.absolute() / home_path
+    else:
+        try:
+            home_path = Path.home()
+        except (RuntimeError, OSError):
+            home_path = None
+
+    if home_path is None:
+        return None
+    return home_path / ".cache" / "reims-ctl"
+
+
+def _resolve_source_installed_qemu_binary(
+    arch: str,
+    env: Mapping[str, str],
+    src_dir: Path | None = None,
+) -> Path | None:
+    """Locate the QEMU binary installed by scripts/install-ctl.sh for ``arch``.
+
+    Mirrors upstream ``scripts/install-ctl.sh``, which installs QEMU strictly under
+    ``$XDG_DATA_HOME/reims-ctl/qemu/current/bin`` when ``XDG_DATA_HOME`` is an
+    absolute path (starting with ``/``), otherwise
+    ``$HOME/.local/share/reims-ctl/qemu/current/bin``. Intentionally ignores
+    ``REIMS_CTL_DATA_DIR`` because ``scripts/install-ctl.sh`` never writes there.
+    """
+    binary_name = f"qemu-system-{arch}"
+    data_root = _resolve_source_installed_qemu_data_root(env, src_dir)
+    if data_root is None:
+        return None
+
+    candidate = data_root / "qemu" / "current" / "bin" / binary_name
+    try:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _verify_source_manifest_binaries(
+    manifest: Mapping[str, Any],
+    discovered: Mapping[str, Path | None],
+) -> tuple[bool, bool, bool]:
+    """Verify source manifest binary SHA-256 digests.
+
+    Returns ``(manifest_ok, qemu_ok, qemu_aarch64_ok)``.
+
+    Legacy manifests without ``binary_sha256`` remain backward-compatible ``(True, True, True)``.
+    Otherwise, ``reims_ctl`` must match to attach the manifest at all, at least one
+    recorded QEMU binary digest (with all recorded QEMU digests matching) is required
+    before trusting QEMU-specific build metadata, and ``qemu_aarch64`` itself must be
+    recorded and verified before trusting ARM64 TCG metadata (``tcg_tb_size_mb``).
+    """
+    if "binary_sha256" not in manifest:
+        return True, True, True
+    raw_hashes = manifest["binary_sha256"]
+    if not isinstance(raw_hashes, dict) or not raw_hashes or "reims_ctl" not in raw_hashes:
+        return False, False, False
+    for key, expected_hash in raw_hashes.items():
+        if not isinstance(key, str) or key not in discovered:
+            return False, False, False
+        if not isinstance(expected_hash, str) or not _HEX64_RE.match(expected_hash):
+            return False, False, False
+
+    ctl_path = discovered.get("reims_ctl")
+    if ctl_path is None:
+        return False, False, False
+    actual_ctl_hash = _hash_regular_file_sha256(ctl_path)
+    if actual_ctl_hash is None or not hmac.compare_digest(
+        actual_ctl_hash, raw_hashes["reims_ctl"].lower()
+    ):
+        return False, False, False
+
+    qemu_keys = [k for k in ("qemu_x86_64", "qemu_aarch64") if k in raw_hashes]
+    if not qemu_keys:
+        return True, False, False
+
+    for qkey in qemu_keys:
+        qpath = discovered.get(qkey)
+        if qpath is None:
+            return True, False, False
+        actual_qhash = _hash_regular_file_sha256(qpath)
+        if actual_qhash is None or not hmac.compare_digest(actual_qhash, raw_hashes[qkey].lower()):
+            return True, False, False
+    return True, True, ("qemu_aarch64" in raw_hashes)
 
 
 def _load_manifest(engine_root: Path | None) -> tuple[Path | None, dict[str, Any]]:
@@ -833,15 +2001,21 @@ def get_engine_status(paths: SimboxPaths) -> EngineStatus:
     tools = {name: find_engine_tool(name, paths) for name in _COMPANION_TOOLS}
 
     current_resolved: Path | None = None
-    if paths.engine_current_link.exists():
-        current_resolved = paths.engine_current_link.resolve()
+    try:
+        if paths.engine_current_link.exists():
+            current_resolved = paths.engine_current_link.resolve()
+    except (OSError, RuntimeError):
+        current_resolved = None
 
     engine_root: Path | None = None
     reims_under_current = False
     if reims_ctl is None:
         engine_root = current_resolved
     else:
-        reims_resolved = reims_ctl.resolve()
+        try:
+            reims_resolved = reims_ctl.resolve()
+        except (OSError, RuntimeError):
+            reims_resolved = reims_ctl
         if current_resolved is not None and reims_resolved.is_relative_to(current_resolved):
             engine_root = current_resolved
             reims_under_current = True
@@ -851,15 +2025,74 @@ def get_engine_status(paths: SimboxPaths) -> EngineStatus:
                 engine_root = candidate_root
 
     manifest_path, manifest = _load_manifest(engine_root)
-    if (
-        not manifest
-        and reims_ctl is not None
-        and not reims_under_current
-        and _source_manifest_path(paths).is_file()
+    qemu_verified = True
+    qemu_aarch64_verified = True
+    if not manifest and reims_ctl is not None and not reims_under_current:
+        src_manifest_path, src_manifest = _load_manifest_file(_source_manifest_path(paths))
+        if src_manifest_path is not None and src_manifest:
+            manifest_ok, src_qemu_verified, src_qemu_aarch64_verified = (
+                _verify_source_manifest_binaries(
+                    src_manifest,
+                    {
+                        "reims_ctl": reims_ctl,
+                        "qemu_x86_64": qemu_x64,
+                        "qemu_aarch64": qemu_arm64,
+                    },
+                )
+            )
+            if manifest_ok:
+                manifest_path, manifest = src_manifest_path, src_manifest
+                qemu_verified = src_qemu_verified
+                qemu_aarch64_verified = src_qemu_aarch64_verified
+                try:
+                    if engine_root is None and paths.engine_source_dir.is_dir():
+                        engine_root = paths.engine_source_dir
+                except OSError:
+                    pass
+
+    raw_tb = manifest.get("tcg_tb_size_mb") if (qemu_verified and qemu_aarch64_verified) else None
+    tcg_tb_size_mb = (
+        raw_tb
+        if (
+            isinstance(raw_tb, int)
+            and not isinstance(raw_tb, bool)
+            and 0 < raw_tb <= _MAX_TCG_TB_SIZE_MB
+        )
+        else None
+    )
+    raw_qemu_march = manifest.get("qemu_native_march") if qemu_verified else None
+    qemu_native_march = raw_qemu_march if isinstance(raw_qemu_march, bool) else None
+    raw_rust_native = manifest.get("rust_native_cpu")
+    rust_native_cpu = raw_rust_native if isinstance(raw_rust_native, bool) else None
+    if qemu_native_march is not None or rust_native_cpu is not None:
+        native_cpu = _derive_native_cpu(qemu_native_march, rust_native_cpu)
+    elif qemu_verified:
+        raw_native = manifest.get("native_cpu")
+        native_cpu = raw_native if isinstance(raw_native, bool) else None
+    else:
+        native_cpu = None
+    raw_qom = manifest.get("qom_cast_debug_disabled") if qemu_verified else None
+    qom_cast_debug_disabled = raw_qom if isinstance(raw_qom, bool) else None
+    raw_uring = manifest.get("io_uring_enabled") if qemu_verified else None
+    io_uring_enabled = raw_uring if isinstance(raw_uring, bool) else None
+    raw_uring_state = manifest.get("io_uring_state") if qemu_verified else None
+    if not qemu_verified:
+        io_uring_state: str | None = None
+    elif io_uring_enabled is True:
+        io_uring_state = "enabled"
+    elif io_uring_enabled is False:
+        io_uring_state = "disabled"
+    elif (
+        "io_uring_enabled" in manifest
+        and raw_uring is None
+        and (
+            raw_uring_state == "auto"
+            or ("io_uring_state" not in manifest and qom_cast_debug_disabled is not None)
+        )
     ):
-        manifest_path, manifest = _load_manifest_file(_source_manifest_path(paths))
-        if engine_root is None and paths.engine_source_dir.is_dir():
-            engine_root = paths.engine_source_dir
+        io_uring_state = "auto"
+    else:
+        io_uring_state = None
 
     return EngineStatus(
         installed=reims_ctl is not None,
@@ -874,6 +2107,13 @@ def get_engine_status(paths: SimboxPaths) -> EngineStatus:
         manifest_path=manifest_path,
         sha256=manifest.get("sha256"),
         installed_at=manifest.get("installed_at"),
+        tcg_tb_size_mb=tcg_tb_size_mb,
+        native_cpu=native_cpu,
+        qemu_native_march=qemu_native_march,
+        rust_native_cpu=rust_native_cpu,
+        qom_cast_debug_disabled=qom_cast_debug_disabled,
+        io_uring_enabled=io_uring_enabled,
+        io_uring_state=io_uring_state,
     )
 
 
@@ -1390,18 +2630,76 @@ def _run_checked(
     return proc
 
 
+def _check_source_dir_symlinks(paths: SimboxPaths, src_dir: Path) -> None:
+    """Reject symlinked source parent or checkout directories before/after locking."""
+    if (
+        src_dir.parent != paths.engine_dir
+        and os.path.lexists(src_dir.parent)
+        and src_dir.parent.is_symlink()
+    ):
+        raise EngineInstallError(
+            f"Refusing symlinked source parent directory: {src_dir.parent}",
+            hint="Remove the symlinked directory under SIMBOX_HOME/engine and retry.",
+        )
+    if os.path.lexists(src_dir) and src_dir.is_symlink():
+        raise EngineInstallError(
+            f"Refusing symlinked source checkout directory: {src_dir}",
+            hint="Remove the symlinked source checkout and retry.",
+        )
+
+
+def _is_path_within(candidate: Path, root: Path) -> bool:
+    """Return True if candidate is at or beneath root by normalized or resolved path."""
+    try:
+        norm_candidate = Path(os.path.normpath(candidate.absolute()))
+        norm_root = Path(os.path.normpath(root.absolute()))
+        if norm_candidate.is_relative_to(norm_root):
+            return True
+    except (OSError, ValueError):
+        pass
+    try:
+        resolved_candidate = candidate.resolve(strict=False)
+        resolved_root = root.resolve(strict=False)
+        if resolved_candidate.is_relative_to(resolved_root):
+            return True
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return False
+
+
 def install_engine_from_source(
     paths: SimboxPaths,
     ref: str = "master",
     disable_spice: bool | None = None,
+    *,
+    optimize_tcg: bool = True,
+    native_cpu: bool = False,
 ) -> EngineStatus:
-    """Shallow-clone reims-vgpu (no --recursive) and run scripts/install-ctl.sh --yes."""
+    """Shallow-clone reims-vgpu (no --recursive) and run scripts/install-ctl.sh --yes.
+
+    When ``optimize_tcg=True``, ``PKG_CONFIG`` (when it resolves to a space-free
+    absolute executable via relative path or ``PATH`` lookup) and relative entries
+    in ``PKG_CONFIG_PATH`` and ``PKG_CONFIG_LIBDIR`` are resolved once against the
+    invoking working directory so both the ``liburing`` probe and
+    ``scripts/install-ctl.sh`` (which runs with ``cwd=src_dir``) observe
+    identical ``pkg-config`` settings. When ``optimize_tcg=False``, those
+    environment variables are passed through unmodified.
+    """
     validated_ref = _validate_git_ref(ref)
     if disable_spice is not None and not isinstance(disable_spice, bool):
         raise EngineInstallError(
             f"disable_spice must be True, False, or None, got {disable_spice!r}"
         )
+    if not isinstance(optimize_tcg, bool):
+        raise EngineInstallError(f"optimize_tcg must be a bool, got {optimize_tcg!r}")
+    if not isinstance(native_cpu, bool):
+        raise EngineInstallError(f"native_cpu must be a bool, got {native_cpu!r}")
     _ensure_free_disk_space(paths.home, MIN_INSTALL_FREE_BYTES)
+    if os.path.lexists(paths.engine_dir) and paths.engine_dir.is_symlink():
+        raise EngineInstallError(
+            f"Refusing symlinked engine directory: {paths.engine_dir}",
+            hint="Use a regular directory for SIMBOX_HOME/engine.",
+        )
     try:
         paths.ensure_dirs()
     except OSError as exc:
@@ -1423,22 +2721,40 @@ def install_engine_from_source(
             hint="Install bash and retry 'simbox engine install --from-source'.",
         )
 
+    cleanup_warnings: list[str] = []
     src_dir = paths.engine_source_dir
-    if (src_dir / ".git").exists():
-        _run_checked(
-            [git_bin, "-C", str(src_dir), "fetch", "--depth", "1", "origin", "--", validated_ref]
-        )
-        _run_checked([git_bin, "-C", str(src_dir), "checkout", "--force", "FETCH_HEAD"])
-    else:
-        src_dir.parent.mkdir(parents=True, exist_ok=True)
-        if os.path.lexists(src_dir):
-            _remove_path_force(src_dir)
-        if _FULL_SHA_RE.match(validated_ref):
-            src_dir.mkdir(parents=True, exist_ok=True)
-            _run_checked([git_bin, "-C", str(src_dir), "init"])
-            _run_checked(
-                [git_bin, "-C", str(src_dir), "remote", "add", "origin", "--", REIMS_REPO_URL]
+    _check_source_dir_symlinks(paths, src_dir)
+    env = dict(os.environ)
+    if optimize_tcg:
+        _normalize_pkg_config_env(env)
+    env["REIMS_INSTALL_SKIP_HOST_CHECKS"] = "1"
+    resolved_cargo_root = _resolve_cargo_install_root(env, src_dir)
+    if not env.get("CARGO_INSTALL_ROOT") and resolved_cargo_root is not None:
+        env["CARGO_INSTALL_ROOT"] = str(resolved_cargo_root)
+    if native_cpu:
+        if "CARGO_ENCODED_RUSTFLAGS" in env:
+            env["CARGO_ENCODED_RUSTFLAGS"] = _append_native_encoded_rustflags(
+                env["CARGO_ENCODED_RUSTFLAGS"]
             )
+        else:
+            env["RUSTFLAGS"] = _append_native_rustflags(env.get("RUSTFLAGS"))
+    rust_native_cpu = _rust_env_targets_native_cpu(env)
+
+    qemu_data_root = _resolve_source_installed_qemu_data_root(env, src_dir)
+    qemu_cache_root = _resolve_source_installed_qemu_cache_root(env, src_dir)
+    cargo_target_root = _resolve_cargo_target_dir(env, src_dir)
+    shared_lock_dirs: list[Path] = []
+    src_has_git = (src_dir / ".git").exists()
+    for dest_root in (resolved_cargo_root, qemu_data_root, qemu_cache_root, cargo_target_root):
+        if dest_root is None:
+            continue
+        inside_uncloned_src = not src_has_git and _is_path_within(dest_root, src_dir)
+        if not inside_uncloned_src:
+            shared_lock_dirs.append(dest_root)
+
+    with _source_install_locks(paths, shared_lock_dirs):
+        _check_source_dir_symlinks(paths, src_dir)
+        if (src_dir / ".git").exists():
             _run_checked(
                 [
                     git_bin,
@@ -1454,75 +2770,289 @@ def install_engine_from_source(
             )
             _run_checked([git_bin, "-C", str(src_dir), "checkout", "--force", "FETCH_HEAD"])
         else:
-            _run_checked(
-                [
-                    git_bin,
-                    "clone",
-                    "--depth",
-                    "1",
-                    "--branch",
-                    validated_ref,
-                    "--",
-                    REIMS_REPO_URL,
-                    str(src_dir),
-                ]
+            src_dir.parent.mkdir(parents=True, exist_ok=True)
+            if os.path.lexists(src_dir):
+                _remove_path_force(src_dir)
+            if _FULL_SHA_RE.match(validated_ref):
+                src_dir.mkdir(parents=True, exist_ok=True)
+                _run_checked([git_bin, "-C", str(src_dir), "init"])
+                _run_checked(
+                    [git_bin, "-C", str(src_dir), "remote", "add", "origin", "--", REIMS_REPO_URL]
+                )
+                _run_checked(
+                    [
+                        git_bin,
+                        "-C",
+                        str(src_dir),
+                        "fetch",
+                        "--depth",
+                        "1",
+                        "origin",
+                        "--",
+                        validated_ref,
+                    ]
+                )
+                _run_checked([git_bin, "-C", str(src_dir), "checkout", "--force", "FETCH_HEAD"])
+            else:
+                _run_checked(
+                    [
+                        git_bin,
+                        "clone",
+                        "--depth",
+                        "1",
+                        "--branch",
+                        validated_ref,
+                        "--",
+                        REIMS_REPO_URL,
+                        str(src_dir),
+                    ]
+                )
+
+        install_script = src_dir / "scripts" / "install-ctl.sh"
+        if (src_dir / "scripts").is_symlink():
+            raise EngineInstallError(
+                f"Refusing symlinked directory in source checkout: {src_dir / 'scripts'}",
+                hint="Verify no parent directories inside the source checkout are symlinks.",
+            )
+        if not os.path.lexists(install_script):
+            raise EngineInstallError(
+                f"Source installer script not found at {install_script}",
+                hint="Verify the selected git ref contains scripts/install-ctl.sh.",
             )
 
-    install_script = src_dir / "scripts" / "install-ctl.sh"
-    if not install_script.is_file():
-        raise EngineInstallError(
-            f"Source installer script not found at {install_script}",
-            hint="Verify the selected git ref contains scripts/install-ctl.sh.",
+        effective_disable_spice = (
+            should_disable_spice_for_source_build() if disable_spice is None else disable_spice
+        )
+        want_disable_qom_cast_debug = optimize_tcg
+        want_io_uring = (
+            optimize_tcg
+            and platform.system() == "Linux"
+            and _pkg_config_exists("liburing", min_version=_MIN_LIBURING_VERSION, env=env)
+        )
+        host_ram_bytes = _detect_host_ram_bytes() if optimize_tcg else None
+        want_tcg_tb_2g = (
+            optimize_tcg
+            and host_ram_bytes is not None
+            and host_ram_bytes >= _MIN_TCG_TB_2G_RAM_BYTES
         )
 
-    effective_disable_spice = (
-        should_disable_spice_for_source_build() if disable_spice is None else disable_spice
-    )
-    original_script: str | None = None
-    script_patched = False
-    if effective_disable_spice:
+        host_rs = src_dir / "crates" / "reims-ctl" / "src" / "host.rs"
+        original_script: str | None = None
+        script_mode: int | None = None
+        script_patched = False
+        original_host_rs: str | None = None
+        host_rs_mode: int | None = None
+        host_rs_patched = False
+        applied_tcg_tb_size_mb: int | None = None
+        qom_cast_debug_disabled: bool | None = None
+        io_uring_enabled: bool | None = None
+        io_uring_state: str | None = None
+        qemu_native_march: bool | None = None
+        host_key = _detect_install_ctl_host_key()
+
         try:
-            original_script = install_script.read_text(encoding="utf-8")
-            patched_script, changed = _patch_install_ctl_disable_spice(original_script)
-            if changed:
-                atomic_write_text(install_script, patched_script)
+            original_script, script_mode = _read_repo_source_text(install_script, src_dir)
+
+            working_script = original_script
+            if effective_disable_spice:
+                working_script, _ = _patch_install_ctl_disable_spice(
+                    working_script,
+                    host_key=host_key,
+                )
+
+            if want_disable_qom_cast_debug or want_io_uring or native_cpu:
+                working_script, _ = _patch_install_ctl_perf_flags(
+                    working_script,
+                    disable_qom_cast_debug=want_disable_qom_cast_debug,
+                    enable_io_uring=want_io_uring,
+                    native_march=native_cpu,
+                    host_key=host_key,
+                )
+
+            if working_script != original_script:
                 script_patched = True
-        except EngineInstallError:
-            raise
-        except (OSError, UnicodeDecodeError) as exc:
-            raise EngineInstallError(
-                f"Failed to patch {install_script} to disable SPICE: {exc}",
-                hint="Check write permissions on the cloned reims-vgpu source directory.",
-            ) from exc
+                try:
+                    atomic_write_text(install_script, working_script, mode=script_mode)
+                except OSError as exc:
+                    raise EngineInstallError(
+                        f"Failed to patch {install_script}: {exc}",
+                        hint="Check write permissions on the cloned reims-vgpu source directory.",
+                    ) from exc
 
-    env = dict(os.environ)
-    env["REIMS_INSTALL_SKIP_HOST_CHECKS"] = "1"
-    try:
-        _run_checked(
-            [bash_bin, str(install_script), "--yes"],
-            cwd=src_dir,
-            env=env,
-            timeout=1800.0,
+            final_match = _find_qemu_configure_block(working_script, host_key=host_key)
+            if final_match is not None:
+                final_tokens = _tokenize_configure_block(final_match.group(2))
+                qom_cast_debug_disabled = (
+                    _configure_tri_state_flag(
+                        final_tokens,
+                        "--disable-qom-cast-debug",
+                        "--enable-qom-cast-debug",
+                    )
+                    is True
+                )
+                io_uring_enabled = _configure_tri_state_flag(
+                    final_tokens,
+                    "--enable-linux-io-uring",
+                    "--disable-linux-io-uring",
+                )
+                io_uring_state = (
+                    "enabled"
+                    if io_uring_enabled is True
+                    else ("disabled" if io_uring_enabled is False else "auto")
+                )
+                qemu_native_march = _configure_has_march(final_tokens, native_only=True)
+            elif host_key is None:
+                logger.warning(
+                    "Unsupported build host %s/%s for scripts/install-ctl.sh QEMU_CONFIGURE=(...) "
+                    "in %s; QEMU build flags will not be modified or recorded",
+                    platform.system(),
+                    platform.machine(),
+                    install_script,
+                )
+            else:
+                logger.warning(
+                    "Could not locate %s QEMU_CONFIGURE=(...) block in %s; "
+                    "QEMU build flags will not be modified or recorded",
+                    host_key,
+                    install_script,
+                )
+
+            if want_tcg_tb_2g:
+                for parent_dir in (
+                    src_dir / "crates",
+                    src_dir / "crates" / "reims-ctl",
+                    src_dir / "crates" / "reims-ctl" / "src",
+                ):
+                    if parent_dir.is_symlink():
+                        raise EngineInstallError(
+                            f"Refusing symlinked directory in source checkout: {parent_dir}",
+                            hint=(
+                                "Verify no parent directories inside the source checkout are "
+                                "symlinks."
+                            ),
+                        )
+                if os.path.lexists(host_rs):
+                    original_host_rs, host_rs_mode = _read_repo_source_text(host_rs, src_dir)
+                    patched_host_rs, host_changed = _patch_reims_ctl_tcg_tb_size(
+                        original_host_rs,
+                        tb_size_mb=_DEFAULT_TCG_TB_SIZE_MB,
+                    )
+                    if host_changed:
+                        host_rs_patched = True
+                        try:
+                            atomic_write_text(host_rs, patched_host_rs, mode=host_rs_mode)
+                        except OSError as exc:
+                            raise EngineInstallError(
+                                f"Failed to patch {host_rs} for TCG TB cache size: {exc}",
+                                hint="Check permissions on the cloned reims-vgpu source directory.",
+                            ) from exc
+                        applied_tcg_tb_size_mb = _DEFAULT_TCG_TB_SIZE_MB
+                    elif (
+                        f'(Profile::VmappleArm64, "tcg") => '
+                        f'"tcg,thread=multi,tb-size={_DEFAULT_TCG_TB_SIZE_MB}",'
+                    ) in original_host_rs:
+                        applied_tcg_tb_size_mb = _DEFAULT_TCG_TB_SIZE_MB
+
+            _run_checked(
+                [bash_bin, str(install_script), "--yes"],
+                cwd=src_dir,
+                env=env,
+                timeout=1800.0,
+            )
+        finally:
+            if script_patched and original_script is not None:
+                try:
+                    atomic_write_text(install_script, original_script, mode=script_mode)
+                except OSError as exc:
+                    rel_script = install_script.relative_to(src_dir).as_posix()
+                    warn_msg = (
+                        f"Failed to restore original {install_script} after build ({exc}); "
+                        f"recover with: git -C {shlex.quote(str(src_dir))} "
+                        f"checkout -- {shlex.quote(rel_script)}"
+                    )
+                    logger.warning("%s", warn_msg)
+                    cleanup_warnings.append(warn_msg)
+            if host_rs_patched and original_host_rs is not None:
+                try:
+                    atomic_write_text(host_rs, original_host_rs, mode=host_rs_mode)
+                except OSError as exc:
+                    rel_host_rs = host_rs.relative_to(src_dir).as_posix()
+                    warn_msg = (
+                        f"Failed to restore original {host_rs} after build ({exc}); "
+                        f"recover with: git -C {shlex.quote(str(src_dir))} "
+                        f"checkout -- {shlex.quote(rel_host_rs)}"
+                    )
+                    logger.warning("%s", warn_msg)
+                    cleanup_warnings.append(warn_msg)
+
+        # Remove stale prebuilt symlink so find_reims_ctl() resolves the freshly built binary.
+        if os.path.lexists(paths.engine_current_link):
+            _remove_path_force(paths.engine_current_link)
+
+        binary_sha256: dict[str, str] = {}
+        installed_reims_ctl = _resolve_source_installed_reims_ctl(env, src_dir)
+        ctl_digest = (
+            _hash_regular_file_sha256(installed_reims_ctl)
+            if installed_reims_ctl is not None
+            else None
         )
-    finally:
-        if script_patched and original_script is not None:
-            try:
-                atomic_write_text(install_script, original_script)
-            except OSError as exc:
-                logger.warning("Failed to restore original %s after build: %s", install_script, exc)
+        if ctl_digest is not None:
+            binary_sha256["reims_ctl"] = ctl_digest
+        else:
+            applied_tcg_tb_size_mb = None
+            rust_native_cpu = None
 
-    # Remove stale prebuilt symlink so find_reims_ctl() resolves the freshly built source binary.
-    if os.path.lexists(paths.engine_current_link):
-        _remove_path_force(paths.engine_current_link)
+        qemu_targets: tuple[tuple[str, str], ...] = (
+            (("qemu_aarch64", "aarch64"),)
+            if host_key in ("Linux/aarch64", "Darwin/arm64")
+            else (("qemu_x86_64", "x86_64"), ("qemu_aarch64", "aarch64"))
+        )
+        qemu_hash_failed = False
+        for bin_key, qemu_arch in qemu_targets:
+            bin_path = _resolve_source_installed_qemu_binary(qemu_arch, env, src_dir)
+            if bin_path is not None:
+                digest = _hash_regular_file_sha256(bin_path)
+                if digest is not None:
+                    binary_sha256[bin_key] = digest
+                else:
+                    qemu_hash_failed = True
 
-    atomic_write_json(
-        _source_manifest_path(paths),
-        {
-            "source": "source",
-            "tag": validated_ref,
-            "version": None,
-            "spice_disabled": effective_disable_spice,
-            "installed_at": datetime.now(UTC).isoformat(),
-        },
-    )
-    return get_engine_status(paths)
+        has_qemu_digest = any(k in binary_sha256 for k in ("qemu_x86_64", "qemu_aarch64"))
+        qemu_digests_valid = has_qemu_digest and not qemu_hash_failed
+        manifest_spice_disabled: bool | None = (
+            effective_disable_spice if qemu_digests_valid else None
+        )
+        if not qemu_digests_valid:
+            for qkey in ("qemu_x86_64", "qemu_aarch64"):
+                binary_sha256.pop(qkey, None)
+            applied_tcg_tb_size_mb = None
+            qemu_native_march = None
+            qom_cast_debug_disabled = None
+            io_uring_enabled = None
+            io_uring_state = None
+        elif "qemu_aarch64" not in binary_sha256:
+            applied_tcg_tb_size_mb = None
+
+        atomic_write_json(
+            _source_manifest_path(paths),
+            {
+                "source": "source",
+                "tag": validated_ref,
+                "version": None,
+                "spice_disabled": manifest_spice_disabled,
+                "tcg_tb_size_mb": applied_tcg_tb_size_mb,
+                "native_cpu": _derive_native_cpu(qemu_native_march, rust_native_cpu),
+                "qemu_native_march": qemu_native_march,
+                "rust_native_cpu": rust_native_cpu,
+                "qom_cast_debug_disabled": qom_cast_debug_disabled,
+                "io_uring_enabled": io_uring_enabled,
+                "io_uring_state": io_uring_state,
+                "binary_sha256": binary_sha256,
+                "installed_at": datetime.now(UTC).isoformat(),
+            },
+        )
+        status = get_engine_status(paths)
+
+    if cleanup_warnings:
+        status = replace(status, warnings=tuple(cleanup_warnings))
+    return status

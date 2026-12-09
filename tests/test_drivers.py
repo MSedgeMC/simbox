@@ -1081,3 +1081,11 @@ class TestStageHybridDriverOverlay:
             build_opencore_kext_patch_plist(
                 ["BadKey.kext"], kext_paths={"BadKey.kext": bad_key_kext}
             )
+
+        # 7. Deeply nested set.toml triggering RecursionError translates to DriverError
+        from simbox.drivers import _read_set_toml_min_kernels
+
+        deep_set_toml = tmp_path / "deep_set.toml"
+        deep_set_toml.write_text("a = " + ("[" * 2000) + ("]" * 2000) + "\n", encoding="utf-8")
+        with pytest.raises(DriverError, match="Failed to parse"):
+            _read_set_toml_min_kernels(deep_set_toml)
