@@ -72,10 +72,19 @@ def png_pass_dimensions(width: int, height: int, interlace: int) -> list[tuple[i
     return specs
 
 
-def read_regular_png_bytes(path: Path) -> tuple[bytes | None, dict[str, Any]]:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+def read_regular_png_bytes(
+    path: Path | str,
+    *,
+    dir_fd: int | None = None,
+) -> tuple[bytes | None, dict[str, Any]]:
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
     try:
-        fd = os.open(path, flags)
+        fd = os.open(path, flags, dir_fd=dir_fd) if dir_fd is not None else os.open(path, flags)
     except OSError as exc:
         return None, {"reason": f"file_unreadable: {exc}"}
 
@@ -343,17 +352,25 @@ def parse_and_validate_png_bytes(data: bytes) -> tuple[ParsedPng | None, dict[st
     )
 
 
-def parse_and_validate_png_file(path: Path) -> tuple[ParsedPng | None, dict[str, Any]]:
+def parse_and_validate_png_file(
+    path: Path | str,
+    *,
+    dir_fd: int | None = None,
+) -> tuple[ParsedPng | None, dict[str, Any]]:
     """Read a regular PNG file (<= 100 MiB) and perform full RFC 2083 structural validation."""
-    data, read_err = read_regular_png_bytes(path)
+    data, read_err = read_regular_png_bytes(path, dir_fd=dir_fd)
     if data is None:
         return None, read_err
     return parse_and_validate_png_bytes(data)
 
 
-def validate_png_file(path: Path) -> tuple[bool, dict[str, Any]]:
+def validate_png_file(
+    path: Path | str,
+    *,
+    dir_fd: int | None = None,
+) -> tuple[bool, dict[str, Any]]:
     """Return (is_valid, meta_or_error) after full RFC 2083 structural + CRC validation."""
-    parsed, err = parse_and_validate_png_file(path)
+    parsed, err = parse_and_validate_png_file(path, dir_fd=dir_fd)
     if parsed is None:
         return False, err
     return True, dict(parsed.meta)

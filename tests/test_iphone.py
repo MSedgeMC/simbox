@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import base64
 import contextlib
+import errno
 import fcntl
 import functools
 import importlib.resources
@@ -832,9 +834,13 @@ class TestIphoneBridge:
         seen_local_tmp: list[Path] = []
         orig_replace = os.replace
 
-        def spy_replace(src: os.PathLike[str] | str, dst: os.PathLike[str] | str) -> None:
+        def spy_replace(
+            src: os.PathLike[str] | str,
+            dst: os.PathLike[str] | str,
+            **kwargs: object,
+        ) -> None:
             seen_local_tmp.append(Path(src))
-            orig_replace(src, dst)
+            orig_replace(src, dst, **kwargs)  # type: ignore[arg-type]
 
         valid_png = _minimal_valid_png()
         ssh.run_stdout_to_file.side_effect = _make_writer(valid_png)
@@ -6425,6 +6431,7 @@ Connected Ports:
             _AMBIGUITY_DISPLAY_LIST_RE,
             _SCREEN_HEADER_RE,
             _SCREEN_KV_RE,
+            _wrap_guest_timeout,
             parse_simctl_io_displays,
         )
 
@@ -6543,10 +6550,16 @@ Port:
 
         real_replace = os.replace
 
-        def fail_on_inner_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
-            if Path(dst) == prior_inner and Path(src).name.startswith(".simbox-shot-"):
+        def fail_on_inner_replace(
+            src: str | os.PathLike[str],
+            dst: str | os.PathLike[str],
+            **kwargs: object,
+        ) -> None:
+            assert kwargs.get("src_dir_fd") is not None
+            assert kwargs.get("src_dir_fd") == kwargs.get("dst_dir_fd")
+            if Path(dst).name == prior_inner.name and Path(src).name.startswith(".simbox-shot-"):
                 raise OSError("simulated EISDIR on second replace")
-            real_replace(src, dst)
+            real_replace(src, dst, **kwargs)  # type: ignore[arg-type]
 
         with (
             patch("simbox.iphone.os.replace", side_effect=fail_on_inner_replace),
@@ -6568,3 +6581,345 @@ Port:
         assert not prior_cover.exists()
         assert not prior_inner.exists()
         assert list(rb_dir.glob(".simbox-*")) == []
+
+        # 6. _wrap_guest_timeout refuses to start the guest command when both TMPDIR and /tmp
+        #    mktemp calls fail (exits 125 without running inner command).
+        no_mktemp_bin = tmp_path / "no_mktemp_bin"
+        no_mktemp_bin.mkdir()
+        fake_mktemp = no_mktemp_bin / "mktemp"
+        fake_mktemp.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        fake_mktemp.chmod(0o755)
+        marker_should_not_exist = tmp_path / "should_not_run.txt"
+        wrapped_fail = _wrap_guest_timeout(
+            f"printf ran > {shlex.quote(str(marker_should_not_exist))}",
+            5.0,
+        )
+        res_mktemp_fail = subprocess.run(
+            ["/bin/sh", "-c", wrapped_fail],
+            capture_output=True,
+            text=True,
+            env={
+                "PATH": f"{no_mktemp_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                "TMPDIR": str(tmp_path / "missing_tmpdir"),
+            },
+            timeout=10.0,
+        )
+        assert res_mktemp_fail.returncode == 125
+        assert "failed to create guest watchdog marker" in res_mktemp_fail.stderr
+        assert not marker_should_not_exist.exists()
+
+        # 7. screenshot_all keeps staging, validation, publication, and cleanup anchored to the
+        #    opened directory fd even if the output directory path is swapped for a symlink mid-run.
+        anchor_root = tmp_path / "anchor_r2"
+        anchor_root.mkdir()
+        shots_orig = anchor_root / "shots"
+        shots_orig.mkdir()
+        shots_moved = anchor_root / "shots_moved"
+        evil_dir = anchor_root / "evil_target"
+        evil_dir.mkdir()
+        real_ssh = GuestSshClient(SshConfig(port=2222, user="simbox"))
+        py_emit_png = (
+            "import base64, sys; "
+            f"sys.stdout.buffer.write(base64.b64decode({base64.b64encode(valid_png).decode()!r}))"
+        )
+        swap_count = 0
+
+        def fake_build_argv(cmd: str, _control_path: Path | None = None) -> list[str]:
+            nonlocal swap_count
+            swap_count += 1
+            if swap_count == 1 and shots_orig.exists() and not shots_orig.is_symlink():
+                shots_orig.rename(shots_moved)
+                shots_orig.symlink_to(evil_dir)
+            return [sys.executable, "-c", py_emit_png]
+
+        with (
+            patch.object(real_ssh, "run", return_value=_completed(self.SAMPLE_DUO_ENUMERATE)),
+            patch.object(real_ssh, "build_ssh_argv", side_effect=fake_build_argv),
+        ):
+            bridge_anchor = IphoneBridge(real_ssh)
+            anchored_results = bridge_anchor.screenshot_all(SAMPLE_UDID, shots_orig / "duo.png")
+        assert len(anchored_results) == 2
+        assert (shots_moved / "duo-cover.png").read_bytes() == valid_png
+        assert (shots_moved / "duo-inner.png").read_bytes() == valid_png
+        assert list(shots_moved.glob(".simbox-*")) == []
+        assert list(evil_dir.iterdir()) == []
+
+        # 8. If a directory appears at duo-inner.png right before os.replace(), it is NOT moved
+        #    into a backup; publication fails with EISDIR and duo-cover.png is rolled back.
+        dir_race = tmp_path / "dir_race_r2"
+        dir_race.mkdir()
+        race_cover = dir_race / "duo-cover.png"
+        race_cover.write_bytes(b"ORIG-COVER-RACE")
+        race_inner = dir_race / "duo-inner.png"
+
+        def inject_dir_before_inner_replace(
+            src: str | os.PathLike[str],
+            dst: str | os.PathLike[str],
+            **kwargs: object,
+        ) -> None:
+            if Path(dst).name == race_inner.name and Path(src).name.startswith(".simbox-shot-"):
+                race_inner.mkdir(exist_ok=True)
+            real_replace(src, dst, **kwargs)  # type: ignore[arg-type]
+
+        with (
+            patch("simbox.iphone.os.replace", side_effect=inject_dir_before_inner_replace),
+            pytest.raises(IphoneBridgeError, match="Failed to save screenshot to"),
+        ):
+            bridge_rb.screenshot_all(SAMPLE_UDID, dir_race / "duo.png")
+        assert race_inner.is_dir()
+        assert race_cover.read_bytes() == b"ORIG-COVER-RACE"
+        assert list(dir_race.glob(".simbox-*")) == []
+
+        # 9. KeyboardInterrupt immediately after os.replace() (before confirmed=True) rolls back
+        #    both pre-existing destinations and fresh destinations using inode reconciliation.
+        ki_dir = tmp_path / "ki_rollback_r2"
+        ki_dir.mkdir()
+        ki_cover = ki_dir / "duo-cover.png"
+        ki_cover.write_bytes(b"KI-PRIOR-COVER")
+        ki_inner = ki_dir / "duo-inner.png"
+        ki_inner.write_bytes(b"KI-PRIOR-INNER")
+
+        def interrupt_after_inner_replace(
+            src: str | os.PathLike[str],
+            dst: str | os.PathLike[str],
+            **kwargs: object,
+        ) -> None:
+            real_replace(src, dst, **kwargs)  # type: ignore[arg-type]
+            if Path(dst).name == ki_inner.name and Path(src).name.startswith(".simbox-shot-"):
+                raise KeyboardInterrupt("simulated Ctrl-C after kernel rename")
+
+        with (
+            patch("simbox.iphone.os.replace", side_effect=interrupt_after_inner_replace),
+            pytest.raises(KeyboardInterrupt),
+        ):
+            bridge_rb.screenshot_all(SAMPLE_UDID, ki_dir / "duo.png")
+        assert ki_cover.read_bytes() == b"KI-PRIOR-COVER"
+        assert ki_inner.read_bytes() == b"KI-PRIOR-INNER"
+        assert list(ki_dir.glob(".simbox-*")) == []
+
+        # Fresh destinations interrupted right after 2nd kernel rename are both unlinked.
+        ki_cover.unlink()
+        ki_inner.unlink()
+        with (
+            patch("simbox.iphone.os.replace", side_effect=interrupt_after_inner_replace),
+            pytest.raises(KeyboardInterrupt),
+        ):
+            bridge_rb.screenshot_all(SAMPLE_UDID, ki_dir / "duo.png")
+        assert not ki_cover.exists()
+        assert not ki_inner.exists()
+        assert list(ki_dir.glob(".simbox-*")) == []
+
+        # 10. If backup restoration itself fails during rollback, the backup file is preserved
+        #     on disk and surfaced in IphoneBridgeError.
+        pres_dir = tmp_path / "preserve_bak_r2"
+        pres_dir.mkdir()
+        pres_cover = pres_dir / "duo-cover.png"
+        pres_cover.write_bytes(b"PRESERVE-COVER")
+        pres_inner = pres_dir / "duo-inner.png"
+        pres_inner.write_bytes(b"PRESERVE-INNER")
+
+        def fail_inner_and_restore(
+            src: str | os.PathLike[str],
+            dst: str | os.PathLike[str],
+            **kwargs: object,
+        ) -> None:
+            src_name = Path(src).name
+            dst_name = Path(dst).name
+            if dst_name == pres_inner.name and src_name.startswith(".simbox-shot-"):
+                raise OSError("simulated second replace failure")
+            if dst_name == pres_cover.name and src_name.startswith(".simbox-bak-"):
+                raise OSError("simulated restore failure")
+            real_replace(src, dst, **kwargs)  # type: ignore[arg-type]
+
+        with (
+            patch("simbox.iphone.os.replace", side_effect=fail_inner_and_restore),
+            pytest.raises(IphoneBridgeError, match="rollback preserved backup\\(s\\) at:"),
+        ):
+            bridge_rb.screenshot_all(SAMPLE_UDID, pres_dir / "duo.png")
+        preserved_baks = list(pres_dir.glob(".simbox-bak-*"))
+        assert len(preserved_baks) == 1
+        assert preserved_baks[0].read_bytes() == b"PRESERVE-COVER"
+        assert pres_inner.read_bytes() == b"PRESERVE-INNER"
+
+        # 11. _backup_regular_file_in_dir copy fallback (when os.link raises EPERM) restores
+        #     original bytes & permissions on rollback, and enforces MAX_PNG_FILE_BYTES cap.
+        copy_dir = tmp_path / "copy_fallback_r2"
+        copy_dir.mkdir()
+        copy_cover = copy_dir / "duo-cover.png"
+        copy_cover.write_bytes(b"COPY-FALLBACK-COVER-BYTES")
+        copy_cover.chmod(0o640)
+        copy_inner = copy_dir / "duo-inner.png"
+        copy_inner.write_bytes(b"COPY-FALLBACK-INNER-BYTES")
+
+        def fail_link_eperm(*_args: object, **_kwargs: object) -> None:
+            raise PermissionError(errno.EPERM, "hardlinks disallowed")
+
+        with (
+            patch("simbox.iphone.os.link", side_effect=fail_link_eperm),
+            patch("simbox.iphone.os.replace", side_effect=fail_on_inner_replace),
+            pytest.raises(IphoneBridgeError, match="Failed to save screenshot to"),
+        ):
+            bridge_rb.screenshot_all(SAMPLE_UDID, copy_dir / "duo.png")
+        assert copy_cover.read_bytes() == b"COPY-FALLBACK-COVER-BYTES"
+        assert stat.S_IMODE(copy_cover.stat().st_mode) == 0o640
+        assert copy_inner.read_bytes() == b"COPY-FALLBACK-INNER-BYTES"
+        assert list(copy_dir.glob(".simbox-*")) == []
+
+        with (
+            patch("simbox.iphone.os.link", side_effect=fail_link_eperm),
+            patch("simbox.iphone.MAX_PNG_FILE_BYTES", 8),
+            pytest.raises(IphoneBridgeError, match="exceeds backup size limit"),
+        ):
+            bridge_rb.screenshot_all(SAMPLE_UDID, copy_dir / "duo.png")
+        assert copy_cover.read_bytes() == b"COPY-FALLBACK-COVER-BYTES"
+        assert list(copy_dir.glob(".simbox-*")) == []
+
+        # 12. screenshot() (single display) stays anchored to dir_fd across mid-run directory
+        #     swap and rejects symlink, directory, and FIFO targets upfront.
+        single_root = tmp_path / "single_anchor_r2"
+        single_root.mkdir()
+        single_orig = single_root / "shots"
+        single_orig.mkdir()
+        single_moved = single_root / "shots_moved"
+        single_evil = single_root / "evil"
+        single_evil.mkdir()
+        real_ssh_single = GuestSshClient(SshConfig(port=2222, user="simbox"))
+
+        def swap_on_single_argv(cmd: str, _control_path: Path | None = None) -> list[str]:
+            if single_orig.exists() and not single_orig.is_symlink():
+                single_orig.rename(single_moved)
+                single_orig.symlink_to(single_evil)
+            return [sys.executable, "-c", py_emit_png]
+
+        with patch.object(real_ssh_single, "build_ssh_argv", side_effect=swap_on_single_argv):
+            bridge_single = IphoneBridge(real_ssh_single)
+            saved_single = bridge_single.screenshot(SAMPLE_UDID, single_orig / "one.png")
+        assert saved_single == single_orig / "one.png"
+        assert (single_moved / "one.png").read_bytes() == valid_png
+        assert list(single_evil.iterdir()) == []
+
+        bad_targets_dir = tmp_path / "single_bad_targets_r2"
+        bad_targets_dir.mkdir()
+        single_link = bad_targets_dir / "link.png"
+        single_link.symlink_to(bad_targets_dir / "missing.png")
+        single_dir_target = bad_targets_dir / "dir.png"
+        single_dir_target.mkdir()
+        single_fifo = bad_targets_dir / "pipe.png"
+        os.mkfifo(single_fifo)
+        with pytest.raises(IphoneBridgeError, match="Refusing symlinked screenshot output path"):
+            bridge_rb.screenshot(SAMPLE_UDID, single_link)
+        with pytest.raises(IphoneBridgeError, match="must be a file path, not a directory"):
+            bridge_rb.screenshot(SAMPLE_UDID, single_dir_target)
+        with pytest.raises(IphoneBridgeError, match="must be a regular file"):
+            bridge_rb.screenshot(SAMPLE_UDID, single_fifo)
+
+        # 13. _open_dir_anchored traverses execute-only (0o111) ancestors on Linux and
+        #     screenshot_all rejects a symlink swapped onto resolved_parent during list_displays().
+        from simbox.iphone import _open_dir_anchored
+
+        if hasattr(os, "O_PATH"):
+            exec_only = tmp_path / "exec_only_r2"
+            exec_leaf = exec_only / "leaf"
+            exec_leaf.mkdir(parents=True)
+            exec_only.chmod(0o111)
+            try:
+                anchored_fd = _open_dir_anchored(exec_leaf, create=False, resolve=False)
+                os.close(anchored_fd)
+            finally:
+                exec_only.chmod(0o755)
+
+        toctou_root = tmp_path / "toctou_r2"
+        toctou_root.mkdir()
+        toctou_shots = toctou_root / "shots"
+        toctou_shots.mkdir()
+        toctou_moved = toctou_root / "shots_moved"
+        toctou_evil = toctou_root / "evil"
+        toctou_evil.mkdir()
+        ssh_toctou = MagicMock(spec=GuestSshClient)
+
+        def swap_during_list_displays(*_args: object, **_kwargs: object) -> object:
+            if toctou_shots.exists() and not toctou_shots.is_symlink():
+                toctou_shots.rename(toctou_moved)
+                toctou_shots.symlink_to(toctou_evil)
+            return _completed(self.SAMPLE_DUO_ENUMERATE)
+
+        ssh_toctou.run.side_effect = swap_during_list_displays
+        bridge_toctou = IphoneBridge(ssh_toctou)
+        with pytest.raises(IphoneBridgeError, match="Failed to prepare screenshot output"):
+            bridge_toctou.screenshot_all(SAMPLE_UDID, toctou_shots / "duo.png")
+        ssh_toctou.run_stdout_to_file.assert_not_called()
+        assert list(toctou_evil.iterdir()) == []
+
+        # 14. Fail-closed backup preservation:
+        #     (a) A second KeyboardInterrupt mid-rollback leaves earlier backups intact on disk.
+        ki2_dir = tmp_path / "ki2_preserve_r2"
+        ki2_dir.mkdir()
+        ki2_cover = ki2_dir / "duo-cover.png"
+        ki2_cover.write_bytes(b"KI2-COVER-DATA")
+        ki2_inner = ki2_dir / "duo-inner.png"
+        ki2_inner.write_bytes(b"KI2-INNER-DATA")
+
+        def fail_inner_and_interrupt_rollback(
+            src: str | os.PathLike[str],
+            dst: str | os.PathLike[str],
+            **kwargs: object,
+        ) -> None:
+            src_name = Path(src).name
+            dst_name = Path(dst).name
+            if dst_name == ki2_inner.name and src_name.startswith(".simbox-shot-"):
+                raise OSError("simulated 2nd replace fail")
+            if dst_name == ki2_cover.name and src_name.startswith(".simbox-bak-"):
+                raise KeyboardInterrupt("simulated 2nd Ctrl-C during rollback")
+            real_replace(src, dst, **kwargs)  # type: ignore[arg-type]
+
+        with (
+            patch("simbox.iphone.os.replace", side_effect=fail_inner_and_interrupt_rollback),
+            pytest.raises(KeyboardInterrupt),
+        ):
+            bridge_rb.screenshot_all(SAMPLE_UDID, ki2_dir / "duo.png")
+        ki2_baks = list(ki2_dir.glob(".simbox-bak-*"))
+        assert len(ki2_baks) == 1
+        assert ki2_baks[0].read_bytes() == b"KI2-COVER-DATA"
+
+        #     (b) Non-ENOENT OSError from os.lstat during unconfirmed rollback preserves backup.
+        eio_dir = tmp_path / "eio_lstat_r2"
+        eio_dir.mkdir()
+        eio_cover = eio_dir / "duo-cover.png"
+        eio_cover.write_bytes(b"EIO-COVER")
+        eio_inner = eio_dir / "duo-inner.png"
+        eio_inner.write_bytes(b"EIO-INNER")
+        real_lstat = os.lstat
+        inner_replace_failed = False
+
+        def fail_inner_then_mark(
+            src: str | os.PathLike[str],
+            dst: str | os.PathLike[str],
+            **kwargs: object,
+        ) -> None:
+            nonlocal inner_replace_failed
+            if Path(dst).name == eio_inner.name and Path(src).name.startswith(".simbox-shot-"):
+                inner_replace_failed = True
+                raise OSError("simulated 2nd replace error")
+            real_replace(src, dst, **kwargs)  # type: ignore[arg-type]
+
+        def fail_lstat_on_rollback(
+            path: str | os.PathLike[str],
+            *,
+            dir_fd: int | None = None,
+        ) -> os.stat_result:
+            if inner_replace_failed and Path(path).name == eio_inner.name:
+                raise OSError(errno.EIO, "simulated EIO on rollback lstat")
+            if dir_fd is not None:
+                return real_lstat(path, dir_fd=dir_fd)
+            return real_lstat(path)
+
+        with (
+            patch("simbox.iphone.os.replace", side_effect=fail_inner_then_mark),
+            patch("simbox.iphone.os.lstat", side_effect=fail_lstat_on_rollback),
+            pytest.raises(IphoneBridgeError, match="rollback preserved backup\\(s\\) at:"),
+        ):
+            bridge_rb.screenshot_all(SAMPLE_UDID, eio_dir / "duo.png")
+        eio_baks = list(eio_dir.glob(".simbox-bak-*"))
+        assert len(eio_baks) == 1
+        assert eio_baks[0].read_bytes() == b"EIO-INNER"
+        assert eio_cover.read_bytes() == b"EIO-COVER"

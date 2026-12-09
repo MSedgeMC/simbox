@@ -5867,7 +5867,7 @@ fn vmapple(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
         assert res_uring.virtio_io_uring_patched is True
         assert res_uring.vmapple_iothread_patched is True
         assert res_uring.legacy_hda_gated is True
-        assert "simbox_io_uring_usable" in res_uring.patched_text
+        assert res_uring.patched_text.count("simbox_io_uring_usable(&c.extra_env)") == 2
         assert "libc::SYS_io_uring_setup" in res_uring.patched_text
         assert "REIMS_DISABLE_IO_URING" in res_uring.patched_text
         assert '&format!("{disk},discard=unmap{aio_opt}"),' in res_uring.patched_text

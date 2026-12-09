@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 import hashlib
 import ipaddress
@@ -738,6 +739,10 @@ def _wrap_guest_timeout(cmd: str, timeout_seconds: float) -> str:
         '_sbx_pid=""; _sbx_wd=""; _sbx_tree=""; '
         '_sbx_flag="$(mktemp "${TMPDIR:-/tmp}/.simbox-to.XXXXXX" 2>/dev/null '
         '|| mktemp "/tmp/.simbox-to.XXXXXX" 2>/dev/null || true)"; '
+        'if [ -z "$_sbx_flag" ] || [ ! -f "$_sbx_flag" ]; then '
+        "printf 'simbox: failed to create guest watchdog marker\\n' >&2; "
+        "exit 125; "
+        "fi; "
         "_sbx_collect_tree() { "
         'local _p="$1" _c=""; '
         "if command -v pgrep >/dev/null 2>&1; then "
@@ -972,6 +977,171 @@ def _wait_proc_locked(
         else:
             time.sleep(step)
         delay = min(delay * 2.0, 0.025)
+
+
+def _open_dir_anchored(
+    target_dir: Path,
+    *,
+    create: bool = True,
+    resolve: bool = True,
+) -> int:
+    """Open target_dir via step-by-step O_DIRECTORY|O_NOFOLLOW traversal from '/'.
+
+    Returns an open directory file descriptor anchored to the directory inode so
+    subsequent dir_fd-relative operations cannot be redirected if an ancestor directory is
+    replaced concurrently. Uses O_PATH on Linux so execute-only (0o111/0o711) ancestors
+    remain traversable while still enforcing O_DIRECTORY|O_NOFOLLOW.
+    """
+    canonical = target_dir.resolve() if resolve else target_dir
+    if not canonical.is_absolute():
+        raise OSError(f"Expected absolute directory path, got {canonical}")
+    base_flag = getattr(os, "O_PATH", os.O_RDONLY)
+    root_flags = base_flag | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+    step_flags = root_flags | getattr(os, "O_NOFOLLOW", 0)
+    cur_fd = os.open("/", root_flags)
+    next_fd = -1
+    try:
+        for part in canonical.parts[1:]:
+            if not part or part in {".", ".."} or "/" in part:
+                raise OSError(f"Invalid directory component: {part!r}")
+            try:
+                next_fd = os.open(part, step_flags, dir_fd=cur_fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(part, 0o777, dir_fd=cur_fd)
+                next_fd = os.open(part, step_flags, dir_fd=cur_fd)
+            prev_fd, cur_fd, next_fd = cur_fd, next_fd, -1
+            os.close(prev_fd)
+        return cur_fd
+    except BaseException:
+        if next_fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(next_fd)
+        if cur_fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(cur_fd)
+        raise
+
+
+def _backup_regular_file_in_dir(
+    dir_fd: int,
+    out_name: str,
+    backup_name: str,
+    created_backups: list[str],
+) -> bool:
+    """Preserve an existing regular file at out_name into backup_name without moving out_name.
+
+    Returns True when an existing regular file was preserved in backup_name, or False when
+    out_name does not exist. Raises OSError for symlinks, directories, non-regular files,
+    concurrent target replacement, or I/O failures.
+    """
+    open_ro_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        src_fd = os.open(out_name, open_ro_flags, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise OSError(errno.ELOOP, f"Refusing to overwrite symlink: {out_name}") from exc
+        raise
+
+    def _pop_recorded_backup() -> None:
+        if created_backups and created_backups[-1] == backup_name:
+            created_backups.pop()
+
+    try:
+        st = os.fstat(src_fd)
+        if stat.S_ISDIR(st.st_mode):
+            raise IsADirectoryError(errno.EISDIR, f"Target is a directory: {out_name}")
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"Target is not a regular file: {out_name}")
+
+        # Record backup name before creating it so cancellation cannot leave it orphaned.
+        created_backups.append(backup_name)
+        linked = False
+        try:
+            os.link(
+                out_name,
+                backup_name,
+                src_dir_fd=dir_fd,
+                dst_dir_fd=dir_fd,
+                follow_symlinks=False,
+            )
+            linked = True
+        except FileExistsError:
+            _pop_recorded_backup()
+            raise
+        except OSError as link_exc:
+            if link_exc.errno not in {
+                errno.EPERM,
+                errno.EACCES,
+                errno.EOPNOTSUPP,
+                errno.ENOSYS,
+                errno.EXDEV,
+                errno.EMLINK,
+            }:
+                raise
+
+        if linked:
+            bak_st = os.lstat(backup_name, dir_fd=dir_fd)
+            if stat.S_ISREG(bak_st.st_mode) and (bak_st.st_dev, bak_st.st_ino) == (
+                st.st_dev,
+                st.st_ino,
+            ):
+                return True
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(backup_name, dir_fd=dir_fd)
+            raise OSError(f"Target changed concurrently during screenshot commit: {out_name}")
+
+        if st.st_size > MAX_PNG_FILE_BYTES:
+            _pop_recorded_backup()
+            raise OSError(
+                f"Existing file {out_name} exceeds backup size limit ({MAX_PNG_FILE_BYTES} bytes)"
+            )
+        create_flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        try:
+            bak_fd = os.open(backup_name, create_flags, 0o600, dir_fd=dir_fd)
+        except FileExistsError:
+            _pop_recorded_backup()
+            raise
+        try:
+            copied = 0
+            while True:
+                chunk = os.read(src_fd, 65536)
+                if not chunk:
+                    break
+                copied += len(chunk)
+                if copied > MAX_PNG_FILE_BYTES:
+                    raise OSError(
+                        f"Existing file {out_name} grew past backup size limit "
+                        f"({MAX_PNG_FILE_BYTES} bytes)"
+                    )
+                view = memoryview(chunk)
+                while view:
+                    written = os.write(bak_fd, view)
+                    if written <= 0:
+                        raise OSError(f"Short write creating screenshot backup {backup_name}")
+                    view = view[written:]
+            with contextlib.suppress(OSError):
+                os.fchmod(bak_fd, stat.S_IMODE(st.st_mode))
+        finally:
+            os.close(bak_fd)
+        return True
+    finally:
+        os.close(src_fd)
 
 
 class GuestSshClient:
@@ -1434,54 +1604,55 @@ class GuestSshClient:
             )
         raise AssertionError("unreachable")  # pragma: no cover
 
-    def run_stdout_to_file(
+    def _run_stdout_to_dir_fd(
         self,
         remote_cmd: str,
-        dest_path: Path,
+        dir_fd: int,
+        dest_name: str,
         *,
+        display_path: Path,
         max_bytes: int,
         timeout: float = 60.0,
     ) -> int:
-        """Run an SSH command streaming raw stdout directly to dest_path up to max_bytes."""
+        """Stream SSH stdout to dest_name anchored to an open directory file descriptor."""
         action = "SSH command"
         clean_timeout = _validate_timeout_float(timeout, "timeout")
         if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
             raise SshError(f"max_bytes must be a positive integer, got {max_bytes!r}")
+        if not dest_name or dest_name in {".", ".."} or "/" in dest_name or "\\" in dest_name:
+            raise SshError(f"Invalid output filename: {dest_name!r}")
         clean_cmd = self._validate_remote_cmd(remote_cmd)
-        raw_dest = _validate_local_path_raw(dest_path, "dest_path", err_cls=SshError)
-        try:
-            clean_dest = raw_dest.expanduser()
-        except (RuntimeError, OSError) as exc:
-            raise SshError(f"Failed to expand dest_path {raw_dest}: {exc}") from exc
 
         try:
-            dest_st = os.lstat(clean_dest)
+            dest_st = os.lstat(dest_name, dir_fd=dir_fd)
         except FileNotFoundError:
             dest_st = None
         except OSError as exc:
-            raise SshError(f"Failed to inspect output path {clean_dest}: {exc}") from exc
+            raise SshError(f"Failed to inspect output path {display_path}: {exc}") from exc
         if dest_st is not None:
             if stat.S_ISLNK(dest_st.st_mode):
-                raise SshError(f"Output path must not be a symlink: {clean_dest}")
+                raise SshError(f"Output path must not be a symlink: {display_path}")
             if not stat.S_ISREG(dest_st.st_mode):
-                raise SshError(f"Output path is not a regular file: {clean_dest}")
+                raise SshError(f"Output path is not a regular file: {display_path}")
 
         ctrl_path = self._prepare_control_path()
         argv = self.build_ssh_argv(clean_cmd, _control_path=ctrl_path)
         env = {**os.environ, "LC_ALL": "C"}
         max_stderr_bytes = 64 * 1024
 
+        tmp_name = f".simbox-out-{os.getpid()}-{secrets.token_hex(6)}.tmp"
+        tmp_display = display_path.parent / tmp_name
+        open_flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
         try:
-            clean_dest.parent.mkdir(parents=True, exist_ok=True)
+            tmp_fd = os.open(tmp_name, open_flags, 0o600, dir_fd=dir_fd)
         except OSError as exc:
-            raise SshError(f"Failed to create output directory {clean_dest.parent}: {exc}") from exc
-
-        tmp_path = clean_dest.parent / f".simbox-out-{os.getpid()}-{secrets.token_hex(6)}.tmp"
-        open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-        try:
-            tmp_fd = os.open(tmp_path, open_flags, 0o600)
-        except OSError as exc:
-            raise SshError(f"Failed to create staging output file {tmp_path}: {exc}") from exc
+            raise SshError(f"Failed to create staging output file {tmp_display}: {exc}") from exc
 
         replaced = False
         try:
@@ -1580,7 +1751,7 @@ class GuestSshClient:
                             out_fh.write(chunk)
                 except OSError as exc:
                     raise SshError(
-                        f"Failed to write SSH command stdout to {clean_dest}: {exc}"
+                        f"Failed to write SSH command stdout to {display_path}: {exc}"
                     ) from exc
                 finally:
                     if registered:
@@ -1616,9 +1787,9 @@ class GuestSshClient:
                     )
 
                 try:
-                    os.replace(tmp_path, clean_dest)
+                    os.replace(tmp_name, dest_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
                 except OSError as exc:
-                    raise SshError(f"Failed to replace output file {clean_dest}: {exc}") from exc
+                    raise SshError(f"Failed to replace output file {display_path}: {exc}") from exc
                 replaced = True
                 return total_bytes
             except BaseException:
@@ -1639,7 +1810,49 @@ class GuestSshClient:
                     os.close(tmp_fd)
             if not replaced:
                 with contextlib.suppress(OSError):
-                    tmp_path.unlink(missing_ok=True)
+                    os.unlink(tmp_name, dir_fd=dir_fd)
+
+    def run_stdout_to_file(
+        self,
+        remote_cmd: str,
+        dest_path: Path,
+        *,
+        max_bytes: int,
+        timeout: float = 60.0,
+    ) -> int:
+        """Run an SSH command streaming raw stdout directly to dest_path up to max_bytes."""
+        clean_timeout = _validate_timeout_float(timeout, "timeout")
+        if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
+            raise SshError(f"max_bytes must be a positive integer, got {max_bytes!r}")
+        clean_cmd = self._validate_remote_cmd(remote_cmd)
+        raw_dest = _validate_local_path_raw(dest_path, "dest_path", err_cls=SshError)
+        try:
+            clean_dest = raw_dest.expanduser()
+        except (RuntimeError, OSError) as exc:
+            raise SshError(f"Failed to expand dest_path {raw_dest}: {exc}") from exc
+
+        if os.path.islink(clean_dest):
+            raise SshError(f"Output path must not be a symlink: {clean_dest}")
+        dest_name = clean_dest.name
+        if not dest_name or dest_name in {".", ".."} or "/" in dest_name or "\\" in dest_name:
+            raise SshError(f"Output path is not a regular file: {clean_dest}")
+
+        try:
+            dir_fd = _open_dir_anchored(clean_dest.parent, create=True)
+        except (OSError, RuntimeError) as exc:
+            raise SshError(f"Failed to create output directory {clean_dest.parent}: {exc}") from exc
+        try:
+            return self._run_stdout_to_dir_fd(
+                clean_cmd,
+                dir_fd,
+                dest_name,
+                display_path=clean_dest,
+                max_bytes=max_bytes,
+                timeout=clean_timeout,
+            )
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(dir_fd)
 
     def run_stream_stdin(
         self,
@@ -1914,6 +2127,9 @@ class GuestSshClient:
                     return False
                 if clean_poll_interval > 0:
                     time.sleep(min(clean_poll_interval, remaining_after))
+
+
+_NATIVE_RUN_STDOUT_TO_FILE = GuestSshClient.run_stdout_to_file
 
 
 @dataclass(frozen=True)
@@ -2824,10 +3040,12 @@ class IphoneBridge:
         udid: str,
         dest_dir: Path,
         *,
+        dir_fd: int,
         resolved_display: str | None,
         timeout: float,
-    ) -> Path:
-        local_tmp = dest_dir / f".simbox-shot-{os.getpid()}-{secrets.token_hex(6)}.tmp"
+    ) -> str:
+        tmp_name = f".simbox-shot-{os.getpid()}-{secrets.token_hex(6)}.tmp"
+        local_tmp = dest_dir / tmp_name
         remote_tmp = f"/tmp/simbox-shot-{secrets.token_hex(8)}.png"
         q_tmp = shlex.quote(remote_tmp)
         q_udid = shlex.quote(udid)
@@ -2843,14 +3061,30 @@ class IphoneBridge:
             f"{_wrap_guest_timeout(inner_capture, timeout)}"
         )
 
+        uses_native_dir_fd = (
+            type(self.ssh) is GuestSshClient
+            and type(self.ssh).run_stdout_to_file is _NATIVE_RUN_STDOUT_TO_FILE
+            and "run_stdout_to_file" not in self.ssh.__dict__
+        )
+
         try:
             try:
-                self.ssh.run_stdout_to_file(
-                    cmd,
-                    local_tmp,
-                    max_bytes=MAX_PNG_FILE_BYTES,
-                    timeout=timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
-                )
+                if uses_native_dir_fd:
+                    self.ssh._run_stdout_to_dir_fd(
+                        cmd,
+                        dir_fd,
+                        tmp_name,
+                        display_path=local_tmp,
+                        max_bytes=MAX_PNG_FILE_BYTES,
+                        timeout=timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
+                    )
+                else:
+                    self.ssh.run_stdout_to_file(
+                        cmd,
+                        local_tmp,
+                        max_bytes=MAX_PNG_FILE_BYTES,
+                        timeout=timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
+                    )
             except SshError:
                 try:
                     self.ssh.run(f"rm -f -- {q_tmp}", timeout=30.0)
@@ -2860,7 +3094,7 @@ class IphoneBridge:
                     )
                 raise
 
-            is_valid, png_meta = validate_png_file(local_tmp)
+            is_valid, png_meta = validate_png_file(tmp_name, dir_fd=dir_fd)
             if not is_valid:
                 reason = png_meta.get("reason", "invalid_png")
                 raise IphoneBridgeError(
@@ -2868,10 +3102,12 @@ class IphoneBridge:
                     f"({reason})",
                     hint="Verify the target simulator is booted and responsive.",
                 )
-            return local_tmp
+            return tmp_name
         except BaseException:
             try:
-                local_tmp.unlink(missing_ok=True)
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except FileNotFoundError:
+                pass
             except OSError as exc:
                 logger.warning("Failed to remove temporary local screenshot %s: %s", local_tmp, exc)
             raise
@@ -2879,28 +3115,36 @@ class IphoneBridge:
     def _capture_screenshot_once(
         self,
         udid: str,
-        dest: Path,
+        dest_dir: Path,
+        dest_name: str,
         *,
+        dir_fd: int,
         resolved_display: str | None,
         timeout: float,
     ) -> Path:
-        local_tmp = self._capture_screenshot_to_temp(
+        dest = dest_dir / dest_name
+        tmp_name = self._capture_screenshot_to_temp(
             udid,
-            dest.parent,
+            dest_dir,
+            dir_fd=dir_fd,
             resolved_display=resolved_display,
             timeout=timeout,
         )
         try:
             try:
-                os.replace(local_tmp, dest)
+                os.replace(tmp_name, dest_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
             except OSError as exc:
                 raise IphoneBridgeError(f"Failed to save screenshot to {dest}: {exc}") from exc
             return dest
         finally:
             try:
-                local_tmp.unlink(missing_ok=True)
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except FileNotFoundError:
+                pass
             except OSError as exc:
-                logger.warning("Failed to remove temporary local screenshot %s: %s", local_tmp, exc)
+                logger.warning(
+                    "Failed to remove temporary local screenshot %s: %s", dest_dir / tmp_name, exc
+                )
 
     def screenshot(
         self,
@@ -2922,44 +3166,88 @@ class IphoneBridge:
             self._resolve_display_selector(udid, display) if display is not None else None
         )
         try:
-            dest = raw_out.expanduser().resolve()
-            dest.parent.mkdir(parents=True, exist_ok=True)
+            expanded_out = raw_out.expanduser()
+        except (OSError, RuntimeError) as exc:
+            raise IphoneBridgeError(
+                f"Failed to prepare screenshot output directory for {raw_out}: {exc}"
+            ) from exc
+        if os.path.islink(expanded_out):
+            raise IphoneBridgeError(f"Refusing symlinked screenshot output path: {expanded_out}")
+        raw_name = expanded_out.name
+        if not raw_name or raw_name in {".", ".."} or "/" in raw_name or "\\" in raw_name:
+            raise IphoneBridgeError(f"Invalid screenshot output filename: {raw_name!r}")
+        try:
+            resolved_parent = expanded_out.parent.resolve()
+            dir_fd = _open_dir_anchored(resolved_parent, create=True, resolve=False)
         except (OSError, RuntimeError) as exc:
             raise IphoneBridgeError(
                 f"Failed to prepare screenshot output directory for {raw_out}: {exc}"
             ) from exc
 
+        dest = resolved_parent / raw_name
         try:
-            return self._capture_screenshot_once(
-                udid,
-                dest,
-                resolved_display=resolved_display,
-                timeout=clean_timeout,
-            )
-        except SshError as exc:
-            if resolved_display is not None or not _is_multi_display_ambiguity_error(exc.message):
-                raise
-            fallback_display: str | None = None
             try:
-                displays = self.list_displays(udid)
-            except (SshError, IphoneBridgeError):
-                displays = []
-            cover = next((d for d in displays if d.role == "cover"), None)
-            if cover is None:
-                cover = next((d for d in displays if d.screen_type.lower() == "integrated"), None)
-            if cover is not None:
-                with contextlib.suppress(IphoneBridgeError):
-                    fallback_display = validate_display_selector(cover.screen_id)
-            if fallback_display is None:
-                fallback_display = _extract_display_from_ambiguity_error(exc.message)
-            if fallback_display is None:
-                raise
-            return self._capture_screenshot_once(
-                udid,
-                dest,
-                resolved_display=fallback_display,
-                timeout=clean_timeout,
-            )
+                dest_st = os.lstat(raw_name, dir_fd=dir_fd)
+            except FileNotFoundError:
+                dest_st = None
+            except OSError as exc:
+                raise IphoneBridgeError(
+                    f"Failed to inspect screenshot output path {dest}: {exc}"
+                ) from exc
+            if dest_st is not None:
+                if stat.S_ISLNK(dest_st.st_mode):
+                    raise IphoneBridgeError(f"Refusing symlinked screenshot output path: {dest}")
+                if stat.S_ISDIR(dest_st.st_mode):
+                    raise IphoneBridgeError(
+                        f"Screenshot output path must be a file path, not a directory: {dest}"
+                    )
+                if not stat.S_ISREG(dest_st.st_mode):
+                    raise IphoneBridgeError(
+                        f"Screenshot output path must be a regular file: {dest}"
+                    )
+
+            try:
+                return self._capture_screenshot_once(
+                    udid,
+                    resolved_parent,
+                    raw_name,
+                    dir_fd=dir_fd,
+                    resolved_display=resolved_display,
+                    timeout=clean_timeout,
+                )
+            except SshError as exc:
+                if resolved_display is not None or not _is_multi_display_ambiguity_error(
+                    exc.message
+                ):
+                    raise
+                fallback_display: str | None = None
+                try:
+                    displays = self.list_displays(udid)
+                except (SshError, IphoneBridgeError):
+                    displays = []
+                cover = next((d for d in displays if d.role == "cover"), None)
+                if cover is None:
+                    cover = next(
+                        (d for d in displays if d.screen_type.lower() == "integrated"), None
+                    )
+                if cover is not None:
+                    with contextlib.suppress(IphoneBridgeError):
+                        fallback_display = validate_display_selector(cover.screen_id)
+                if fallback_display is None:
+                    fallback_display = _extract_display_from_ambiguity_error(exc.message)
+                if fallback_display is None:
+                    raise
+                return self._capture_screenshot_once(
+                    udid,
+                    resolved_parent,
+                    raw_name,
+                    dir_fd=dir_fd,
+                    resolved_display=fallback_display,
+                    timeout=clean_timeout,
+                )
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(dir_fd)
 
     def screenshot_all(
         self,
@@ -2970,11 +3258,11 @@ class IphoneBridge:
     ) -> list[tuple[SimulatorDisplay, Path]]:
         """Capture every Integrated display to `<stem>-<role_or_id><suffix>` with rollback.
 
-        All displays are captured and RFC 2083 PNG-validated into sibling staging files before
-        any destination is modified. Prior destination files are preserved in sibling backups
-        during commit and restored (while newly created files are unlinked) if any later
-        replacement fails; concurrent readers inspecting the directory mid-commit may briefly
-        observe intermediate files.
+        All staging, validation, backup, publication, rollback, and cleanup operations stay
+        anchored to an open directory file descriptor opened via no-follow traversal. Existing
+        regular files are preserved without moving destinations out of the way, and each
+        publication rename is recorded beforehand so interruption or failure restores prior
+        destinations (or unlinks newly created ones) cleanly.
         """
         clean_timeout = _validate_timeout_float(timeout, "timeout")
         raw_out = _validate_local_path_raw(
@@ -3018,8 +3306,8 @@ class IphoneBridge:
                 hint="Verify the simulator is booted and exposes at least one Integrated screen.",
             )
 
-        plan: list[tuple[SimulatorDisplay, Path, str]] = []
-        seen_paths: set[Path] = set()
+        plan: list[tuple[SimulatorDisplay, str, Path, str]] = []
+        seen_names: set[str] = set()
         for disp in integrated:
             tag = validate_display_selector(disp.role or disp.screen_id)
             screen_selector = validate_display_selector(disp.screen_id)
@@ -3029,78 +3317,103 @@ class IphoneBridge:
                     f"Derived screenshot filename exceeds 255 bytes for display "
                     f"{disp.screen_id!r}: {derived_name!r}"
                 )
-            candidate = base_dest.parent / derived_name
-            if candidate.parent != base_dest.parent or candidate.name != derived_name:
+            candidate = resolved_parent / derived_name
+            if candidate.parent != resolved_parent or candidate.name != derived_name:
                 raise IphoneBridgeError(
                     f"Unsafe derived screenshot path for display {disp.screen_id!r}: {candidate}"
                 )
-            if os.path.islink(candidate):
-                raise IphoneBridgeError(
-                    f"Refusing to overwrite symlink screenshot target: {candidate}"
-                )
-            if candidate.is_dir():
-                raise IphoneBridgeError(
-                    f"Derived screenshot target must be a file path, not a directory: {candidate}"
-                )
-            if candidate in seen_paths:
+            if derived_name in seen_names:
                 raise IphoneBridgeError(
                     f"Derived screenshot path collision for display {disp.screen_id!r}: {candidate}"
                 )
-            seen_paths.add(candidate)
-            plan.append((disp, candidate, screen_selector))
+            seen_names.add(derived_name)
+            plan.append((disp, derived_name, candidate, screen_selector))
 
         try:
-            base_dest.parent.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
+            dir_fd = _open_dir_anchored(resolved_parent, create=True, resolve=False)
+        except (OSError, RuntimeError) as exc:
             raise IphoneBridgeError(
                 f"Failed to prepare screenshot output directory for {raw_out}: {exc}"
             ) from exc
 
-        staged: list[tuple[SimulatorDisplay, Path, Path]] = []
+        staged: list[tuple[SimulatorDisplay, str, str, Path]] = []
+        created_backups: list[str] = []
+        preserved_backup_names: set[str] = set()
         try:
-            for disp, out_path, screen_selector in plan:
-                tmp_path = self._capture_screenshot_to_temp(
+            try:
+                base_st = os.lstat(raw_name, dir_fd=dir_fd)
+            except FileNotFoundError:
+                base_st = None
+            except OSError as exc:
+                raise IphoneBridgeError(
+                    f"Failed to inspect screenshot output path {base_dest}: {exc}"
+                ) from exc
+            if base_st is not None:
+                if stat.S_ISLNK(base_st.st_mode):
+                    raise IphoneBridgeError(
+                        f"Refusing symlinked screenshot output path: {base_dest}"
+                    )
+                if stat.S_ISDIR(base_st.st_mode):
+                    raise IphoneBridgeError(
+                        f"Screenshot output path must be a file path, not a directory: {base_dest}"
+                    )
+
+            for _disp, out_name, out_path, _screen_selector in plan:
+                try:
+                    target_st = os.lstat(out_name, dir_fd=dir_fd)
+                except FileNotFoundError:
+                    target_st = None
+                except OSError as exc:
+                    raise IphoneBridgeError(
+                        f"Failed to inspect screenshot target {out_path}: {exc}"
+                    ) from exc
+                if target_st is not None:
+                    if stat.S_ISLNK(target_st.st_mode):
+                        raise IphoneBridgeError(
+                            f"Refusing to overwrite symlink screenshot target: {out_path}"
+                        )
+                    if stat.S_ISDIR(target_st.st_mode):
+                        raise IphoneBridgeError(
+                            f"Derived screenshot target must be a file path, not a directory: "
+                            f"{out_path}"
+                        )
+                    if not stat.S_ISREG(target_st.st_mode):
+                        raise IphoneBridgeError(
+                            f"Derived screenshot target must be a regular file: {out_path}"
+                        )
+
+            for disp, out_name, out_path, screen_selector in plan:
+                tmp_name = self._capture_screenshot_to_temp(
                     udid,
-                    base_dest.parent,
+                    resolved_parent,
+                    dir_fd=dir_fd,
                     resolved_display=screen_selector,
                     timeout=clean_timeout,
                 )
-                staged.append((disp, tmp_path, out_path))
-
-            for _disp, _tmp_path, out_path in staged:
-                if os.path.islink(out_path):
-                    raise IphoneBridgeError(
-                        f"Refusing to overwrite symlink screenshot target: {out_path}"
-                    )
-                if out_path.is_dir():
-                    raise IphoneBridgeError(
-                        f"Derived screenshot target must be a file path, not a directory: "
-                        f"{out_path}"
-                    )
+                staged.append((disp, tmp_name, out_name, out_path))
 
             captured: list[tuple[SimulatorDisplay, Path]] = []
-            committed: list[tuple[Path, Path | None]] = []
-            backups_to_delete: list[Path] = []
+            # Each entry: [out_name, out_path, backup_name, tmp_id, confirmed]
+            commit_log: list[list[Any]] = []
             try:
-                for disp, tmp_path, out_path in staged:
-                    backup_path: Path | None = None
+                for disp, tmp_name, out_name, out_path in staged:
+                    backup_name: str | None = None
                     try:
-                        if os.path.islink(out_path):
-                            raise OSError(f"Refusing to overwrite symlink: {out_path}")
-                        if out_path.is_dir():
-                            raise OSError(f"Target is a directory: {out_path}")
-                        if os.path.lexists(out_path):
-                            candidate_bak = (
-                                base_dest.parent
-                                / f".simbox-bak-{os.getpid()}-{secrets.token_hex(6)}.tmp"
-                            )
-                            os.replace(out_path, candidate_bak)
-                            backup_path = candidate_bak
-                            committed.append((out_path, backup_path))
-                            backups_to_delete.append(backup_path)
-                        os.replace(tmp_path, out_path)
-                        if backup_path is None:
-                            committed.append((out_path, None))
+                        candidate_bak = f".simbox-bak-{os.getpid()}-{secrets.token_hex(6)}.tmp"
+                        if _backup_regular_file_in_dir(
+                            dir_fd, out_name, candidate_bak, created_backups
+                        ):
+                            backup_name = candidate_bak
+                        tmp_st = os.lstat(tmp_name, dir_fd=dir_fd)
+                        tmp_id = (tmp_st.st_dev, tmp_st.st_ino)
+                        commit_entry: list[Any] = [out_name, out_path, backup_name, tmp_id, False]
+                        # Fail closed: preserve backup until all commits succeed or rollback
+                        # proves this rename either did not take effect or was restored.
+                        if backup_name is not None:
+                            preserved_backup_names.add(backup_name)
+                        commit_log.append(commit_entry)
+                        os.replace(tmp_name, out_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                        commit_entry[4] = True
                     except OSError as exc:
                         raise IphoneBridgeError(
                             f"Failed to save screenshot to {out_path}: {exc}"
@@ -3108,21 +3421,51 @@ class IphoneBridge:
                     captured.append((disp, out_path))
             except BaseException as commit_exc:
                 preserved_backups: list[str] = []
-                for out_path, backup_path in reversed(committed):
-                    if backup_path is not None:
+                for out_name, out_path, backup_name, tmp_id, confirmed in reversed(commit_log):
+                    if confirmed:
+                        took_effect = True
+                    else:
                         try:
-                            os.replace(backup_path, out_path)
+                            cur_st = os.lstat(out_name, dir_fd=dir_fd)
+                        except FileNotFoundError:
+                            took_effect = False
+                        except OSError as stat_exc:
+                            logger.warning(
+                                "Failed to verify rollback state for %s: %s",
+                                out_path,
+                                stat_exc,
+                            )
+                            if backup_name is not None:
+                                preserved_backup_names.add(backup_name)
+                                preserved_backups.append(str(resolved_parent / backup_name))
+                            continue
+                        else:
+                            took_effect = (cur_st.st_dev, cur_st.st_ino) == tmp_id
+
+                    if not took_effect:
+                        if backup_name is not None:
+                            preserved_backup_names.discard(backup_name)
+                        continue
+
+                    if backup_name is not None:
+                        try:
+                            os.replace(backup_name, out_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
                         except OSError as restore_exc:
                             logger.warning(
                                 "Failed to restore screenshot backup %s -> %s: %s",
-                                backup_path,
+                                resolved_parent / backup_name,
                                 out_path,
                                 restore_exc,
                             )
-                            preserved_backups.append(str(backup_path))
+                            preserved_backup_names.add(backup_name)
+                            preserved_backups.append(str(resolved_parent / backup_name))
+                        else:
+                            preserved_backup_names.discard(backup_name)
                     else:
                         try:
-                            out_path.unlink(missing_ok=True)
+                            os.unlink(out_name, dir_fd=dir_fd)
+                        except FileNotFoundError:
+                            pass
                         except OSError as unlink_exc:
                             logger.warning(
                                 "Failed to roll back newly created screenshot %s: %s",
@@ -3135,21 +3478,35 @@ class IphoneBridge:
                         f"{', '.join(preserved_backups)})"
                     ) from commit_exc
                 raise
-
-            for backup_path in backups_to_delete:
-                try:
-                    backup_path.unlink(missing_ok=True)
-                except OSError as exc:
-                    logger.warning("Failed to remove screenshot backup %s: %s", backup_path, exc)
+            preserved_backup_names.clear()
             return captured
         finally:
-            for _disp, tmp_path, _out_path in staged:
+            for _disp, tmp_name, _out_name, _out_path in staged:
                 try:
-                    tmp_path.unlink(missing_ok=True)
+                    os.unlink(tmp_name, dir_fd=dir_fd)
+                except FileNotFoundError:
+                    pass
                 except OSError as exc:
                     logger.warning(
-                        "Failed to remove temporary local screenshot %s: %s", tmp_path, exc
+                        "Failed to remove temporary local screenshot %s: %s",
+                        resolved_parent / tmp_name,
+                        exc,
                     )
+            for bak_name in created_backups:
+                if bak_name in preserved_backup_names:
+                    continue
+                try:
+                    os.unlink(bak_name, dir_fd=dir_fd)
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    logger.warning(
+                        "Failed to remove screenshot backup %s: %s",
+                        resolved_parent / bak_name,
+                        exc,
+                    )
+            with contextlib.suppress(OSError):
+                os.close(dir_fd)
 
     def open_ui(self, target: str | None = None) -> str:
         """Open Xcode 27.2+ DeviceHub.app (falling back to Simulator.app) inside the macOS guest."""
