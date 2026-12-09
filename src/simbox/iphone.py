@@ -1375,17 +1375,7 @@ def _rollback_screenshot_commits(
     commit_exc: BaseException,
 ) -> None:
     """Roll back committed/in-flight screenshot renames while preserving concurrent writers."""
-    verified_dir: Path | None = None
-    verified_dir_checked = False
-
-    def _backup_loc(backup_name: str) -> str:
-        nonlocal verified_dir, verified_dir_checked
-        if not verified_dir_checked:
-            verified_dir = _resolve_verified_backup_dir(dir_fd, resolved_parent)
-            verified_dir_checked = True
-        return _format_preserved_backup_location(verified_dir, resolved_parent, backup_name)
-
-    preserved_backups: list[str] = []
+    preserved_backup_list: list[str] = []
     for out_name, out_path, backup_name, orig_id, tmp_id, confirmed in reversed(commit_log):
         try:
             cur_st = os.lstat(out_name, dir_fd=dir_fd)
@@ -1393,24 +1383,30 @@ def _rollback_screenshot_commits(
             # Missing output does not prove rename failed (another process may have moved our
             # newly published file away): preserve any backup.
             if backup_name is not None:
-                bak_loc = _backup_loc(backup_name)
                 logger.warning(
                     "Output %s missing during rollback; preserving backup %s",
                     out_path,
-                    bak_loc,
+                    backup_name,
                 )
                 preserved_backup_names.add(backup_name)
-                preserved_backups.append(bak_loc)
+                preserved_backup_list.append(backup_name)
             continue
         except OSError as stat_exc:
-            logger.warning(
-                "Failed to verify rollback state for %s: %s",
-                out_path,
-                stat_exc,
-            )
             if backup_name is not None:
+                logger.warning(
+                    "Failed to verify rollback state for %s (%s); preserving backup %s",
+                    out_path,
+                    stat_exc,
+                    backup_name,
+                )
                 preserved_backup_names.add(backup_name)
-                preserved_backups.append(_backup_loc(backup_name))
+                preserved_backup_list.append(backup_name)
+            else:
+                logger.warning(
+                    "Failed to verify rollback state for %s: %s",
+                    out_path,
+                    stat_exc,
+                )
             continue
 
         is_reg = stat.S_ISREG(cur_st.st_mode)
@@ -1425,15 +1421,14 @@ def _rollback_screenshot_commits(
                         dst_dir_fd=dir_fd,
                     )
                 except OSError as restore_exc:
-                    bak_loc = _backup_loc(backup_name)
                     logger.warning(
                         "Failed to restore screenshot backup %s -> %s: %s",
-                        bak_loc,
+                        backup_name,
                         out_path,
                         restore_exc,
                     )
                     preserved_backup_names.add(backup_name)
-                    preserved_backups.append(bak_loc)
+                    preserved_backup_list.append(backup_name)
                 else:
                     preserved_backup_names.discard(backup_name)
             else:
@@ -1455,20 +1450,29 @@ def _rollback_screenshot_commits(
             # Another writer replaced out_name (or target no longer matches our staged file or
             # original file): leave current file untouched and retain any original backup.
             if backup_name is not None:
-                bak_loc = _backup_loc(backup_name)
                 logger.warning(
                     "Output %s changed concurrently; leaving current file untouched and "
                     "preserving backup %s",
                     out_path,
-                    bak_loc,
+                    backup_name,
                 )
                 preserved_backup_names.add(backup_name)
-                preserved_backups.append(bak_loc)
-    if preserved_backups and isinstance(commit_exc, IphoneBridgeError):
-        raise IphoneBridgeError(
-            f"{commit_exc.message} (rollback preserved backup(s) at: "
-            f"{', '.join(preserved_backups)})"
-        ) from commit_exc
+                preserved_backup_list.append(backup_name)
+    if preserved_backup_list:
+        verified_dir = _resolve_verified_backup_dir(dir_fd, resolved_parent)
+        preserved_locs = [
+            _format_preserved_backup_location(verified_dir, resolved_parent, name)
+            for name in preserved_backup_list
+        ]
+        if isinstance(commit_exc, IphoneBridgeError):
+            raise IphoneBridgeError(
+                f"{commit_exc.message} (rollback preserved backup(s) at: "
+                f"{', '.join(preserved_locs)})"
+            ) from commit_exc
+        logger.warning(
+            "Rollback preserved screenshot backup(s) at: %s",
+            ", ".join(preserved_locs),
+        )
 
 
 def _verify_published_paths(

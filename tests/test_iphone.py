@@ -7523,10 +7523,18 @@ Port:
                 ext_tmp.write_bytes(b"COMBO-EXTERNAL-COVER")
                 real_replace(ext_tmp, combo_moved / "duo-cover.png")
 
+        real_readlink = os.readlink
+
+        def stub_combo_fd_readlink(path: str | os.PathLike[str]) -> str:
+            if os.fspath(path).startswith("/proc/self/fd/"):
+                return str(combo_moved)
+            return real_readlink(path)
+
         with (
             patch.object(combo_ssh, "run", return_value=_completed(self.SAMPLE_DUO_ENUMERATE)),
             patch.object(combo_ssh, "build_ssh_argv", side_effect=swap_combo_argv),
             patch("simbox.iphone.os.replace", side_effect=replace_then_ext_overwrite_cover),
+            patch("simbox.iphone.os.readlink", side_effect=stub_combo_fd_readlink),
             pytest.raises(
                 IphoneBridgeError, match="rollback preserved backup\\(s\\) at:"
             ) as combo_exc_info,
@@ -7537,14 +7545,19 @@ Port:
         combo_baks = list(combo_moved.glob(".simbox-bak-*"))
         assert len(combo_baks) == 1
         assert combo_baks[0].read_bytes() == b"COMBO-ORIG-COVER"
-        # Error reports verified moved path (or basename fallback), never stale combo_orig path.
+        # Error reports verified moved path (independent of procfs via stubbed readlink + real
+        # inode check), never stale combo_orig path.
         assert str(combo_orig / combo_baks[0].name) not in combo_exc_info.value.message
         assert str(combo_moved / combo_baks[0].name) in combo_exc_info.value.message
         assert list(combo_evil.iterdir()) == []
 
         # When /proc/self/fd lookup is unavailable for a moved directory, report basename +
         # moved-directory note rather than a stale path.
-        from simbox.iphone import _format_preserved_backup_location, _resolve_verified_backup_dir
+        from simbox.iphone import (
+            _format_preserved_backup_location,
+            _resolve_verified_backup_dir,
+            _rollback_screenshot_commits,
+        )
 
         moved_fd = _open_dir_anchored(combo_moved, create=False, resolve=False)
         try:
@@ -7557,6 +7570,63 @@ Port:
             assert str(combo_orig / ".bak-x.tmp") not in msg_fallback
         finally:
             os.close(moved_fd)
+
+        # If the directory moves mid-rollback between two preserved backups, final error
+        # resolution re-verifies dir_fd at error-construction time so BOTH backups report the
+        # final moved location (not a cached stale path).
+        mid_root = tmp_path / "mid_rollback_move"
+        mid_root.mkdir()
+        mid_orig = mid_root / "shots"
+        mid_orig.mkdir()
+        mid_moved = mid_root / "shots_relocated"
+        (mid_orig / ".bak-1.tmp").write_bytes(b"BAK-1")
+        (mid_orig / ".bak-2.tmp").write_bytes(b"BAK-2")
+        mid_fd = _open_dir_anchored(mid_orig, create=False, resolve=False)
+        try:
+            real_lstat = os.lstat
+            mid_calls = 0
+
+            def move_between_entries(
+                path: str | os.PathLike[str],
+                *,
+                dir_fd: int | None = None,
+            ) -> os.stat_result:
+                nonlocal mid_calls
+                mid_calls += 1
+                if mid_calls == 2 and mid_orig.exists():
+                    mid_orig.rename(mid_moved)
+                return real_lstat(path, dir_fd=dir_fd)
+
+            def stub_mid_readlink(path: str | os.PathLike[str]) -> str:
+                if os.fspath(path).startswith("/proc/self/fd/"):
+                    return str(mid_moved)
+                return real_readlink(path)
+
+            mid_preserved: set[str] = {".bak-1.tmp", ".bak-2.tmp"}
+            mid_commit_log = [
+                ("cover.png", mid_orig / "cover.png", ".bak-1.tmp", (1, 1), (1, 2), True),
+                ("inner.png", mid_orig / "inner.png", ".bak-2.tmp", (1, 3), (1, 4), True),
+            ]
+            with (
+                patch("simbox.iphone.os.lstat", side_effect=move_between_entries),
+                patch("simbox.iphone.os.readlink", side_effect=stub_mid_readlink),
+                pytest.raises(IphoneBridgeError) as mid_exc_info,
+            ):
+                _rollback_screenshot_commits(
+                    mid_fd,
+                    mid_orig,
+                    mid_commit_log,
+                    mid_preserved,
+                    IphoneBridgeError("publish failed"),
+                )
+            mid_msg = mid_exc_info.value.message
+            assert str(mid_moved / ".bak-1.tmp") in mid_msg
+            assert str(mid_moved / ".bak-2.tmp") in mid_msg
+            assert str(mid_orig / ".bak-1.tmp") not in mid_msg
+            assert str(mid_orig / ".bak-2.tmp") not in mid_msg
+            assert mid_preserved == {".bak-1.tmp", ".bak-2.tmp"}
+        finally:
+            os.close(mid_fd)
 
         # 23. read_regular_png_bytes_with_identity detects size/mtime/ctime drift during read,
         #     and _verify_staged_identity detects same-size in-place tamper even when os.utime
