@@ -949,17 +949,35 @@ def _register_iphone_parsers(
 
     iphone_list = iphone_sub.add_parser("list", help="List iOS Simulators on the guest.")
     iphone_list.add_argument("name", help="VM name.")
+    iphone_list.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="Guest simctl list timeout in seconds (default: 90).",
+    )
     _add_ssh_options(iphone_list)
     iphone_list.add_argument("--json", action="store_true", help="Output JSON.")
 
     iphone_boot = iphone_sub.add_parser("boot", help="Boot an iOS Simulator.")
     iphone_boot.add_argument("name", help="VM name.")
     iphone_boot.add_argument("device", help="Simulator UDID or exact device name.")
+    iphone_boot.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="Guest simctl boot timeout in seconds (default: 180).",
+    )
     _add_ssh_options(iphone_boot)
 
     iphone_shutdown = iphone_sub.add_parser("shutdown", help="Shut down an iOS Simulator.")
     iphone_shutdown.add_argument("name", help="VM name.")
     iphone_shutdown.add_argument("device", help="Simulator UDID, 'booted', or device name.")
+    iphone_shutdown.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="Guest simctl shutdown timeout in seconds (default: 60).",
+    )
     _add_ssh_options(iphone_shutdown)
 
     iphone_install = iphone_sub.add_parser(
@@ -969,6 +987,12 @@ def _register_iphone_parsers(
     iphone_install.add_argument("name", help="VM name.")
     iphone_install.add_argument("device", help="Simulator UDID, 'booted', or device name.")
     iphone_install.add_argument("app_path", help="Local path to simulator-built .app directory.")
+    iphone_install.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="Guest simctl install timeout in seconds (default: 300).",
+    )
     _add_ssh_options(iphone_install)
 
     iphone_launch = iphone_sub.add_parser("launch", help="Launch an installed app by bundle ID.")
@@ -987,6 +1011,12 @@ def _register_iphone_parsers(
     iphone_open_url.add_argument("name", help="VM name.")
     iphone_open_url.add_argument("device", help="Simulator UDID, 'booted', or device name.")
     iphone_open_url.add_argument("url", help="URL or custom scheme deep link.")
+    iphone_open_url.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="Guest simctl openurl timeout in seconds (default: 60).",
+    )
     _add_ssh_options(iphone_open_url)
 
     iphone_screenshot = iphone_sub.add_parser(
@@ -1008,7 +1038,7 @@ def _register_iphone_parsers(
         "--timeout",
         type=float,
         default=60.0,
-        help="Screenshot timeout in seconds (default: 60).",
+        help="Screenshot timeout in seconds per guest command (default: 60).",
     )
     _add_ssh_options(iphone_screenshot)
     iphone_screenshot.add_argument("--json", action="store_true", help="Output JSON.")
@@ -1019,6 +1049,12 @@ def _register_iphone_parsers(
     )
     iphone_displays.add_argument("name", help="VM name.")
     iphone_displays.add_argument("device", help="Simulator UDID, 'booted', or device name.")
+    iphone_displays.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="Guest simctl display enumeration timeout in seconds (default: 60).",
+    )
     _add_ssh_options(iphone_displays)
     iphone_displays.add_argument("--json", action="store_true", help="Output JSON.")
 
@@ -1045,6 +1081,12 @@ def _register_iphone_parsers(
         default=None,
         help="Power state for --display (on or off).",
     )
+    iphone_display.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="Guest simctl display command timeout in seconds per step (default: 60).",
+    )
     _add_ssh_options(iphone_display)
     iphone_display.add_argument("--json", action="store_true", help="Output JSON.")
 
@@ -1058,6 +1100,12 @@ def _register_iphone_parsers(
         nargs="?",
         default=None,
         help="Optional simulator UDID, 'booted', or device name to focus.",
+    )
+    iphone_open_ui.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="Guest UI launch timeout in seconds (default: 30).",
     )
     _add_ssh_options(iphone_open_ui)
     iphone_open_ui.add_argument("--json", action="store_true", help="Output JSON.")
@@ -1569,7 +1617,11 @@ def _handle_iphone_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
         return 0
 
     if args.iphone_cmd == "list":
-        devices = bridge.list_devices()
+        devices = (
+            bridge.list_devices(timeout=args.timeout)
+            if args.timeout is not None
+            else bridge.list_devices()
+        )
         if args.json:
             _print_json([dev.to_dict() for dev in devices])
         else:
@@ -1577,15 +1629,25 @@ def _handle_iphone_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
         return 0
 
     if args.iphone_cmd == "boot":
-        _print_output(bridge.boot(args.device))
+        if args.timeout is not None:
+            _print_output(bridge.boot(args.device, timeout=args.timeout))
+        else:
+            _print_output(bridge.boot(args.device))
         return 0
 
     if args.iphone_cmd == "shutdown":
-        _print_output(bridge.shutdown(args.device))
+        if args.timeout is not None:
+            _print_output(bridge.shutdown(args.device, timeout=args.timeout))
+        else:
+            _print_output(bridge.shutdown(args.device))
         return 0
 
     if args.iphone_cmd == "install":
-        _print_output(bridge.install_app(args.device, _require_cli_path(args.app_path, "app_path")))
+        app_path = _require_cli_path(args.app_path, "app_path")
+        if args.timeout is not None:
+            _print_output(bridge.install_app(args.device, app_path, timeout=args.timeout))
+        else:
+            _print_output(bridge.install_app(args.device, app_path))
         return 0
 
     if args.iphone_cmd == "launch":
@@ -1596,7 +1658,10 @@ def _handle_iphone_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
         return 0
 
     if args.iphone_cmd == "open-url":
-        _print_output(bridge.open_url(args.device, args.url))
+        if args.timeout is not None:
+            _print_output(bridge.open_url(args.device, args.url, timeout=args.timeout))
+        else:
+            _print_output(bridge.open_url(args.device, args.url))
         return 0
 
     if args.iphone_cmd == "screenshot":
@@ -1635,7 +1700,11 @@ def _handle_iphone_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
         return 0
 
     if args.iphone_cmd == "displays":
-        displays = bridge.list_displays(args.device)
+        displays = (
+            bridge.list_displays(args.device, timeout=args.timeout)
+            if args.timeout is not None
+            else bridge.list_displays(args.device)
+        )
         if args.json:
             _print_json([disp.to_dict() for disp in displays])
         else:
@@ -1654,7 +1723,11 @@ def _handle_iphone_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
                 ),
             )
         if has_posture:
-            msg = bridge.set_posture(args.device, args.posture)
+            msg = (
+                bridge.set_posture(args.device, args.posture, timeout=args.timeout)
+                if args.timeout is not None
+                else bridge.set_posture(args.device, args.posture)
+            )
             if args.json:
                 _print_json({"ok": True, "posture": args.posture, "message": msg})
             else:
@@ -1667,7 +1740,11 @@ def _handle_iphone_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
                 hint="Example: simbox iphone display ios27 booted --posture unfolded",
             )
         power_on = args.power == "on"
-        msg = bridge.set_display_power(args.device, args.display, power_on)
+        msg = (
+            bridge.set_display_power(args.device, args.display, power_on, timeout=args.timeout)
+            if args.timeout is not None
+            else bridge.set_display_power(args.device, args.display, power_on)
+        )
         if args.json:
             _print_json(
                 {
@@ -1682,7 +1759,11 @@ def _handle_iphone_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
         return 0
 
     if args.iphone_cmd == "open-ui":
-        msg = bridge.open_ui(args.device)
+        msg = (
+            bridge.open_ui(args.device, timeout=args.timeout)
+            if args.timeout is not None
+            else bridge.open_ui(args.device)
+        )
         if args.json:
             _print_json({"ok": True, "message": msg})
         else:

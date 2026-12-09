@@ -1622,3 +1622,109 @@ class TestWave4LazyCliAndIphoneDuoCommands:
             assert main(["iphone", "smoke-test", "macos27", "--display", "inner", "--json"]) == 0
             capsys.readouterr()
             assert m_smoke.call_args.kwargs["display"] == "inner"
+
+    def test_wave5_iphone_timeout_flags(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from simbox.iphone import IphoneBridge, SimulatorDisplay
+
+        app_dir = tmp_path / "Demo.app"
+        app_dir.mkdir()
+        displays = [
+            SimulatorDisplay(
+                screen_id="1",
+                name="LCD",
+                device_name="primary",
+                screen_type="Integrated",
+                width=1398,
+                height=2034,
+                scale=3,
+                colorspace="DCI-P3",
+                unique_id="768F4CAA-6A88-4016-9D58-0E175AAFB4BE",
+                role="cover",
+            )
+        ]
+        with (
+            patch.object(IphoneBridge, "list_devices", return_value=[]) as m_list,
+            patch.object(IphoneBridge, "boot", return_value="Booted") as m_boot,
+            patch.object(IphoneBridge, "shutdown", return_value="Shut down") as m_shut,
+            patch.object(IphoneBridge, "install_app", return_value="Installed") as m_inst,
+            patch.object(IphoneBridge, "open_url", return_value="Opened") as m_url,
+            patch.object(IphoneBridge, "list_displays", return_value=displays) as m_disp,
+            patch.object(IphoneBridge, "set_posture", return_value="Set posture") as m_post,
+            patch.object(IphoneBridge, "set_display_power", return_value="Set power") as m_pow,
+            patch.object(IphoneBridge, "open_ui", return_value="Opened UI") as m_ui,
+        ):
+            assert main(["iphone", "list", "macos27", "--timeout", "150"]) == 0
+            m_list.assert_called_once_with(timeout=150.0)
+
+            assert main(["iphone", "boot", "macos27", "booted", "--timeout", "240"]) == 0
+            m_boot.assert_called_once_with("booted", timeout=240.0)
+
+            assert main(["iphone", "shutdown", "macos27", "booted", "--timeout", "90"]) == 0
+            m_shut.assert_called_once_with("booted", timeout=90.0)
+
+            assert (
+                main(["iphone", "install", "macos27", "booted", str(app_dir), "--timeout", "480"])
+                == 0
+            )
+            m_inst.assert_called_once_with("booted", app_dir, timeout=480.0)
+
+            assert (
+                main(
+                    [
+                        "iphone",
+                        "open-url",
+                        "macos27",
+                        "booted",
+                        "x10x-dev://pulse",
+                        "--timeout",
+                        "90",
+                    ]
+                )
+                == 0
+            )
+            m_url.assert_called_once_with("booted", "x10x-dev://pulse", timeout=90.0)
+
+            assert main(["iphone", "displays", "macos27", "booted", "--timeout", "120"]) == 0
+            m_disp.assert_called_once_with("booted", timeout=120.0)
+
+            assert (
+                main(
+                    [
+                        "iphone",
+                        "display",
+                        "macos27",
+                        "booted",
+                        "--posture",
+                        "folded",
+                        "--timeout",
+                        "120",
+                    ]
+                )
+                == 0
+            )
+            m_post.assert_called_once_with("booted", "folded", timeout=120.0)
+
+            assert (
+                main(
+                    [
+                        "iphone",
+                        "display",
+                        "macos27",
+                        "booted",
+                        "--display",
+                        "cover",
+                        "--power",
+                        "on",
+                        "--timeout",
+                        "120",
+                    ]
+                )
+                == 0
+            )
+            m_pow.assert_called_once_with("booted", "cover", True, timeout=120.0)
+
+            assert main(["iphone", "open-ui", "macos27", "booted", "--timeout", "75"]) == 0
+            m_ui.assert_called_once_with("booted", timeout=75.0)
+            capsys.readouterr()
