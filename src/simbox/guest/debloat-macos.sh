@@ -507,22 +507,29 @@ ensure_ui_state_dir() {
     return 1
   fi
   if [[ ! -d "$STATE_DIR" ]]; then
-    case "$STATE_DIR" in
-      ..|*/..)
+    case "/$STATE_DIR/" in
+      */../*)
         SKIPPED+=("${label} (refusing to create ${STATE_DIR})")
         return 1
         ;;
     esac
     local state_parent=""
-    if ! state_parent="$(dirname -- "$STATE_DIR" </dev/null 2>/dev/null)" || [[ -z "$state_parent" ]]; then
-      SKIPPED+=("${label} (failed to create ${STATE_DIR})")
-      return 1
+    if [[ "$STATE_DIR" == */* ]]; then
+      state_parent="${STATE_DIR%/*}"
+      while [[ "$state_parent" == */ && "$state_parent" != "/" ]]; do
+        state_parent="${state_parent%/}"
+      done
+      if [[ -z "$state_parent" ]]; then
+        state_parent="/"
+      fi
+    else
+      state_parent="."
     fi
     if ! mkdir -p -- "$state_parent" </dev/null >/dev/null 2>&1; then
       SKIPPED+=("${label} (failed to create ${STATE_DIR})")
       return 1
     fi
-    if ! mkdir -m 700 -- "$STATE_DIR" </dev/null >/dev/null 2>&1; then
+    if ! ( umask 077 && mkdir -- "$STATE_DIR" ) </dev/null >/dev/null 2>&1; then
       if [[ -L "$STATE_DIR" || ! -d "$STATE_DIR" ]]; then
         SKIPPED+=("${label} (failed to create ${STATE_DIR})")
         return 1

@@ -5514,33 +5514,54 @@ class TestCompoundProbeFastXcodeAndDebloat:
             sshd_lock.rmdir()
             (bin_dir / "mkdir").unlink()
 
-            # 5. Nested absent STATE_DIR is created with mode 0700 via mkdir -m 700 (not chmod)
-            #    even under umask 022 when chmod fails.
+            # 5. Nested absent STATE_DIR is created with mode 0700 via umask 077 + plain mkdir
+            #    (not chmod / mkdir -m) even under restrictive umask 0400 or umask 022.
             chmod_stub = bin_dir / "chmod"
             chmod_stub.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
             chmod_stub.chmod(0o755)
             try:
-                nested_state_dir = tmp_path / "r4_nested_parent" / "simbox_state"
-                env_nested = _controlled_bash_env(bin_dir)
-                env_nested["SIMBOX_SSHD_ETC_DIR"] = str(tmp_path / "missing_etc_ssh")
-                env_nested["SIMBOX_GUEST_STATE_DIR"] = str(nested_state_dir)
-                proc_nested = subprocess.run(
-                    _bash_compat32_argv("-s", "--", "--restore-ui", "--no-sim-tune"),
-                    input=f"umask 022\n{script_text}",
-                    capture_output=True,
-                    text=True,
-                    env=env_nested,
-                    timeout=15,
-                    check=False,
-                )
+                (tmp_path / "r4_nested_0400").mkdir()
+                for test_umask, subdir in (("022", "r4_nested_022"), ("0400", "r4_nested_0400")):
+                    nested_state_dir = tmp_path / subdir / "simbox_state"
+                    env_nested = _controlled_bash_env(bin_dir)
+                    env_nested["SIMBOX_SSHD_ETC_DIR"] = str(tmp_path / "missing_etc_ssh")
+                    env_nested["SIMBOX_GUEST_STATE_DIR"] = str(nested_state_dir)
+                    proc_nested = subprocess.run(
+                        _bash_compat32_argv("-s", "--", "--restore-ui", "--no-sim-tune"),
+                        input=f"umask {test_umask}\n{script_text}",
+                        capture_output=True,
+                        text=True,
+                        env=env_nested,
+                        timeout=15,
+                        check=False,
+                    )
+                    assert proc_nested.returncode == 0, proc_nested.stderr
+                    assert nested_state_dir.is_dir()
+                    assert (nested_state_dir.stat().st_mode & 0o777) == 0o700
             finally:
                 chmod_stub.unlink(missing_ok=True)
-            assert proc_nested.returncode == 0, proc_nested.stderr
-            assert nested_state_dir.is_dir()
-            assert (nested_state_dir.stat().st_mode & 0o777) == 0o700
 
             # 5b. Trailing "/." is normalized (so new dirs still get 0700 and symlinks are caught),
-            #     and nonexistent trailing "/.." is rejected without creating spurious subdirs.
+            #     parent names ending in a newline are preserved, and nonexistent paths with
+            #     interior or trailing ".." are rejected without creating spurious subdirs.
+            nl_parent = tmp_path / "r4_nl_parent\n"
+            nl_state_dir = nl_parent / "simbox_state"
+            env_nl = _controlled_bash_env(bin_dir)
+            env_nl["SIMBOX_SSHD_ETC_DIR"] = str(tmp_path / "missing_etc_ssh")
+            env_nl["SIMBOX_GUEST_STATE_DIR"] = str(nl_state_dir)
+            proc_nl = subprocess.run(
+                _bash_compat32_argv("-s", "--", "--restore-ui", "--no-sim-tune"),
+                input=f"umask 022\n{script_text}",
+                capture_output=True,
+                text=True,
+                env=env_nl,
+                timeout=15,
+                check=False,
+            )
+            assert proc_nl.returncode == 0, proc_nl.stderr
+            assert nl_state_dir.is_dir()
+            assert (nl_state_dir.stat().st_mode & 0o777) == 0o700
+
             dot_state_dir = tmp_path / "r4_trailing_dot_0700"
             env_dot = _controlled_bash_env(bin_dir)
             env_dot["SIMBOX_SSHD_ETC_DIR"] = str(tmp_path / "missing_etc_ssh")
@@ -5577,22 +5598,25 @@ class TestCompoundProbeFastXcodeAndDebloat:
             assert proc_sym_dot.returncode == 0, proc_sym_dot.stderr
             assert "is a symlink or non-directory" in proc_sym_dot.stdout
 
-            dotdot_root = tmp_path / "r4_absent_dotdot"
-            env_dotdot = _controlled_bash_env(bin_dir)
-            env_dotdot["SIMBOX_SSHD_ETC_DIR"] = str(tmp_path / "missing_etc_ssh")
-            env_dotdot["SIMBOX_GUEST_STATE_DIR"] = f"{dotdot_root}/sub/.."
-            proc_dotdot = subprocess.run(
-                _bash_compat32_argv("-s", "--", "--restore-ui", "--no-sim-tune"),
-                input=script_text,
-                capture_output=True,
-                text=True,
-                env=env_dotdot,
-                timeout=15,
-                check=False,
-            )
-            assert proc_dotdot.returncode == 0, proc_dotdot.stderr
-            assert "refusing to create" in proc_dotdot.stdout
-            assert not dotdot_root.exists()
+            for bad_dotdot_root, suffix in (
+                (tmp_path / "r4_absent_dotdot", "sub/.."),
+                (tmp_path / "r4_interior_dotdot", "state/../state"),
+            ):
+                env_dotdot = _controlled_bash_env(bin_dir)
+                env_dotdot["SIMBOX_SSHD_ETC_DIR"] = str(tmp_path / "missing_etc_ssh")
+                env_dotdot["SIMBOX_GUEST_STATE_DIR"] = f"{bad_dotdot_root}/{suffix}"
+                proc_dotdot = subprocess.run(
+                    _bash_compat32_argv("-s", "--", "--restore-ui", "--no-sim-tune"),
+                    input=script_text,
+                    capture_output=True,
+                    text=True,
+                    env=env_dotdot,
+                    timeout=15,
+                    check=False,
+                )
+                assert proc_dotdot.returncode == 0, proc_dotdot.stderr
+                assert "refusing to create" in proc_dotdot.stdout
+                assert not bad_dotdot_root.exists()
 
             # 6. Auto simulator discovery skips watchOS-only booted devices, while explicit
             #    --sim-udid still targets the requested UDID.
