@@ -2720,3 +2720,73 @@ class TestWave4JemallocAndExtraEnvAndLegacyHda:
         steps_arm = {s.name: s for s in rep_arm.steps}
         assert steps_arm["legacy_hda"].status == "skipped"
         assert "only applies to q35-x86_64" in steps_arm["legacy_hda"].detail
+
+    def test_wave5_guest_summary_and_running_arm64_skip_messages(self, tmp_path: Path) -> None:
+        from simbox.optimize import _parse_guest_optimize_summary, _summarize_guest_optimize_output
+
+        full_out = (
+            "Applied noise before summary\n"
+            "=== simbox macOS debloat summary ===\n"
+            "Applied (8):\n"
+            "  + spotlight:off\n"
+            "  + siri:off\n"
+            "  + timemachine:off\n"
+            "  + ui:dock-no-delay\n"
+            "  + screensaver:off\n"
+            "  + power:sleep-off\n"
+            "  + macos:disable:com.apple.audiomxd\n"
+            "  + sshd:multiplexing\n"
+            "Skipped/Warnings (1):\n"
+            "  - sim:cache-prune (xcrun timed out)\n"
+        )
+        summary = _summarize_guest_optimize_output(full_out)
+        assert summary.startswith("Applied 8 optimization(s): spotlight:off, siri:off")
+        assert "(+2 more)" in summary
+        assert "(1 skipped/warning(s))" in summary
+        assert not summary.endswith(":")
+
+        zero_with_skips = (
+            "=== simbox macOS debloat summary ===\n"
+            "Applied (0):\n"
+            "Skipped/Warnings (2):\n"
+            "  - sudo unavailable\n"
+            "  - defaults unavailable\n"
+        )
+        zero_status, zero_detail = _parse_guest_optimize_summary(zero_with_skips)
+        assert zero_status == "skipped"
+        assert zero_detail == "Applied 0 optimizations (2 skipped/warning(s))"
+        assert "already tuned" not in zero_detail
+
+        zero_clean_status, zero_clean_detail = _parse_guest_optimize_summary(
+            "=== simbox macOS debloat summary ===\nApplied (0):\nSkipped/Warnings (0):\n"
+        )
+        assert zero_clean_status == "applied"
+        assert zero_clean_detail == "Applied 0 optimizations"
+
+        # Running vmapple-arm64 VM reports x86_64-only steps as profile-inapplicable,
+        # and does not instruct stopping the VM for legacy HDA / CPUID tuning.
+        paths = SimboxPaths(home=tmp_path / "home")
+        mgr = VmManager(paths)
+        arm_dir = tmp_path / "vms" / "macos27"
+        arm_dir.mkdir(parents=True)
+        (arm_dir / "disk.img").write_bytes(b"\x00" * 4096)
+        (arm_dir / "vm.toml").write_text(
+            'name = "macos27"\nprofile = "vmapple-arm64"\ncpus = 4\ndisk = "disk.img"\n',
+            encoding="utf-8",
+        )
+        mounts = tmp_path / "mounts"
+        mounts.write_text(f"/dev/sda1 {tmp_path} ext4 rw 0 0\n", encoding="utf-8")
+        with (
+            patch.object(mgr, "vm_dir", return_value=arm_dir),
+            patch("simbox.optimize.resolve_live_vm_pid", return_value=12345),
+        ):
+            rep_running_arm = optimize_vm(
+                mgr, "macos27", pin=False, mounts_path=mounts, proc_root=tmp_path / "p"
+            )
+        steps = {s.name: s for s in rep_running_arm.steps}
+        assert "do not apply to profile" in steps["cpuid_flags"].detail
+        assert "only applies to q35-x86_64" in steps["legacy_hda"].detail
+        joined_notes = "\n".join(rep_running_arm.notes)
+        assert "legacy HDA" not in joined_notes
+        assert "CPUID" not in joined_notes
+        assert "jemalloc" in joined_notes

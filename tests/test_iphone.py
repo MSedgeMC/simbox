@@ -609,12 +609,14 @@ class TestIphoneBridge:
         bridge.shutdown("booted")
 
         cmds = [call.args[0] for call in ssh.run.call_args_list]
-        assert cmds[1] == f"xcrun simctl boot {SAMPLE_UDID}"
+        assert f"xcrun simctl boot {SAMPLE_UDID}" in cmds[1]
+        assert "exit 124" in cmds[1]
         assert f"xcrun simctl launch {SAMPLE_UDID} com.x10x.app --env staging" in cmds[2]
         assert "exit 124" in cmds[2]
         assert "xcrun simctl openurl booted exp://127.0.0.1:8081" in cmds[3]
         assert "exit 124" in cmds[3]
-        assert cmds[4] == "xcrun simctl shutdown booted"
+        assert "xcrun simctl shutdown booted" in cmds[4]
+        assert "exit 124" in cmds[4]
 
     def test_install_app_rejects_ipa_and_nul_and_uploads_validated_tar_preserving_symlinks(
         self, tmp_path: Path
@@ -694,15 +696,20 @@ class TestIphoneBridge:
         assert bin_link.linkname == "Versions/Current/Core"
 
         cmd = captured_cmd[0]
-        assert "mkdir -p -- /tmp/simbox-app-" in cmd
-        assert "chmod -- 700 /tmp/simbox-app-" in cmd
-        assert "trap 'chmod -R -- u+w /tmp/simbox-app-" in cmd
-        assert "trap 'exit 129' HUP" in cmd
-        assert "trap 'exit 130' INT" in cmd
-        assert "trap 'exit 143' TERM" in cmd
-        assert "tar -xf - -C /tmp/simbox-app-" in cmd
-        assert f"xcrun simctl install {SAMPLE_UDID} /tmp/simbox-app-" in cmd
-        assert "/app.app" in cmd
+        argv = shlex.split(cmd)
+        assert argv[:2] == ["bash", "-c"]
+        assert len(argv) == 3
+        script = argv[2]
+        assert "SECONDS=0;" in script
+        assert "mkdir -p -- /tmp/simbox-app-" in script
+        assert "chmod -- 700 /tmp/simbox-app-" in script
+        assert "trap 'chmod -R -- u+w /tmp/simbox-app-" in script
+        assert "trap 'exit 129' HUP" in script
+        assert "trap 'exit 130' INT" in script
+        assert "trap 'exit 143' TERM" in script
+        assert "tar -xf - -C /tmp/simbox-app-" in script
+        assert f"xcrun simctl install {SAMPLE_UDID} /tmp/simbox-app-" in script
+        assert "/app.app" in script
 
     def test_validate_app_bundle_tree_rejects_escaping_symlinks_and_special_files(
         self, tmp_path: Path
@@ -6094,8 +6101,8 @@ Connected Ports:
         assert ui_cmd.index("$XDP/../Applications/DeviceHub.app") < ui_cmd.index(
             "/Applications/Xcode.app/Contents/Applications/DeviceHub.app"
         )
-        assert ui_cmd.index("$XDP/../Applications/Simulator.app") < ui_cmd.index(
-            "/Applications/Xcode.app/Contents/Applications/Simulator.app"
+        assert ui_cmd.index("$XDP/Applications/Simulator.app") < ui_cmd.index(
+            "/Applications/Xcode.app/Contents/Developer/Applications/Simulator.app"
         )
         assert "launchctl asuser" in ui_cmd
         assert f"-CurrentDeviceUDID {SAMPLE_UDID}" in ui_cmd
@@ -6114,6 +6121,10 @@ Connected Ports:
         (ui_bin / "xcode-select").chmod(0o755)
         (ui_bin / "open").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
         (ui_bin / "open").chmod(0o755)
+        (ui_bin / "stat").write_text("#!/bin/sh\nprintf 'simbox\\n'\n", encoding="utf-8")
+        (ui_bin / "stat").chmod(0o755)
+        (ui_bin / "sudo").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        (ui_bin / "sudo").chmod(0o755)
         (ui_bin / "launchctl").write_text("#!/bin/sh\nexit 42\n", encoding="utf-8")
         (ui_bin / "launchctl").chmod(0o755)
         ui_fail_proc = subprocess.run(
@@ -7779,3 +7790,363 @@ Port:
             mock_rmdir.assert_not_called()
         finally:
             os.close(foreign_fd)
+
+    def test_wave5_open_ui_custom_xcode_console_guard_and_timeout_propagation(
+        self, tmp_path: Path
+    ) -> None:
+        ssh = MagicMock(spec=GuestSshClient)
+        bridge = IphoneBridge(ssh)
+        valid_png = _minimal_valid_png()
+
+        # 1. open_ui finds Simulator.app under custom Xcode $XDP/Applications/Simulator.app
+        #    (e.g. /Applications/Xcode-26.6.0.app/Contents/Developer/Applications/Simulator.app),
+        #    probing all $XDP-relative candidates before hardcoded /Applications/Xcode.app paths.
+        ssh.run.return_value = _completed("Opened Simulator.app\n")
+        bridge.open_ui(SAMPLE_UDID, timeout=45.0)
+        ui_cmd = ssh.run.call_args.args[0]
+        assert ssh.run.call_args.kwargs["timeout"] == pytest.approx(55.0)
+        assert ui_cmd.index("$XDP/Applications/Simulator.app") < ui_cmd.index(
+            "/Applications/Xcode.app/Contents/Applications/DeviceHub.app"
+        )
+
+        # Default open_ui / screenshot preserve _SIMCTL_LIST_TIMEOUT (90s) floor for name lookup.
+        devices_json_90 = json.dumps(
+            {
+                "devices": {
+                    "com.apple.CoreSimulator.SimRuntime.iOS-27-2": [
+                        {
+                            "udid": SAMPLE_UDID,
+                            "name": "iPhone Duo",
+                            "state": "Booted",
+                            "isAvailable": True,
+                        }
+                    ]
+                }
+            }
+        )
+        ssh.reset_mock(side_effect=True)
+        ssh.run.side_effect = [_completed(devices_json_90), _completed("Opened Simulator.app\n")]
+        bridge.open_ui("iPhone Duo")
+        assert ssh.run.call_args_list[0].kwargs["timeout"] == pytest.approx(90.0)
+        assert ssh.run.call_args_list[1].kwargs["timeout"] == pytest.approx(40.0)
+
+        custom_bin = tmp_path / "custom_xcode_bin"
+        custom_bin.mkdir()
+        custom_dev = tmp_path / "Xcode-26.6.0.app" / "Contents" / "Developer"
+        sim_app = custom_dev / "Applications" / "Simulator.app"
+        sim_app.mkdir(parents=True)
+        (custom_bin / "xcode-select").write_text(
+            f"#!/bin/sh\nprintf '%s\\n' {shlex.quote(str(custom_dev))}\n",
+            encoding="utf-8",
+        )
+        (custom_bin / "xcode-select").chmod(0o755)
+        (custom_bin / "open").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (custom_bin / "open").chmod(0o755)
+        (custom_bin / "stat").write_text("#!/bin/sh\nprintf 'simbox\\n'\n", encoding="utf-8")
+        (custom_bin / "stat").chmod(0o755)
+        (custom_bin / "sudo").write_text("#!/bin/sh\nexit 99\n", encoding="utf-8")
+        (custom_bin / "sudo").chmod(0o755)
+        (custom_bin / "launchctl").write_text("#!/bin/sh\nexit 99\n", encoding="utf-8")
+        (custom_bin / "launchctl").chmod(0o755)
+        ok_proc = subprocess.run(
+            _bash_compat32_argv("-c", ui_cmd),
+            capture_output=True,
+            text=True,
+            env=_controlled_bash_env(custom_bin),
+            timeout=10,
+            check=False,
+        )
+        assert ok_proc.returncode == 0
+        assert f"Opened {sim_app}" in ok_proc.stdout
+
+        # 2. When open fails and /dev/console is owned by root, loginwindow, or _mbsetupuser,
+        #    open_ui fails clearly without invoking sudo or launchctl.
+        for non_gui_owner in ("root", "loginwindow", "_mbsetupuser"):
+            login_bin = tmp_path / f"login_window_bin_{non_gui_owner}"
+            login_bin.mkdir()
+            (login_bin / "xcode-select").write_text(
+                f"#!/bin/sh\nprintf '%s\\n' {shlex.quote(str(custom_dev))}\n",
+                encoding="utf-8",
+            )
+            (login_bin / "xcode-select").chmod(0o755)
+            (login_bin / "open").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            (login_bin / "open").chmod(0o755)
+            (login_bin / "stat").write_text(
+                f"#!/bin/sh\nprintf '%s\\n' {shlex.quote(non_gui_owner)}\n",
+                encoding="utf-8",
+            )
+            (login_bin / "stat").chmod(0o755)
+            called_marker = tmp_path / f"should_not_run_{non_gui_owner}"
+            (login_bin / "sudo").write_text(
+                f"#!/bin/sh\ntouch {shlex.quote(str(called_marker))}\nexit 0\n",
+                encoding="utf-8",
+            )
+            (login_bin / "sudo").chmod(0o755)
+            (login_bin / "launchctl").write_text(
+                f"#!/bin/sh\ntouch {shlex.quote(str(called_marker))}\nexit 0\n",
+                encoding="utf-8",
+            )
+            (login_bin / "launchctl").chmod(0o755)
+            login_proc = subprocess.run(
+                _bash_compat32_argv("-c", ui_cmd),
+                capture_output=True,
+                text=True,
+                env=_controlled_bash_env(login_bin),
+                timeout=10,
+                check=False,
+            )
+            assert login_proc.returncode == 1
+            assert (
+                f"No logged-in macOS GUI session on /dev/console (owner: {non_gui_owner})"
+                in login_proc.stderr
+            )
+            assert not called_marker.exists()
+
+        # 3. When open fails over SSH but a real GUI user owns /dev/console, sudo -n launchctl
+        #    asuser fallback succeeds cleanly.
+        sudo_bin = tmp_path / "sudo_asuser_bin"
+        sudo_bin.mkdir()
+        (sudo_bin / "xcode-select").write_text(
+            f"#!/bin/sh\nprintf '%s\\n' {shlex.quote(str(custom_dev))}\n",
+            encoding="utf-8",
+        )
+        (sudo_bin / "xcode-select").chmod(0o755)
+        (sudo_bin / "open").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        (sudo_bin / "open").chmod(0o755)
+        (sudo_bin / "stat").write_text("#!/bin/sh\nprintf 'simbox\\n'\n", encoding="utf-8")
+        (sudo_bin / "stat").chmod(0o755)
+        sudo_log = tmp_path / "sudo_args.txt"
+        (sudo_bin / "sudo").write_text(
+            f"#!/bin/sh\nprintf '%s\\n' \"$*\" > {shlex.quote(str(sudo_log))}\nexit 0\n",
+            encoding="utf-8",
+        )
+        (sudo_bin / "sudo").chmod(0o755)
+        (sudo_bin / "launchctl").write_text("#!/bin/sh\nexit 99\n", encoding="utf-8")
+        (sudo_bin / "launchctl").chmod(0o755)
+        sudo_proc = subprocess.run(
+            _bash_compat32_argv("-c", ui_cmd),
+            capture_output=True,
+            text=True,
+            env=_controlled_bash_env(sudo_bin),
+            timeout=10,
+            check=False,
+        )
+        assert sudo_proc.returncode == 0
+        assert f"Opened {sim_app}" in sudo_proc.stdout
+        assert "launchctl asuser" in sudo_log.read_text(encoding="utf-8")
+
+        # 4. screenshot(display="cover", timeout=180.0) and screenshot_all(timeout=180.0) forward
+        #    timeout=180.0 to _resolve_target / list_displays (never stuck at hardcoded 30s).
+        devices_json = json.dumps(
+            {
+                "devices": {
+                    "com.apple.CoreSimulator.SimRuntime.iOS-27-2": [
+                        {
+                            "udid": SAMPLE_UDID,
+                            "name": "iPhone Duo",
+                            "state": "Booted",
+                            "isAvailable": True,
+                        }
+                    ]
+                }
+            }
+        )
+        ssh.reset_mock(side_effect=True)
+        ssh.run.side_effect = [
+            _completed(devices_json),
+            _completed(self.SAMPLE_DUO_ENUMERATE),
+        ]
+
+        def write_png(cmd: str, dest: Path, *, max_bytes: int, timeout: float) -> int:
+            assert timeout == pytest.approx(190.0)
+            dest.write_bytes(valid_png)
+            return len(valid_png)
+
+        ssh.run_stdout_to_file.side_effect = write_png
+        bridge.screenshot("iPhone Duo", tmp_path / "cover_t180.png", display="cover", timeout=180.0)
+        assert ssh.run.call_args_list[0].kwargs["timeout"] == pytest.approx(180.0)
+        assert ssh.run.call_args_list[1].kwargs["timeout"] == pytest.approx(180.0)
+
+        ssh.reset_mock(side_effect=True)
+        ssh.run.side_effect = [
+            _completed(devices_json),
+            _completed(self.SAMPLE_DUO_ENUMERATE),
+        ]
+        ssh.run_stdout_to_file.side_effect = write_png
+        bridge.screenshot_all("iPhone Duo", tmp_path / "all_t180.png", timeout=180.0)
+        assert ssh.run.call_args_list[0].kwargs["timeout"] == pytest.approx(180.0)
+        assert ssh.run.call_args_list[1].kwargs["timeout"] == pytest.approx(180.0)
+
+        # 5. set_posture / set_display_power / list_displays / boot forward custom timeout.
+        ssh.reset_mock(side_effect=True)
+        ssh.run.side_effect = [
+            _completed(self.SAMPLE_DUO_ENUMERATE),
+            _completed(""),
+            _completed(""),
+        ]
+        bridge.set_posture(SAMPLE_UDID, "folded", timeout=150.0)
+        assert ssh.run.call_args_list[0].kwargs["timeout"] == pytest.approx(150.0)
+        assert ssh.run.call_args_list[1].kwargs["timeout"] == pytest.approx(160.0)
+        assert ssh.run.call_args_list[2].kwargs["timeout"] == pytest.approx(160.0)
+
+        # 6. install_app accounts for tar elapsed time via SECONDS=0 / _sbx_rem, wraps
+        #    xcrun simctl install in _wrap_guest_timeout, and cleans up remote_tmp under compat32.
+        app_dir = tmp_path / "Demo.app"
+        app_dir.mkdir()
+        (app_dir / "Info.plist").write_text("<plist/>", encoding="utf-8")
+        ssh.reset_mock(side_effect=True)
+        ssh.run_stream_stdin.return_value = _completed("")
+        bridge.install_app(SAMPLE_UDID, app_dir, timeout=420.0)
+        install_cmd = ssh.run_stream_stdin.call_args.args[0]
+        assert "SECONDS=0" in install_cmd
+        assert "_sbx_rem" in install_cmd
+        assert "xcrun simctl install" in install_cmd
+        assert "exit 124" in install_cmd
+        assert "420" in install_cmd
+        assert ssh.run_stream_stdin.call_args.kwargs["timeout"] == pytest.approx(430.0)
+
+        # Execute the real install_app shell script under bash -O compat32 (with a 2s timeout):
+        # (a) fast xcrun succeeds and outer EXIT trap cleans up remote_tmp;
+        # (b) stalled xcrun triggers exit 124 and outer EXIT trap still cleans up remote_tmp.
+        import io
+        import re as _re
+        import tempfile
+
+        from simbox.iphone import _write_app_bundle_tar_stream
+
+        tar_buf = io.BytesIO()
+        _write_app_bundle_tar_stream(app_dir, tar_buf)
+        tar_bytes = tar_buf.getvalue()
+
+        ssh.reset_mock(side_effect=True)
+        ssh.run_stream_stdin.return_value = _completed("")
+        bridge.install_app(SAMPLE_UDID, app_dir, timeout=2.0)
+        short_install_cmd = ssh.run_stream_stdin.call_args.args[0]
+        tmp_match = _re.search(r"/tmp/simbox-app-[0-9a-f]+", short_install_cmd)
+        assert tmp_match is not None
+        guest_tmp_dir = Path(tmp_match.group(0))
+        with tempfile.TemporaryDirectory(prefix="simbox-inst-", dir="/tmp") as iso_root:
+            isolated_guest_tmp = Path(iso_root) / guest_tmp_dir.name
+            iso_install_cmd = short_install_cmd.replace(
+                str(guest_tmp_dir),
+                str(isolated_guest_tmp),
+            )
+            ok_inst_bin = tmp_path / "inst_ok_bin"
+            ok_inst_bin.mkdir()
+            seen_plist = tmp_path / "seen_plist.txt"
+            (ok_inst_bin / "xcrun").write_text(
+                "#!/bin/sh\n"
+                f'test -f "$4/Info.plist" && cp "$4/Info.plist" {shlex.quote(str(seen_plist))}\n'
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            (ok_inst_bin / "xcrun").chmod(0o755)
+            ok_inst_proc = subprocess.run(
+                _bash_compat32_argv("-c", iso_install_cmd),
+                input=tar_bytes,
+                capture_output=True,
+                env=_controlled_bash_env(ok_inst_bin),
+                timeout=10,
+                check=False,
+            )
+            assert ok_inst_proc.returncode == 0
+            assert seen_plist.read_text(encoding="utf-8") == "<plist/>"
+            assert not isolated_guest_tmp.exists()
+
+            hang_inst_bin = tmp_path / "inst_hang_bin"
+            hang_inst_bin.mkdir()
+            (hang_inst_bin / "xcrun").write_text("#!/bin/sh\nsleep 30\n", encoding="utf-8")
+            (hang_inst_bin / "xcrun").chmod(0o755)
+            hang_inst_proc = subprocess.run(
+                _bash_compat32_argv("-c", iso_install_cmd),
+                input=tar_bytes,
+                capture_output=True,
+                env=_controlled_bash_env(hang_inst_bin),
+                timeout=15,
+                check=False,
+            )
+            assert hang_inst_proc.returncode == 124
+            assert not isolated_guest_tmp.exists()
+
+            # (c) Corrupt tar input fails fast with tar's exit code (not 124/0),
+            #     never invokes xcrun, and still removes isolated_guest_tmp.
+            bad_tar_bin = tmp_path / "inst_bad_tar_bin"
+            bad_tar_bin.mkdir()
+            xcrun_called = tmp_path / "xcrun_should_not_run.txt"
+            (bad_tar_bin / "xcrun").write_text(
+                f"#!/bin/sh\necho called > {shlex.quote(str(xcrun_called))}\nexit 0\n",
+                encoding="utf-8",
+            )
+            (bad_tar_bin / "xcrun").chmod(0o755)
+            bad_tar_proc = subprocess.run(
+                _bash_compat32_argv("-c", iso_install_cmd),
+                input=b"THIS IS NOT A VALID TAR ARCHIVE",
+                capture_output=True,
+                env=_controlled_bash_env(bad_tar_bin),
+                timeout=10,
+                check=False,
+            )
+            assert bad_tar_proc.returncode not in (0, 124)
+            assert not xcrun_called.exists()
+            assert not isolated_guest_tmp.exists()
+
+        # Max host SSH timeout must stay below Linux epoll/poll INT32_MAX ms cap
+        # across _exec, run_bytes, run_stdout_to_file, and run_stream_stdin.
+        from simbox.iphone import _MAX_GUEST_TIMEOUT_SECS, _MAX_HOST_SSH_TIMEOUT_SECS
+
+        assert _MAX_HOST_SSH_TIMEOUT_SECS < 2_147_483.0
+        real_ssh = GuestSshClient(SshConfig(port=2222, multiplex=False))
+        noop_argv = [sys.executable, "-c", "pass"]
+        with patch.object(real_ssh, "build_ssh_argv", return_value=noop_argv):
+            assert (
+                real_ssh._exec(
+                    noop_argv, timeout=_MAX_HOST_SSH_TIMEOUT_SECS, action="max"
+                ).returncode
+                == 0
+            )
+            assert real_ssh.run_bytes("true", timeout=_MAX_HOST_SSH_TIMEOUT_SECS).returncode == 0
+            out_file = tmp_path / "max_to_out.bin"
+            assert (
+                real_ssh.run_stdout_to_file(
+                    "true", out_file, max_bytes=1024, timeout=_MAX_HOST_SSH_TIMEOUT_SECS
+                )
+                == 0
+            )
+            assert (
+                real_ssh.run_stream_stdin(
+                    "true",
+                    lambda fh: fh.write(b""),
+                    timeout=_MAX_HOST_SSH_TIMEOUT_SECS,
+                ).returncode
+                == 0
+            )
+
+        # Invalid & overflowing timeouts rejected consistently across all timeout parameters.
+        for bad_to in (
+            0,
+            -5,
+            True,
+            float("nan"),
+            float("inf"),
+            _MAX_GUEST_TIMEOUT_SECS + 1,
+            2_592_000,
+            1e10,
+            1e308,
+            10**5000,
+        ):
+            with pytest.raises(SshError):
+                bridge.list_devices(timeout=bad_to)  # type: ignore[arg-type]
+            with pytest.raises(SshError):
+                bridge.list_displays(SAMPLE_UDID, timeout=bad_to)  # type: ignore[arg-type]
+            with pytest.raises(SshError):
+                bridge.set_display_power(SAMPLE_UDID, "1", True, timeout=bad_to)  # type: ignore[arg-type]
+            with pytest.raises(SshError):
+                bridge.set_posture(SAMPLE_UDID, "folded", timeout=bad_to)  # type: ignore[arg-type]
+            with pytest.raises(SshError):
+                bridge.boot(SAMPLE_UDID, timeout=bad_to)  # type: ignore[arg-type]
+            with pytest.raises(SshError):
+                bridge.shutdown(SAMPLE_UDID, timeout=bad_to)  # type: ignore[arg-type]
+            with pytest.raises(SshError):
+                bridge.install_app(SAMPLE_UDID, app_dir, timeout=bad_to)  # type: ignore[arg-type]
+            with pytest.raises(SshError):
+                bridge.open_ui(SAMPLE_UDID, timeout=bad_to)  # type: ignore[arg-type]

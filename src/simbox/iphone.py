@@ -52,10 +52,11 @@ _CONTROL_SOCKET_PATH_LIMIT = 86
 _MAX_GUEST_SCRIPT_BYTES = 4 * 1024 * 1024  # 4 MiB
 _SIMCTL_LIST_TIMEOUT = 90.0  # Cold-boot simdiskimaged runtime mount can take ~35-45s
 _GUEST_TIMEOUT_GRACE_SECONDS = 10.0
-_MAX_GUEST_TIMEOUT_SECS = 86400 * 30
+_MAX_GUEST_TIMEOUT_SECS = 86400 * 7  # 7 days (well under Linux epoll/poll INT32_MAX ms cap)
+_MAX_HOST_SSH_TIMEOUT_SECS = _MAX_GUEST_TIMEOUT_SECS + _GUEST_TIMEOUT_GRACE_SECONDS
 _VALID_POSTURES: frozenset[str] = frozenset({"folded", "unfolded", "both"})
 _DEVICE_HUB_APP_PATH = "/Applications/Xcode.app/Contents/Applications/DeviceHub.app"
-_SIMULATOR_APP_PATH = "/Applications/Xcode.app/Contents/Applications/Simulator.app"
+_SIMULATOR_APP_PATH = "/Applications/Xcode.app/Contents/Developer/Applications/Simulator.app"
 _CONTROL_SOCKET_ERROR_MARKERS: tuple[str, ...] = (
     "control socket connect",
     "mux_client_hello_exchange",
@@ -221,7 +222,12 @@ def _validate_timeout_int(timeout: int) -> int:
     return timeout
 
 
-def _validate_timeout_float(timeout: float, label: str = "timeout") -> float:
+def _validate_timeout_float(
+    timeout: float,
+    label: str = "timeout",
+    *,
+    max_value: float = _MAX_GUEST_TIMEOUT_SECS,
+) -> float:
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
         raise SshError(f"{label} must be a finite number > 0, got {timeout!r}")
     try:
@@ -232,6 +238,8 @@ def _validate_timeout_float(timeout: float, label: str = "timeout") -> float:
         ) from exc
     if not math.isfinite(val) or val <= 0:
         raise SshError(f"{label} must be a finite number > 0, got {timeout!r}")
+    if val > max_value:
+        raise SshError(f"{label} must be <= {max_value:g} seconds, got {val:g}")
     return val
 
 
@@ -730,12 +738,18 @@ def validate_display_selector(display: str) -> str:
     return display
 
 
-def _wrap_guest_timeout(cmd: str, timeout_seconds: float) -> str:
+def _wrap_guest_timeout(
+    cmd: str,
+    timeout_seconds: float,
+    *,
+    secs_arg: str | None = None,
+) -> str:
     """Wrap a guest command in a Bash 3.2-safe watchdog with HUP/INT/TERM cleanup (exit 124)."""
     if not isinstance(cmd, str) or not cmd or "\x00" in cmd:
         raise IphoneBridgeError("Guest command must be a non-empty string without NUL bytes")
     clean_timeout = _validate_timeout_float(timeout_seconds, "timeout")
     secs = min(_MAX_GUEST_TIMEOUT_SECS, max(1, math.ceil(clean_timeout)))
+    limit_expr = '"$1"' if secs_arg is not None else str(secs)
     script = (
         '_sbx_pid=""; _sbx_wd=""; _sbx_tree=""; '
         '_sbx_flag="$(mktemp "${TMPDIR:-/tmp}/.simbox-to.XXXXXX" 2>/dev/null '
@@ -804,7 +818,7 @@ def _wrap_guest_timeout(cmd: str, timeout_seconds: float) -> str:
         'trap \'if [ -n "$_sbx_slp" ]; then kill "$_sbx_slp" 2>/dev/null || true; fi; exit 0\' '
         "TERM INT HUP; "
         "_sbx_i=0; "
-        f'while [ "$_sbx_i" -lt {secs} ]; do '
+        f'while [ "$_sbx_i" -lt {limit_expr} ]; do '
         'kill -0 "$_sbx_pid" 2>/dev/null || exit 0; '
         'sleep 1 </dev/null >/dev/null 2>&1 & _sbx_slp=$!; wait "$_sbx_slp" 2>/dev/null || true; '
         '_sbx_slp=""; '
@@ -848,6 +862,8 @@ def _wrap_guest_timeout(cmd: str, timeout_seconds: float) -> str:
         "fi; "
         'exit "$_sbx_rc"'
     )
+    if secs_arg is not None:
+        return f"bash -c {shlex.quote(script)} _ {secs_arg}"
     return f"bash -c {shlex.quote(script)}"
 
 
@@ -1836,7 +1852,9 @@ class GuestSshClient:
         retry_on_stale_mux: bool = False,
         _control_path: Path | None | _UnsetType = _UNSET,
     ) -> subprocess.CompletedProcess[str]:
-        clean_timeout = _validate_timeout_float(timeout, "timeout")
+        clean_timeout = _validate_timeout_float(
+            timeout, "timeout", max_value=_MAX_HOST_SSH_TIMEOUT_SECS
+        )
         ctrl_path = (
             self._prepare_control_path() if isinstance(_control_path, _UnsetType) else _control_path
         )
@@ -1903,7 +1921,9 @@ class GuestSshClient:
         retry_on_stale_mux: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         """Run a command inside the guest over SSH."""
-        clean_timeout = _validate_timeout_float(timeout, "timeout")
+        clean_timeout = _validate_timeout_float(
+            timeout, "timeout", max_value=_MAX_HOST_SSH_TIMEOUT_SECS
+        )
         clean_cmd = self._validate_remote_cmd(remote_cmd)
         ctrl_path = self._prepare_control_path()
         argv = self.build_ssh_argv(clean_cmd, _control_path=ctrl_path)
@@ -1924,7 +1944,9 @@ class GuestSshClient:
         retry_on_stale_mux: bool = False,
     ) -> subprocess.CompletedProcess[bytes]:
         """Run an SSH command with raw binary stdin/stdout and optional stale-mux recovery."""
-        clean_timeout = _validate_timeout_float(timeout, "timeout")
+        clean_timeout = _validate_timeout_float(
+            timeout, "timeout", max_value=_MAX_HOST_SSH_TIMEOUT_SECS
+        )
         clean_cmd = self._validate_remote_cmd(remote_cmd)
         ctrl_path = self._prepare_control_path()
         argv = self.build_ssh_argv(clean_cmd, _control_path=ctrl_path)
@@ -1998,7 +2020,9 @@ class GuestSshClient:
     ) -> int:
         """Stream SSH stdout to dest_name anchored to an open directory file descriptor."""
         action = "SSH command"
-        clean_timeout = _validate_timeout_float(timeout, "timeout")
+        clean_timeout = _validate_timeout_float(
+            timeout, "timeout", max_value=_MAX_HOST_SSH_TIMEOUT_SECS
+        )
         if isinstance(dir_fd, bool) or not isinstance(dir_fd, int) or dir_fd < 0:
             raise SshError(f"dir_fd must be a non-negative integer file descriptor, got {dir_fd!r}")
         if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
@@ -2212,7 +2236,9 @@ class GuestSshClient:
         timeout: float = 60.0,
     ) -> int:
         """Run an SSH command streaming raw stdout directly to dest_path up to max_bytes."""
-        clean_timeout = _validate_timeout_float(timeout, "timeout")
+        clean_timeout = _validate_timeout_float(
+            timeout, "timeout", max_value=_MAX_HOST_SSH_TIMEOUT_SECS
+        )
         if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
             raise SshError(f"max_bytes must be a positive integer, got {max_bytes!r}")
         clean_cmd = self._validate_remote_cmd(remote_cmd)
@@ -2253,7 +2279,9 @@ class GuestSshClient:
         timeout: float = 300.0,
     ) -> subprocess.CompletedProcess[str]:
         """Run an SSH command streaming binary data to stdin without pipe deadlocks."""
-        clean_timeout = _validate_timeout_float(timeout, "timeout")
+        clean_timeout = _validate_timeout_float(
+            timeout, "timeout", max_value=_MAX_HOST_SSH_TIMEOUT_SECS
+        )
         clean_cmd = self._validate_remote_cmd(remote_cmd)
         ctrl_path = self._prepare_control_path()
         argv = self.build_ssh_argv(clean_cmd, _control_path=ctrl_path)
@@ -3150,22 +3178,28 @@ class IphoneBridge:
         )
         return parse_guest_environment_and_devices(proc.stdout)
 
-    def list_devices(self) -> list[SimulatorDevice]:
+    def list_devices(self, *, timeout: float = _SIMCTL_LIST_TIMEOUT) -> list[SimulatorDevice]:
         """List iOS Simulator devices on the macOS guest."""
+        clean_timeout = _validate_timeout_float(timeout, "timeout")
         proc = self.ssh.run(
             "xcrun simctl list devices --json",
-            timeout=_SIMCTL_LIST_TIMEOUT,
+            timeout=clean_timeout,
             retry_on_stale_mux=True,
         )
         return parse_simctl_devices(proc.stdout)
 
-    def _resolve_target(self, target: str) -> str:
+    def _resolve_target(self, target: str, *, timeout: float = _SIMCTL_LIST_TIMEOUT) -> str:
         if not isinstance(target, str) or not target.strip():
             raise IphoneBridgeError("Simulator target must be a non-empty UDID, 'booted', or name")
         if target == "booted" or _UUID_RE.match(target):
             return validate_udid(target)
 
-        devices = self.list_devices()
+        clean_timeout = _validate_timeout_float(timeout, "timeout")
+        devices = (
+            self.list_devices()
+            if clean_timeout == _SIMCTL_LIST_TIMEOUT
+            else self.list_devices(timeout=clean_timeout)
+        )
         matches = [dev for dev in devices if dev.name == target and dev.is_available]
         if not matches:
             unavailable = [dev for dev in devices if dev.name == target]
@@ -3191,11 +3225,16 @@ class IphoneBridge:
             )
         return validate_udid(matches[0].udid)
 
-    def boot(self, target: str) -> str:
+    def boot(self, target: str, *, timeout: float = 180.0) -> str:
         """Boot an iOS Simulator by UDID or exact device name."""
-        udid = self._resolve_target(target)
+        clean_timeout = _validate_timeout_float(timeout, "timeout")
+        udid = self._resolve_target(target, timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout))
+        raw_cmd = f"xcrun simctl boot {shlex.quote(udid)}"
         try:
-            proc = self.ssh.run(f"xcrun simctl boot {shlex.quote(udid)}", timeout=120.0)
+            proc = self.ssh.run(
+                _wrap_guest_timeout(raw_cmd, clean_timeout),
+                timeout=clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
+            )
             return proc.stdout.strip() or f"Booted simulator {udid}"
         except SshError as exc:
             if "current state: booted" in exc.message.lower():
@@ -3205,7 +3244,7 @@ class IphoneBridge:
     def wait_booted(self, target: str, *, timeout: float = 120.0) -> str:
         """Wait until an iOS Simulator finishes booting (SpringBoard ready)."""
         clean_timeout = _validate_timeout_float(timeout, "timeout")
-        udid = self._resolve_target(target)
+        udid = self._resolve_target(target, timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout))
         raw_cmd = f"xcrun simctl bootstatus {shlex.quote(udid)} -b"
         proc = self.ssh.run(
             _wrap_guest_timeout(raw_cmd, clean_timeout),
@@ -3213,19 +3252,31 @@ class IphoneBridge:
         )
         return proc.stdout.strip() or f"Simulator {udid} boot completed"
 
-    def shutdown(self, target: str) -> str:
+    def shutdown(self, target: str, *, timeout: float = 60.0) -> str:
         """Shut down an iOS Simulator by UDID, 'booted', or exact device name."""
-        udid = self._resolve_target(target)
+        clean_timeout = _validate_timeout_float(timeout, "timeout")
+        udid = self._resolve_target(target, timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout))
+        raw_cmd = f"xcrun simctl shutdown {shlex.quote(udid)}"
         try:
-            proc = self.ssh.run(f"xcrun simctl shutdown {shlex.quote(udid)}", timeout=60.0)
+            proc = self.ssh.run(
+                _wrap_guest_timeout(raw_cmd, clean_timeout),
+                timeout=clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
+            )
             return proc.stdout.strip() or f"Shut down simulator {udid}"
         except SshError as exc:
             if "current state: shutdown" in exc.message.lower():
                 return f"Simulator {udid} is already shut down"
             raise
 
-    def install_app(self, target: str, local_app_bundle: Path) -> str:
+    def install_app(
+        self,
+        target: str,
+        local_app_bundle: Path,
+        *,
+        timeout: float = 300.0,
+    ) -> str:
         """Upload a local simulator-built .app bundle directory, install via simctl, clean up."""
+        clean_timeout = _validate_timeout_float(timeout, "timeout")
         raw_path = _validate_local_path_raw(
             local_app_bundle, "app bundle path", err_cls=IphoneBridgeError
         )
@@ -3257,26 +3308,40 @@ class IphoneBridge:
 
         _validate_app_bundle_tree(app_path)
 
-        udid = self._resolve_target(target)
+        udid = self._resolve_target(target, timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout))
         remote_tmp = f"/tmp/simbox-app-{secrets.token_hex(8)}"
         remote_bundle = f"{remote_tmp}/app.app"
         q_tmp = shlex.quote(remote_tmp)
         q_udid = shlex.quote(udid)
         q_bundle = shlex.quote(remote_bundle)
         cleanup_cmd = f"chmod -R -- u+w {q_tmp} 2>/dev/null || true; rm -rf -- {q_tmp}"
-        cmd = (
-            f"mkdir -p -- {q_tmp} && chmod -- 700 {q_tmp} && "
-            f"trap {shlex.quote(cleanup_cmd)} EXIT && "
-            "trap 'exit 129' HUP && trap 'exit 130' INT && trap 'exit 143' TERM && "
-            f"tar -xf - -C {q_tmp} && "
-            f"xcrun simctl install {q_udid} {q_bundle}"
+        secs = min(_MAX_GUEST_TIMEOUT_SECS, max(1, math.ceil(clean_timeout)))
+        wrapped_install = _wrap_guest_timeout(
+            f"xcrun simctl install {q_udid} {q_bundle}",
+            clean_timeout,
+            secs_arg='"$_sbx_rem"',
         )
+        install_script = (
+            "SECONDS=0; "
+            f"mkdir -p -- {q_tmp} || exit $?; "
+            f"trap {shlex.quote(cleanup_cmd)} EXIT; "
+            "trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; "
+            f"chmod -- 700 {q_tmp} || exit $?; "
+            f"tar -xf - -C {q_tmp} || exit $?; "
+            f"_sbx_rem=$(( {secs} - SECONDS )); "
+            'if [ "$_sbx_rem" -le 0 ]; then '
+            f"printf 'simbox: guest command timed out after %ds\\n' {secs} >&2; "
+            "exit 124; "
+            "fi; "
+            f"{wrapped_install} </dev/null"
+        )
+        cmd = f"bash -c {shlex.quote(install_script)}"
 
         try:
             proc = self.ssh.run_stream_stdin(
                 cmd,
                 lambda stream: _write_app_bundle_tar_stream(app_path, stream),
-                timeout=300.0,
+                timeout=clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
             )
             return proc.stdout.strip() or f"Installed {input_path.name} on {udid}"
         except (SshError, IphoneBridgeError):
@@ -3301,7 +3366,7 @@ class IphoneBridge:
     ) -> str:
         """Launch an installed app by bundle ID inside the target simulator."""
         clean_timeout = _validate_timeout_float(timeout, "timeout")
-        udid = self._resolve_target(target)
+        udid = self._resolve_target(target, timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout))
         clean_bundle = validate_bundle_id(bundle_id)
         for arg in args:
             if not isinstance(arg, str) or "\x00" in arg:
@@ -3324,7 +3389,7 @@ class IphoneBridge:
     def open_url(self, target: str, url: str, *, timeout: float = 60.0) -> str:
         """Open an HTTP/HTTPS/Expo/custom-scheme URL in the target simulator."""
         clean_timeout = _validate_timeout_float(timeout, "timeout")
-        udid = self._resolve_target(target)
+        udid = self._resolve_target(target, timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout))
         clean_url = validate_open_url(url)
         raw_cmd = f"xcrun simctl openurl {shlex.quote(udid)} {shlex.quote(clean_url)}"
         proc = self.ssh.run(
@@ -3333,12 +3398,13 @@ class IphoneBridge:
         )
         return proc.stdout.strip() or f"Opened {clean_url} on {udid}"
 
-    def list_displays(self, target: str) -> list[SimulatorDisplay]:
+    def list_displays(self, target: str, *, timeout: float = 60.0) -> list[SimulatorDisplay]:
         """Enumerate connected screens for a simulator via `xcrun simctl io <udid> enumerate`."""
-        udid = self._resolve_target(target)
+        clean_timeout = _validate_timeout_float(timeout, "timeout")
+        udid = self._resolve_target(target, timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout))
         proc = self.ssh.run(
             f"xcrun simctl io {shlex.quote(udid)} enumerate",
-            timeout=30.0,
+            timeout=clean_timeout,
             retry_on_stale_mux=True,
         )
         return parse_simctl_io_displays(proc.stdout)
@@ -3349,6 +3415,7 @@ class IphoneBridge:
         display: str,
         *,
         displays: Sequence[SimulatorDisplay] | None = None,
+        timeout: float = 60.0,
     ) -> str:
         clean_display = validate_display_selector(display)
         lowered = clean_display.lower()
@@ -3358,7 +3425,13 @@ class IphoneBridge:
                 hint="Pass a single display ID, 'cover', 'inner', 'internal', or 'external'.",
             )
         if lowered in {"cover", "inner"}:
-            screen_list = list(displays) if displays is not None else self.list_displays(udid)
+            clean_timeout = _validate_timeout_float(timeout, "timeout")
+            if displays is not None:
+                screen_list = list(displays)
+            elif clean_timeout == 60.0:
+                screen_list = self.list_displays(udid)
+            else:
+                screen_list = self.list_displays(udid, timeout=clean_timeout)
             matched = next((d for d in screen_list if d.role == lowered), None)
             if matched is None:
                 integrated = [d for d in screen_list if d.screen_type.lower() == "integrated"]
@@ -3370,33 +3443,46 @@ class IphoneBridge:
             return validate_display_selector(matched.screen_id)
         return clean_display
 
-    def set_display_power(self, target: str, display: str, power: bool) -> str:
-        """Toggle a simulator display's power state via `xcrun simctl io screenConfig`."""
+    def set_display_power(
+        self,
+        target: str,
+        display: str,
+        power: bool,
+        *,
+        timeout: float = 60.0,
+    ) -> str:
+        """Toggle a simulator display's power state (`timeout` applies per guest command)."""
         if not isinstance(power, bool):
             raise IphoneBridgeError(f"power must be a boolean, got {power!r}")
-        udid = self._resolve_target(target)
-        resolved_display = self._resolve_display_selector(udid, display)
+        clean_timeout = _validate_timeout_float(timeout, "timeout")
+        udid = self._resolve_target(target, timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout))
+        resolved_display = self._resolve_display_selector(udid, display, timeout=clean_timeout)
         power_arg = "on" if power else "off"
         raw_cmd = (
             f"xcrun simctl io {shlex.quote(udid)} screenConfig "
             f"--display={shlex.quote(resolved_display)} power {power_arg}"
         )
         proc = self.ssh.run(
-            _wrap_guest_timeout(raw_cmd, 30.0),
-            timeout=30.0 + _GUEST_TIMEOUT_GRACE_SECONDS,
+            _wrap_guest_timeout(raw_cmd, clean_timeout),
+            timeout=clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
         )
         return proc.stdout.strip() or f"Set display {resolved_display} power {power_arg} on {udid}"
 
-    def set_posture(self, target: str, posture: str) -> str:
-        """Switch a foldable simulator posture ('folded', 'unfolded', or 'both')."""
+    def set_posture(self, target: str, posture: str, *, timeout: float = 60.0) -> str:
+        """Switch foldable simulator posture ('folded', 'unfolded', 'both'); timeout per step."""
         if not isinstance(posture, str) or posture.lower() not in _VALID_POSTURES:
             raise IphoneBridgeError(
                 f"Invalid posture {posture!r}",
                 hint="Expected posture: 'folded', 'unfolded', or 'both'.",
             )
+        clean_timeout = _validate_timeout_float(timeout, "timeout")
         clean_posture = posture.lower()
-        udid = self._resolve_target(target)
-        displays = self.list_displays(udid)
+        udid = self._resolve_target(target, timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout))
+        displays = (
+            self.list_displays(udid)
+            if clean_timeout == 60.0
+            else self.list_displays(udid, timeout=clean_timeout)
+        )
         cover = next((d for d in displays if d.role == "cover"), None)
         inner = next((d for d in displays if d.role == "inner"), None)
         if cover is None or inner is None:
@@ -3411,16 +3497,17 @@ class IphoneBridge:
 
         cover_id = validate_display_selector(cover.screen_id)
         inner_id = validate_display_selector(inner.screen_id)
+        power_kwargs: dict[str, Any] = {} if clean_timeout == 60.0 else {"timeout": clean_timeout}
         if clean_posture == "folded":
-            self.set_display_power(udid, cover_id, True)
-            self.set_display_power(udid, inner_id, False)
+            self.set_display_power(udid, cover_id, True, **power_kwargs)
+            self.set_display_power(udid, inner_id, False, **power_kwargs)
             return f"Set posture folded on {udid} (cover={cover_id}:on, inner={inner_id}:off)"
         if clean_posture == "unfolded":
-            self.set_display_power(udid, inner_id, True)
-            self.set_display_power(udid, cover_id, False)
+            self.set_display_power(udid, inner_id, True, **power_kwargs)
+            self.set_display_power(udid, cover_id, False, **power_kwargs)
             return f"Set posture unfolded on {udid} (cover={cover_id}:off, inner={inner_id}:on)"
-        self.set_display_power(udid, cover_id, True)
-        self.set_display_power(udid, inner_id, True)
+        self.set_display_power(udid, cover_id, True, **power_kwargs)
+        self.set_display_power(udid, inner_id, True, **power_kwargs)
         return f"Set posture both on {udid} (cover={cover_id}:on, inner={inner_id}:on)"
 
     def _capture_screenshot_to_temp(
@@ -3604,16 +3691,18 @@ class IphoneBridge:
         display: str | None = None,
         timeout: float = 60.0,
     ) -> Path:
-        """Capture a simulator screenshot in a bounded streaming SSH call and save atomically."""
+        """Capture a simulator screenshot atomically (`timeout` applies per guest command)."""
         clean_timeout = _validate_timeout_float(timeout, "timeout")
         raw_out = _validate_local_path_raw(
             local_out_path, "screenshot output path", err_cls=IphoneBridgeError
         )
         if display is not None:
             validate_display_selector(display)
-        udid = self._resolve_target(target)
+        udid = self._resolve_target(target, timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout))
         resolved_display = (
-            self._resolve_display_selector(udid, display) if display is not None else None
+            self._resolve_display_selector(udid, display, timeout=clean_timeout)
+            if display is not None
+            else None
         )
         try:
             expanded_out = raw_out.expanduser()
@@ -3672,7 +3761,11 @@ class IphoneBridge:
                     raise
                 fallback_display: str | None = None
                 try:
-                    displays = self.list_displays(udid)
+                    displays = (
+                        self.list_displays(udid)
+                        if clean_timeout == 60.0
+                        else self.list_displays(udid, timeout=clean_timeout)
+                    )
                 except (SshError, IphoneBridgeError):
                     displays = []
                 cover = next((d for d in displays if d.role == "cover"), None)
@@ -3749,8 +3842,12 @@ class IphoneBridge:
         if not stem or stem in {".", ".."} or "/" in stem or "\\" in stem:
             raise IphoneBridgeError(f"Invalid screenshot output filename: {base_dest.name!r}")
 
-        udid = self._resolve_target(target)
-        displays = self.list_displays(udid)
+        udid = self._resolve_target(target, timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout))
+        displays = (
+            self.list_displays(udid)
+            if clean_timeout == 60.0
+            else self.list_displays(udid, timeout=clean_timeout)
+        )
         integrated = [d for d in displays if d.screen_type.lower() == "integrated"]
         if not integrated:
             raise IphoneBridgeError(
@@ -3929,11 +4026,12 @@ class IphoneBridge:
             with contextlib.suppress(OSError):
                 os.close(dir_fd)
 
-    def open_ui(self, target: str | None = None) -> str:
+    def open_ui(self, target: str | None = None, *, timeout: float = 30.0) -> str:
         """Open Xcode 27.2+ DeviceHub.app (falling back to Simulator.app) inside the macOS guest."""
+        clean_timeout = _validate_timeout_float(timeout, "timeout")
         udid: str | None = None
         if target is not None:
-            udid = self._resolve_target(target)
+            udid = self._resolve_target(target, timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout))
 
         udid_args = (
             f" --args -CurrentDeviceUDID {shlex.quote(udid)}"
@@ -3947,21 +4045,36 @@ class IphoneBridge:
             "XDP=$(xcode-select -p 2>/dev/null || true); "
             'if [ -n "$XDP" ] && [ -d "$XDP/../Applications/DeviceHub.app" ]; then '
             'APP="$XDP/../Applications/DeviceHub.app"; '
-            f"elif [ -d {q_hub} ]; then APP={q_hub}; "
+            'elif [ -n "$XDP" ] && [ -d "$XDP/Applications/DeviceHub.app" ]; then '
+            'APP="$XDP/Applications/DeviceHub.app"; '
+            'elif [ -n "$XDP" ] && [ -d "$XDP/Applications/Simulator.app" ]; then '
+            'APP="$XDP/Applications/Simulator.app"; '
             'elif [ -n "$XDP" ] && [ -d "$XDP/../Applications/Simulator.app" ]; then '
             'APP="$XDP/../Applications/Simulator.app"; '
+            f"elif [ -d {q_hub} ]; then APP={q_hub}; "
             f"elif [ -d {q_sim} ]; then APP={q_sim}; "
             "else "
             "echo 'Neither DeviceHub.app nor Simulator.app found' >&2; exit 1; "
             "fi; "
             f'if ! open -a "$APP"{udid_args} >/dev/null 2>&1; then '
+            "CONSOLE_USER=$(stat -f '%Su' /dev/console 2>/dev/null || true); "
+            'if [ "$CONSOLE_USER" = "root" ] || [ "$CONSOLE_USER" = "loginwindow" ] || '
+            '[ "$CONSOLE_USER" = "_mbsetupuser" ]; then '
+            "printf 'No logged-in macOS GUI session on /dev/console (owner: %s); "
+            'log into the macOS desktop before opening %s\\n\' "$CONSOLE_USER" "$APP" >&2; '
+            "exit 1; "
+            "fi; "
+            "if ! (command -v sudo >/dev/null 2>&1 && "
+            'sudo -n launchctl asuser "$(id -u)" sudo -n -u "$(id -un)" -- '
+            f'open -a "$APP"{udid_args} >/dev/null 2>&1); then '
             f'launchctl asuser "$(id -u)" open -a "$APP"{udid_args} || exit $?; '
+            "fi; "
             "fi; "
             "printf 'Opened %s\\n' \"$APP\""
         )
         proc = self.ssh.run(
-            _wrap_guest_timeout(raw_cmd, 30.0),
-            timeout=30.0 + _GUEST_TIMEOUT_GRACE_SECONDS,
+            _wrap_guest_timeout(raw_cmd, clean_timeout),
+            timeout=clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
         )
         return proc.stdout.strip() or "Opened simulator UI"
 
