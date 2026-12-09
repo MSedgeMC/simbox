@@ -3,15 +3,26 @@ from __future__ import annotations
 import os
 import platform
 import re
+import shlex
 import shutil
+import stat
 import subprocess
+import tomllib
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
 from simbox.errors import HostCheckError
-from simbox.paths import SimboxPaths, find_engine_tool, find_qemu_binary, find_reims_ctl
+from simbox.optimize import _MAX_TOML_BYTES, _read_bounded_regular_bytes, detect_btrfs_nocomp
+from simbox.paths import (
+    SimboxPaths,
+    find_engine_tool,
+    find_qemu_binary,
+    find_reims_ctl,
+    reims_config_dir,
+    reims_data_dir,
+)
 from simbox.profiles import Architecture, VmProfile, get_profile, recommend_resources
 
 MIN_KERNEL_VERSION: tuple[int, int, int] = (7, 2, 0)
@@ -22,6 +33,11 @@ _DEV_KVM = Path("/dev/kvm")
 _DEV_UDMABUF = Path("/dev/udmabuf")
 _PROC_MEMINFO = Path("/proc/meminfo")
 _PROC_MOUNTS = Path("/proc/mounts")
+_SYS_MGLRU_MIN_TTL_MS = Path("/sys/kernel/mm/lru_gen/min_ttl_ms")
+_SYS_THP_ENABLED = Path("/sys/kernel/mm/transparent_hugepage/enabled")
+_SYS_THP_SHMEM_ENABLED = Path("/sys/kernel/mm/transparent_hugepage/shmem_enabled")
+_SYS_KVM_HALT_POLL_NS = Path("/sys/module/kvm/parameters/halt_poll_ns")
+_SYS_KVM_AMD_AVIC = Path("/sys/module/kvm_amd/parameters/avic")
 
 REQUIRED_HOST_LIBS: tuple[str, ...] = (
     "libglib-2.0.so.0",
@@ -61,6 +77,13 @@ _LDCONFIG_LEFT_RE = re.compile(r"^\s*(\S+)\s+\(([^)]*)\)\s*$")
 _OCTAL_ESCAPE_RE = re.compile(r"\\([0-7]{3})")
 _KIB_PER_GIB = 1024.0 * 1024.0
 _BYTES_PER_GIB = 1024.0**3
+_MAX_SYSFS_BYTES = 64 * 1024
+_MAX_PROC_BYTES = 4 * 1024 * 1024
+
+
+def _read_bounded_text(path: Path, max_bytes: int) -> str:
+    with path.open("rb") as fh:
+        return fh.read(max_bytes).decode("utf-8")
 
 
 class Severity(StrEnum):
@@ -553,10 +576,10 @@ def _check_disk(paths: SimboxPaths, min_free_gb: int) -> tuple[CheckResult, floa
     if _PROC_MOUNTS.is_file():
         try:
             fstype = parse_mount_fstype(
-                _PROC_MOUNTS.read_text(encoding="utf-8"),
+                _read_bounded_text(_PROC_MOUNTS, _MAX_PROC_BYTES),
                 target.resolve(),
             )
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             fstype = None
 
     cow_supported = fstype in COW_REFLINK_FSTYPES
@@ -757,6 +780,250 @@ def _check_engine(paths: SimboxPaths, profile: VmProfile | None = None) -> Check
     )
 
 
+def _read_optional_sysfs_text(path: Path) -> str | None:
+    try:
+        return _read_bounded_text(path, _MAX_SYSFS_BYTES).strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def _parse_bracketed_sysfs_choice(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    match = re.search(r"\[([^\[\]]+)\]", raw)
+    if match:
+        return match.group(1).strip()
+    return raw.strip()
+
+
+def _check_mglru() -> CheckResult:
+    raw = _read_optional_sysfs_text(_SYS_MGLRU_MIN_TTL_MS)
+    if raw is None:
+        return CheckResult(
+            name="mglru",
+            severity=Severity.OK,
+            summary="MGLRU min_ttl_ms not active/applicable",
+        )
+    try:
+        ttl_ms = int(raw)
+    except ValueError:
+        return CheckResult(
+            name="mglru",
+            severity=Severity.OK,
+            summary=f"MGLRU min_ttl_ms reported non-integer value ({raw})",
+        )
+    if ttl_ms <= 0:
+        return CheckResult(
+            name="mglru",
+            severity=Severity.OK,
+            summary=f"MGLRU min_ttl_ms={ttl_ms} (optimal)",
+        )
+    return CheckResult(
+        name="mglru",
+        severity=Severity.WARN,
+        summary=f"MGLRU min_ttl_ms={ttl_ms} (non-zero can throttle VM page reclaim)",
+        detail=(
+            "Setting min_ttl_ms=0 prevents MGLRU from stalling reclaim under VM memory pressure."
+        ),
+        fix_hint="echo 0 | sudo tee /sys/kernel/mm/lru_gen/min_ttl_ms",
+    )
+
+
+def _check_kvm_tuning() -> CheckResult:
+    thp_active = _parse_bracketed_sysfs_choice(_read_optional_sysfs_text(_SYS_THP_ENABLED))
+    shmem_active = _parse_bracketed_sysfs_choice(_read_optional_sysfs_text(_SYS_THP_SHMEM_ENABLED))
+    halt_poll_ns = _read_optional_sysfs_text(_SYS_KVM_HALT_POLL_NS)
+    amd_avic = _read_optional_sysfs_text(_SYS_KVM_AMD_AVIC)
+
+    details: list[str] = []
+    if thp_active is not None:
+        details.append(f"thp={thp_active}")
+    if shmem_active is not None:
+        details.append(f"shmem_thp={shmem_active}")
+    if halt_poll_ns is not None:
+        details.append(f"halt_poll_ns={halt_poll_ns}")
+    if amd_avic is not None:
+        details.append(f"amd_avic={amd_avic}")
+
+    if thp_active == "never":
+        return CheckResult(
+            name="kvm_tuning",
+            severity=Severity.WARN,
+            summary="Transparent HugePages disabled ([never]); KVM TLB performance reduced",
+            detail=", ".join(details),
+            fix_hint=(
+                "Enable madvise/always THP: "
+                "echo madvise | sudo tee /sys/kernel/mm/transparent_hugepage/enabled"
+            ),
+        )
+
+    if not details:
+        return CheckResult(
+            name="kvm_tuning",
+            severity=Severity.OK,
+            summary="KVM sysfs tuning probes unavailable (not applicable)",
+        )
+
+    thp_desc = thp_active if thp_active is not None else "n/a"
+    poll_desc = halt_poll_ns if halt_poll_ns is not None else "n/a"
+    return CheckResult(
+        name="kvm_tuning",
+        severity=Severity.OK,
+        summary=f"KVM tuning healthy (THP={thp_desc}, halt_poll_ns={poll_desc})",
+        detail=", ".join(details),
+    )
+
+
+def _collect_reims_vm_dirs() -> list[tuple[Path, str | None]]:
+    """Collect deduplicated reims-ctl VM directories from vms.toml and <reims_data_dir>/vms."""
+    candidates: list[tuple[Path, str | None]] = []
+
+    registry_path = reims_config_dir() / "vms.toml"
+    try:
+        reg_bytes = _read_bounded_regular_bytes(registry_path, _MAX_TOML_BYTES)
+        reg_doc = tomllib.loads(reg_bytes.decode("utf-8"))
+        raw_vms = reg_doc.get("vm", [])
+        if isinstance(raw_vms, list):
+            for item in raw_vms:
+                if not isinstance(item, dict):
+                    continue
+                raw_dir = item.get("dir")
+                if not isinstance(raw_dir, str) or not raw_dir.strip():
+                    continue
+                if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_dir):
+                    continue
+                raw_name = item.get("name")
+                reg_name = (
+                    raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else None
+                )
+                candidates.append((Path(raw_dir.strip()).expanduser(), reg_name))
+    except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError, ValueError):
+        pass
+
+    vms_root = reims_data_dir() / "vms"
+    if vms_root.is_dir():
+        try:
+            for entry in sorted(vms_root.iterdir()):
+                candidates.append((entry, None))
+        except OSError:
+            pass
+
+    deduped: list[tuple[Path, str | None]] = []
+    seen_resolved: set[Path] = set()
+    for cand_dir, reg_name in candidates:
+        try:
+            resolved = cand_dir.resolve()
+        except OSError:
+            continue
+        if resolved in seen_resolved or not resolved.is_dir():
+            continue
+        seen_resolved.add(resolved)
+        deduped.append((resolved, reg_name))
+    return deduped
+
+
+def _check_vm_storage() -> CheckResult:
+    vm_dirs = _collect_reims_vm_dirs()
+    if not vm_dirs:
+        return CheckResult(
+            name="vm_storage",
+            severity=Severity.OK,
+            summary="No reims-ctl VM disks found yet",
+        )
+
+    mounts_text: str | None = None
+    if _PROC_MOUNTS.is_file():
+        try:
+            mounts_text = _read_bounded_text(_PROC_MOUNTS, _MAX_PROC_BYTES)
+        except (OSError, UnicodeDecodeError):
+            mounts_text = None
+
+    if not mounts_text:
+        return CheckResult(
+            name="vm_storage",
+            severity=Severity.OK,
+            summary="Mount table unavailable; skipped btrfs VM disk compression check",
+        )
+
+    unoptimized: list[str] = []
+    checked_btrfs = 0
+
+    for entry, reg_name in vm_dirs:
+        vm_toml = entry / "vm.toml"
+        try:
+            raw_toml = _read_bounded_regular_bytes(vm_toml, _MAX_TOML_BYTES)
+            doc = tomllib.loads(raw_toml.decode("utf-8"))
+        except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError, ValueError):
+            continue
+
+        raw_disk = doc.get("disk")
+        if not isinstance(raw_disk, str) or not raw_disk.strip():
+            continue
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_disk):
+            continue
+        disk_p = Path(raw_disk.strip())
+        if not disk_p.is_absolute() and ".." in disk_p.parts:
+            continue
+        disk_path = disk_p if disk_p.is_absolute() else (entry / disk_p)
+        try:
+            disk_st = os.lstat(disk_path)
+        except OSError:
+            continue
+        if stat.S_ISLNK(disk_st.st_mode) or not stat.S_ISREG(disk_st.st_mode):
+            continue
+
+        try:
+            resolved_disk = disk_path.resolve()
+        except OSError:
+            continue
+        if not disk_p.is_absolute() and not resolved_disk.is_relative_to(entry):
+            continue
+
+        fstype = parse_mount_fstype(mounts_text, resolved_disk)
+        if fstype != "btrfs":
+            continue
+
+        checked_btrfs += 1
+        nocomp = detect_btrfs_nocomp(disk_path)
+        if nocomp is False:
+            vm_name = doc.get("name")
+            if isinstance(vm_name, str) and vm_name.strip():
+                label = vm_name.strip()
+            elif reg_name:
+                label = reg_name
+            else:
+                label = entry.name
+            unoptimized.append(label)
+
+    if unoptimized:
+        names_str = ", ".join(unoptimized)
+        return CheckResult(
+            name="vm_storage",
+            severity=Severity.WARN,
+            summary=(
+                f"btrfs compression still enabled on {len(unoptimized)} VM disk(s): {names_str}"
+            ),
+            detail=(
+                "Transparent btrfs compression adds CPU overhead and extent fragmentation to "
+                "VM disk images while CoW reflinks remain intact with compression=none."
+            ),
+            fix_hint=f"simbox vm optimize {shlex.quote(unoptimized[0])}",
+        )
+
+    if checked_btrfs > 0:
+        return CheckResult(
+            name="vm_storage",
+            severity=Severity.OK,
+            summary=f"All {checked_btrfs} btrfs VM disk(s) have compression=none",
+        )
+
+    return CheckResult(
+        name="vm_storage",
+        severity=Severity.OK,
+        summary="No btrfs VM disks requiring compression tuning",
+    )
+
+
 def run_doctor(paths: SimboxPaths, profile_name: str | None = None) -> DoctorReport:
     """Run all host readiness checks and return a structured DoctorReport."""
     profile: VmProfile | None = None
@@ -788,8 +1055,8 @@ def run_doctor(paths: SimboxPaths, profile_name: str | None = None) -> DoctorRep
     swap_gib = 0.0
     meminfo_error: str | None = None
     try:
-        ram_gib, swap_gib = parse_meminfo(_PROC_MEMINFO.read_text(encoding="utf-8"))
-    except (OSError, HostCheckError) as exc:
+        ram_gib, swap_gib = parse_meminfo(_read_bounded_text(_PROC_MEMINFO, _MAX_PROC_BYTES))
+    except (OSError, UnicodeDecodeError, HostCheckError) as exc:
         ram_gib = None
         swap_gib = 0.0
         meminfo_error = str(exc)
@@ -805,6 +1072,9 @@ def run_doctor(paths: SimboxPaths, profile_name: str | None = None) -> DoctorRep
     disk_check, disk_free_gib, disk_fstype = _check_disk(paths, min_free_gb)
     host_libs_check = _check_host_libs()
     engine_check = _check_engine(paths, profile=profile)
+    mglru_check = _check_mglru()
+    kvm_tuning_check = _check_kvm_tuning()
+    vm_storage_check = _check_vm_storage()
 
     host_info = HostInfo(
         kernel_release=kernel_release,
@@ -827,6 +1097,9 @@ def run_doctor(paths: SimboxPaths, profile_name: str | None = None) -> DoctorRep
         disk_check,
         host_libs_check,
         engine_check,
+        mglru_check,
+        kvm_tuning_check,
+        vm_storage_check,
     )
     return DoctorReport(host=host_info, checks=checks, profile_name=profile_name)
 

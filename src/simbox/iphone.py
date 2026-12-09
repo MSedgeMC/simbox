@@ -41,6 +41,7 @@ _URL_SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.-]*://[^\s\x00-\x1f\x7f]+\Z")
 
 _CONTROL_SOCKET_PATH_LIMIT = 86
 _MAX_GUEST_SCRIPT_BYTES = 4 * 1024 * 1024  # 4 MiB
+_SIMCTL_LIST_TIMEOUT = 90.0  # Cold-boot simdiskimaged runtime mount can take ~35-45s
 _CONTROL_SOCKET_ERROR_MARKERS: tuple[str, ...] = (
     "control socket connect",
     "mux_client_hello_exchange",
@@ -2205,20 +2206,24 @@ class IphoneBridge:
 
     def check_environment(self) -> GuestEnvironmentInfo:
         """Inspect macOS version, architecture, Xcode, and iOS Simulator runtimes."""
-        proc = self.ssh.run(_ENV_PROBE_CMD, timeout=30.0, retry_on_stale_mux=True)
+        proc = self.ssh.run(_ENV_PROBE_CMD, timeout=_SIMCTL_LIST_TIMEOUT, retry_on_stale_mux=True)
         return parse_guest_environment(proc.stdout)
 
     def probe_environment_and_devices(
         self,
     ) -> tuple[GuestEnvironmentInfo, list[SimulatorDevice]]:
         """Collect guest macOS/Xcode environment and simulator device list in a single SSH call."""
-        proc = self.ssh.run(_ENV_AND_DEVICES_PROBE_CMD, timeout=30.0, retry_on_stale_mux=True)
+        proc = self.ssh.run(
+            _ENV_AND_DEVICES_PROBE_CMD, timeout=_SIMCTL_LIST_TIMEOUT, retry_on_stale_mux=True
+        )
         return parse_guest_environment_and_devices(proc.stdout)
 
     def list_devices(self) -> list[SimulatorDevice]:
         """List iOS Simulator devices on the macOS guest."""
         proc = self.ssh.run(
-            "xcrun simctl list devices --json", timeout=30.0, retry_on_stale_mux=True
+            "xcrun simctl list devices --json",
+            timeout=_SIMCTL_LIST_TIMEOUT,
+            retry_on_stale_mux=True,
         )
         return parse_simctl_devices(proc.stdout)
 

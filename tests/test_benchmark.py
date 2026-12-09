@@ -413,6 +413,12 @@ class TestRunVmBenchmark:
         assert report.smooth_verdict == "smooth"
         # 3 SSH RTT samples + 1 simctl list probe = 4 calls.
         assert mock_ssh_run.call_count == 4
+        for rtt_call in mock_ssh_run.call_args_list[:3]:
+            assert rtt_call.args == ("true",)
+            assert rtt_call.kwargs == {"timeout": 10.0, "retry_on_stale_mux": True}
+        simctl_call = mock_ssh_run.call_args_list[3]
+        assert simctl_call.args == ("xcrun simctl list devices --json",)
+        assert simctl_call.kwargs == {"timeout": 60.0, "retry_on_stale_mux": True}
         assert report.to_dict()["smooth_verdict"] == "smooth"
         assert report.to_dict()["screendump_format"] == "png"
 

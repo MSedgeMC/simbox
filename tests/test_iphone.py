@@ -9,6 +9,7 @@ import logging
 import os
 import shlex
 import shutil
+import signal
 import socket
 import stat
 import struct
@@ -29,6 +30,7 @@ from simbox.iphone import (
     _CONTROL_SOCKET_PATH_LIMIT,
     _ENV_AND_DEVICES_PROBE_CMD,
     _ENV_PROBE_CMD,
+    _SIMCTL_LIST_TIMEOUT,
     GuestSshClient,
     IphoneBridge,
     SshConfig,
@@ -60,6 +62,10 @@ def _controlled_bash_env(bin_dir: Path | None = None) -> dict[str, str]:
     env = {
         "PATH": ":".join(path_entries),
         "LC_ALL": "C",
+        "SIMBOX_SSHD_ETC_DIR": os.environ.get(
+            "SIMBOX_SSHD_ETC_DIR",
+            str(Path(tempfile.gettempdir()) / "_isolated_etc_ssh"),
+        ),
     }
     if "HOME" in os.environ:
         env["HOME"] = os.environ["HOME"]
@@ -2008,16 +2014,19 @@ class TestControlMasterMultiplexing:
         )
         bridge.check_environment()
         assert ssh_mock.run.call_args.kwargs.get("retry_on_stale_mux") is True
+        assert ssh_mock.run.call_args.kwargs.get("timeout") == _SIMCTL_LIST_TIMEOUT
 
         ssh_mock.run.return_value = _completed(stdout=json.dumps({"devices": {}}))
         bridge.list_devices()
         assert ssh_mock.run.call_args.kwargs.get("retry_on_stale_mux") is True
+        assert ssh_mock.run.call_args.kwargs.get("timeout") == _SIMCTL_LIST_TIMEOUT
 
         ssh_mock.run.return_value = _completed(
             stdout="MACOS_VERSION=27.2\nARCH=arm64\nSIMCTL_AVAILABLE=0\n"
         )
         bridge.probe_environment_and_devices()
         assert ssh_mock.run.call_args.kwargs.get("retry_on_stale_mux") is True
+        assert ssh_mock.run.call_args.kwargs.get("timeout") == _SIMCTL_LIST_TIMEOUT
 
         ssh_mock.run.return_value = _completed(stdout="ok\n")
         bridge.boot(SAMPLE_UDID)
@@ -3088,6 +3097,8 @@ class TestCompoundProbeFastXcodeAndDebloat:
         (bin_dir / "sudo").chmod(0o755)
 
         # 1. debloat-macos.sh piped into `bash -O compat32 -s -- --minimal-ui`
+        debloat_env = _controlled_bash_env(bin_dir)
+        debloat_env["SIMBOX_SSHD_ETC_DIR"] = str(tmp_path / "isolated_pipe_etc_ssh")
         debloat_res = importlib.resources.files("simbox.guest").joinpath("debloat-macos.sh")
         with importlib.resources.as_file(debloat_res) as script_path:
             proc_debloat = subprocess.run(
@@ -3095,7 +3106,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
                 input=script_path.read_text(encoding="utf-8"),
                 capture_output=True,
                 text=True,
-                env=_controlled_bash_env(bin_dir),
+                env=debloat_env,
                 check=False,
             )
         assert proc_debloat.returncode == 0, proc_debloat.stderr
@@ -3180,13 +3191,16 @@ class TestCompoundProbeFastXcodeAndDebloat:
         sudo_stub.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
         sudo_stub.chmod(0o755)
 
+        isolated_env = _controlled_bash_env(bin_dir)
+        isolated_env["SIMBOX_SSHD_ETC_DIR"] = str(tmp_path / "isolated_etc_ssh")
+
         with importlib.resources.as_file(resource) as script_path:
             # 1. Bash 3.2 syntax check
             syn = subprocess.run(
                 [_bash_executable(), "-O", "compat32", "-n", str(script_path)],
                 capture_output=True,
                 text=True,
-                env=_controlled_bash_env(bin_dir),
+                env=isolated_env,
                 check=False,
             )
             assert syn.returncode == 0, syn.stderr
@@ -3202,7 +3216,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
                 ],
                 capture_output=True,
                 text=True,
-                env=_controlled_bash_env(bin_dir),
+                env=isolated_env,
                 check=False,
             )
             assert proc_default.returncode == 0, proc_default.stderr
@@ -3210,9 +3224,18 @@ class TestCompoundProbeFastXcodeAndDebloat:
             assert "autohide-time-modifier" in default_calls
             assert "Assistant Enabled" in default_calls
             assert "idleTime" in default_calls
-            assert "reduceMotion" not in default_calls
-            assert "reduceTransparency" not in default_calls
-            assert "NSAutomaticWindowAnimationsEnabled" not in default_calls
+            assert "write com.apple.universalaccess reduceMotion -bool false" in default_calls
+            assert "write com.apple.universalaccess reduceTransparency -bool false" in default_calls
+            assert (
+                "write NSGlobalDomain NSAutomaticWindowAnimationsEnabled -bool true"
+                in default_calls
+            )
+            assert "reduceMotion -bool true" not in default_calls
+            assert "reduceTransparency -bool true" not in default_calls
+            assert "NSAutomaticWindowAnimationsEnabled -bool false" not in default_calls
+            assert "ui:restore-motion" in proc_default.stdout
+            assert "ui:restore-transparency" in proc_default.stdout
+            assert "ui:restore-window-anim" in proc_default.stdout
 
             # 3. Opt-in --minimal-ui run
             defaults_log.unlink()
@@ -3227,21 +3250,29 @@ class TestCompoundProbeFastXcodeAndDebloat:
                 ],
                 capture_output=True,
                 text=True,
-                env=_controlled_bash_env(bin_dir),
+                env=isolated_env,
                 check=False,
             )
             assert proc_min.returncode == 0, proc_min.stderr
             min_calls = defaults_log.read_text(encoding="utf-8")
-            assert "reduceMotion" in min_calls
-            assert "reduceTransparency" in min_calls
-            assert "NSAutomaticWindowAnimationsEnabled" in min_calls
+            assert "write com.apple.universalaccess reduceMotion -bool true" in min_calls
+            assert "write com.apple.universalaccess reduceTransparency -bool true" in min_calls
+            assert (
+                "write NSGlobalDomain NSAutomaticWindowAnimationsEnabled -bool false" in min_calls
+            )
+            assert "reduceMotion -bool false" not in min_calls
+            assert "reduceTransparency -bool false" not in min_calls
+            assert "NSAutomaticWindowAnimationsEnabled -bool true" not in min_calls
+            assert "ui:reduce-motion" in proc_min.stdout
+            assert "ui:reduce-transparency" in proc_min.stdout
+            assert "ui:disable-window-anim" in proc_min.stdout
 
             # 4. --help exits 0; unknown flag exits 2.
             help_proc = subprocess.run(
                 [_bash_executable(), str(script_path), "--help"],
                 capture_output=True,
                 text=True,
-                env=_controlled_bash_env(bin_dir),
+                env=isolated_env,
                 check=False,
             )
             assert help_proc.returncode == 0
@@ -3251,8 +3282,496 @@ class TestCompoundProbeFastXcodeAndDebloat:
                 [_bash_executable(), str(script_path), "--unknown-flag"],
                 capture_output=True,
                 text=True,
-                env=_controlled_bash_env(bin_dir),
+                env=isolated_env,
                 check=False,
             )
             assert bad_proc.returncode == 2
             assert "unknown option" in bad_proc.stderr
+
+    def test_debloat_script_wave2_sim_daemons_xcode_and_sshd_rollback_under_compat32(
+        self, tmp_path: Path
+    ) -> None:
+        resource = importlib.resources.files("simbox.guest").joinpath("debloat-macos.sh")
+        bin_dir = tmp_path / "wave2_bin"
+        bin_dir.mkdir()
+        call_log = tmp_path / "calls.log"
+        chmod_log = tmp_path / "chmod.log"
+        sshd_mode = tmp_path / "sshd_mode.txt"
+        sshd_mode.write_text("ok", encoding="utf-8")
+
+        etc_ssh = tmp_path / "etc_ssh"
+        sshd_conf_d = etc_ssh / "sshd_config.d"
+        sshd_conf_d.mkdir(parents=True)
+        (etc_ssh / "sshd_config").write_text(
+            "# comment\nInclude /etc/ssh/sshd_config.d/*\n", encoding="utf-8"
+        )
+
+        # Stub defaults, sysctl, launchctl, xcrun, sudo, sshd, mdutil, pmset, and chmod wrapper
+        (bin_dir / "defaults").write_text(
+            f'#!/bin/sh\ncat >/dev/null\necho "defaults $*" >> {shlex.quote(str(call_log))}\n',
+            encoding="utf-8",
+        )
+        (bin_dir / "sysctl").write_text(
+            "#!/bin/sh\ncat >/dev/null\necho 8\n",
+            encoding="utf-8",
+        )
+        (bin_dir / "launchctl").write_text(
+            f'#!/bin/sh\ncat >/dev/null\necho "launchctl $*" >> {shlex.quote(str(call_log))}\n',
+            encoding="utf-8",
+        )
+        (bin_dir / "xcrun").write_text(
+            f"#!/bin/sh\ncat >/dev/null\n"
+            f'echo "xcrun $*" >> {shlex.quote(str(call_log))}\n'
+            f'if [ "$1" = "simctl" ] && [ "$2" = "list" ]; then\n'
+            f'  echo "    iPhone 16 Pro (A1B2C3D4-1111-2222-3333-444455556666) (Booted)"\n'
+            f"fi\n",
+            encoding="utf-8",
+        )
+        (bin_dir / "sudo").write_text(
+            '#!/bin/sh\nif [ "$1" = "-n" ]; then shift; fi\nexec "$@"\n',
+            encoding="utf-8",
+        )
+        (bin_dir / "sshd").write_text(
+            f"#!/bin/sh\ncat >/dev/null\n"
+            f'echo "sshd $*" >> {shlex.quote(str(call_log))}\n'
+            f'mode="$(cat {shlex.quote(str(sshd_mode))})"\n'
+            f'if [ "$mode" = "fail" ]; then exit 1; fi\n'
+            f"exit 0\n",
+            encoding="utf-8",
+        )
+        real_chmod = next((p for p in ("/usr/bin/chmod", "/bin/chmod") if os.path.exists(p)), None)
+        assert real_chmod is not None, "chmod binary not found in /usr/bin or /bin"
+        (bin_dir / "chmod").write_text(
+            f"#!/bin/sh\n"
+            f'echo "$*" >> {shlex.quote(str(chmod_log))}\n'
+            f'exec {shlex.quote(real_chmod)} "$@"\n',
+            encoding="utf-8",
+        )
+        for tool in ("mdutil", "pmset"):
+            (bin_dir / tool).write_text("#!/bin/sh\ncat >/dev/null\nexit 0\n", encoding="utf-8")
+        for script in bin_dir.iterdir():
+            script.chmod(0o755)
+
+        env = _controlled_bash_env(bin_dir)
+        env["SIMBOX_SSHD_ETC_DIR"] = str(etc_ssh)
+
+        with importlib.resources.as_file(resource) as script_path:
+            script_text = script_path.read_text(encoding="utf-8")
+
+            # 1. Full piped execution under compat32
+            proc = subprocess.run(
+                [_bash_executable(), "-O", "compat32", "-s", "--"],
+                input=script_text,
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            assert proc.returncode == 0, proc.stderr
+            calls = call_log.read_text(encoding="utf-8")
+            assert (
+                "xcrun simctl spawn A1B2C3D4-1111-2222-3333-444455556666 "
+                "launchctl disable user/foreground/com.apple.mediaanalysisd"
+            ) in calls
+            assert (
+                "xcrun simctl spawn A1B2C3D4-1111-2222-3333-444455556666 "
+                "launchctl remove com.apple.siriknowledged"
+            ) in calls
+            assert "launchctl disable system/com.apple.SubmitDiagInfo" in calls
+            # hw.ncpu=8 must be clamped to 4 for 8 GiB RAM VMs
+            assert (
+                "defaults write com.apple.dt.Xcode "
+                "IDEBuildOperationMaxNumberOfConcurrentCompileTasks -int 4"
+            ) in calls
+            # BSD chmod syntax: -- BEFORE mode 644
+            chmod_calls = chmod_log.read_text(encoding="utf-8")
+            assert "-- 644 " in chmod_calls
+            # sshd_config.d/99-simbox.conf installed & validated via sshd -t
+            conf_file = sshd_conf_d / "99-simbox.conf"
+            assert conf_file.is_file()
+            conf_text = conf_file.read_text(encoding="utf-8")
+            assert "UseDNS no" in conf_text
+            assert "MaxSessions 32" in conf_text
+            assert "MaxStartups 32:30:64" in conf_text
+            assert "sshd -t -f " in calls
+            # Empty SKIPPED array must print zero stray blank bullets under Bash 3.2
+            assert "Skipped/Warnings (0):" in proc.stdout
+            assert "\n  - " not in proc.stdout
+
+            # 2. Failed sshd -t rolls back to previous 99-simbox.conf cleanly
+            conf_file.write_text("# original backup content\n", encoding="utf-8")
+            sshd_mode.write_text("fail", encoding="utf-8")
+            call_log.unlink()
+            proc_rb = subprocess.run(
+                [
+                    _bash_executable(),
+                    "-O",
+                    "compat32",
+                    "-s",
+                    "--",
+                    "--no-sim-tune",
+                ],
+                input=script_text,
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            assert proc_rb.returncode == 0, proc_rb.stderr
+            assert conf_file.read_text(encoding="utf-8") == "# original backup content\n"
+            assert "rolled back" in proc_rb.stdout
+            assert "xcrun simctl spawn" not in call_log.read_text(encoding="utf-8")
+
+            # 3. Explicit --sim-udid targets only that UDID; invalid --sim-udid exits 2
+            call_log.unlink()
+            proc_udid = subprocess.run(
+                [
+                    _bash_executable(),
+                    "-O",
+                    "compat32",
+                    "-s",
+                    "--",
+                    "--sim-udid",
+                    "DEADBEEF-0000-1111-2222-333344445555",
+                ],
+                input=script_text,
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            assert proc_udid.returncode == 0, proc_udid.stderr
+            assert "DEADBEEF-0000-1111-2222-333344445555" in call_log.read_text(encoding="utf-8")
+
+            bad_udid = subprocess.run(
+                [_bash_executable(), "-O", "compat32", "-s", "--", "--sim-udid", "-evil"],
+                input=script_text,
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            assert bad_udid.returncode == 2
+            assert "invalid --sim-udid" in bad_udid.stderr
+
+    def test_debloat_script_hardening_sshd_modes_symlinks_uuid_ncpu_and_case_insensitive_include(
+        self, tmp_path: Path
+    ) -> None:
+        resource = importlib.resources.files("simbox.guest").joinpath("debloat-macos.sh")
+        bin_dir = tmp_path / "harden_bin"
+        bin_dir.mkdir()
+        call_log = tmp_path / "harden_calls.log"
+        sshd_mode = tmp_path / "sshd_mode.txt"
+        sshd_mode.write_text("fail", encoding="utf-8")
+
+        etc_ssh = tmp_path / "etc_ssh"
+        sshd_conf_d = etc_ssh / "sshd_config.d"
+        sshd_conf_d.mkdir(parents=True)
+        # Case-insensitive `include` directive with *.conf glob
+        (etc_ssh / "sshd_config").write_text(
+            'include "/etc/ssh/sshd_config.d/*.conf"\n', encoding="utf-8"
+        )
+
+        (bin_dir / "defaults").write_text(
+            f'#!/bin/sh\ncat >/dev/null\necho "defaults $*" >> {shlex.quote(str(call_log))}\n',
+            encoding="utf-8",
+        )
+        # Leading-zero ncpu ("08") must NOT trigger bash octal error and must clamp to 4
+        (bin_dir / "sysctl").write_text("#!/bin/sh\ncat >/dev/null\necho 08\n", encoding="utf-8")
+        (bin_dir / "launchctl").write_text("#!/bin/sh\ncat >/dev/null\nexit 0\n", encoding="utf-8")
+        # Parenthesized simulator device name + non-UUID noise
+        (bin_dir / "xcrun").write_text(
+            f"#!/bin/sh\ncat >/dev/null\n"
+            f'echo "xcrun $*" >> {shlex.quote(str(call_log))}\n'
+            f'if [ "$1" = "simctl" ] && [ "$2" = "list" ]; then\n'
+            f'  echo "    iPhone 17 Pro (Test) (A1B2C3D4-1111-2222-3333-444455556666) (Booted)"\n'
+            f'  echo "    Bogus (NOT-A-UUID) (Booted)"\n'
+            f"fi\n",
+            encoding="utf-8",
+        )
+        (bin_dir / "sudo").write_text(
+            '#!/bin/sh\nif [ "$1" = "-n" ]; then shift; fi\nexec "$@"\n',
+            encoding="utf-8",
+        )
+        (bin_dir / "sshd").write_text(
+            f"#!/bin/sh\ncat >/dev/null\n"
+            f'mode="$(cat {shlex.quote(str(sshd_mode))})"\n'
+            f'if [ "$mode" = "fail" ]; then exit 1; fi\n'
+            f"exit 0\n",
+            encoding="utf-8",
+        )
+        for tool in ("mdutil", "pmset"):
+            (bin_dir / tool).write_text("#!/bin/sh\ncat >/dev/null\nexit 0\n", encoding="utf-8")
+        for script in bin_dir.iterdir():
+            script.chmod(0o755)
+
+        env = _controlled_bash_env(bin_dir)
+        env["SIMBOX_SSHD_ETC_DIR"] = str(etc_ssh)
+
+        with importlib.resources.as_file(resource) as script_path:
+            script_text = script_path.read_text(encoding="utf-8")
+
+            # 1. Newly created 99-simbox.conf is deleted on sshd -t failure; no temp files left;
+            # leading-zero 08 clamped to 4; parenthesized device name UUID extracted cleanly.
+            conf_file = sshd_conf_d / "99-simbox.conf"
+            assert not conf_file.exists()
+            proc_new_fail = subprocess.run(
+                [_bash_executable(), "-O", "compat32", "-s", "--"],
+                input=script_text,
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            assert proc_new_fail.returncode == 0, proc_new_fail.stderr
+            assert not conf_file.exists()
+            assert list(sshd_conf_d.iterdir()) == []
+            assert "rolled back" in proc_new_fail.stdout
+            calls = call_log.read_text(encoding="utf-8")
+            assert "A1B2C3D4-1111-2222-3333-444455556666" in calls
+            assert "NOT-A-UUID" not in calls
+            assert "IDEBuildOperationMaxNumberOfConcurrentCompileTasks -int 4" in calls
+
+            # 2. Existing 99-simbox.conf with mode 0600 preserves exact mode 0600 on rollback
+            conf_file.write_text("# secret custom config\n", encoding="utf-8")
+            conf_file.chmod(0o600)
+            proc_keep_mode = subprocess.run(
+                [_bash_executable(), "-O", "compat32", "-s", "--", "--no-sim-tune"],
+                input=script_text,
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            assert proc_keep_mode.returncode == 0, proc_keep_mode.stderr
+            assert conf_file.read_text(encoding="utf-8") == "# secret custom config\n"
+            assert (conf_file.stat().st_mode & 0o777) == 0o600
+            assert [p.name for p in sshd_conf_d.iterdir()] == ["99-simbox.conf"]
+
+            # 3. Symlinked or directory 99-simbox.conf is rejected without modification
+            sshd_mode.write_text("ok", encoding="utf-8")
+            outside_target = tmp_path / "outside_sshd.conf"
+            outside_target.write_text("# untouched\n", encoding="utf-8")
+            conf_file.unlink()
+            conf_file.symlink_to(outside_target)
+            proc_sym = subprocess.run(
+                [_bash_executable(), "-O", "compat32", "-s", "--", "--no-sim-tune"],
+                input=script_text,
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            assert proc_sym.returncode == 0, proc_sym.stderr
+            assert "symlink or non-regular file" in proc_sym.stdout
+            assert outside_target.read_text(encoding="utf-8") == "# untouched\n"
+
+            conf_file.unlink()
+            conf_file.mkdir()
+            proc_dir = subprocess.run(
+                [_bash_executable(), "-O", "compat32", "-s", "--", "--no-sim-tune"],
+                input=script_text,
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            assert proc_dir.returncode == 0, proc_dir.stderr
+            assert "symlink or non-regular file" in proc_dir.stdout
+            assert conf_file.is_dir()
+            conf_file.rmdir()
+
+            # 4. Failed rollback preserves backup_tmp intact and reports its exact path
+            conf_file.write_text("# original keep me\n", encoding="utf-8")
+            conf_file.chmod(0o600)
+            sshd_mode.write_text("fail", encoding="utf-8")
+            real_mv = next((p for p in ("/usr/bin/mv", "/bin/mv") if os.path.exists(p)), None)
+            assert real_mv is not None
+            mv_count = tmp_path / "mv_count.txt"
+            mv_count.write_text("0", encoding="utf-8")
+            (bin_dir / "mv").write_text(
+                f"#!/bin/sh\n"
+                f'n="$(cat {shlex.quote(str(mv_count))})"\n'
+                f'n="$((n + 1))"\n'
+                f'echo "$n" > {shlex.quote(str(mv_count))}\n'
+                f'if [ "$n" -eq 2 ]; then exit 1; fi\n'
+                f'exec {shlex.quote(real_mv)} "$@"\n',
+                encoding="utf-8",
+            )
+            (bin_dir / "mv").chmod(0o755)
+            proc_rb_fail = subprocess.run(
+                [_bash_executable(), "-O", "compat32", "-s", "--", "--no-sim-tune"],
+                input=script_text,
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            assert proc_rb_fail.returncode == 0, proc_rb_fail.stderr
+            preserved = [p for p in sshd_conf_d.iterdir() if p.name.startswith(".99-simbox.tmp.")]
+            assert len(preserved) == 1
+            assert preserved[0].read_text(encoding="utf-8") == "# original keep me\n"
+            assert str(preserved[0]) in proc_rb_fail.stderr
+            assert str(preserved[0]) in proc_rb_fail.stdout
+            (bin_dir / "mv").unlink()
+            preserved[0].unlink()
+            conf_file.unlink()
+
+            # 5. Symlinked sshd_config is rejected without touching sshd_config.d
+            sshd_mode.write_text("ok", encoding="utf-8")
+            real_sshd_conf = tmp_path / "real_sshd_config"
+            real_sshd_conf.write_text('include "/etc/ssh/sshd_config.d/*.conf"\n', encoding="utf-8")
+            (etc_ssh / "sshd_config").unlink()
+            (etc_ssh / "sshd_config").symlink_to(real_sshd_conf)
+            proc_sym_conf = subprocess.run(
+                [_bash_executable(), "-O", "compat32", "-s", "--", "--no-sim-tune"],
+                input=script_text,
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            assert proc_sym_conf.returncode == 0, proc_sym_conf.stderr
+            assert not conf_file.exists()
+
+            # 6. Strict 8-4-4-4-12 UUID validation rejects non-UUID hex strings
+            for bad_uuid in ("DEADBEEF", "12345678-1234-1234-1234-1234567890A", "1234-5678"):
+                proc_bad = subprocess.run(
+                    [_bash_executable(), "-O", "compat32", "-s", "--", "--sim-udid", bad_uuid],
+                    input=script_text,
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    check=False,
+                )
+                assert proc_bad.returncode == 2
+                assert "invalid --sim-udid" in proc_bad.stderr
+
+    def test_debloat_script_sshd_rm_rollback_failure_signal_backup_and_empty_applied(
+        self, tmp_path: Path
+    ) -> None:
+        resource = importlib.resources.files("simbox.guest").joinpath("debloat-macos.sh")
+        bin_dir = tmp_path / "polish_bin"
+        bin_dir.mkdir()
+        etc_ssh = tmp_path / "etc_ssh"
+        sshd_conf_d = etc_ssh / "sshd_config.d"
+        sshd_conf_d.mkdir(parents=True)
+        (etc_ssh / "sshd_config").write_text(
+            'include "/etc/ssh/sshd_config.d/*.conf"\n', encoding="utf-8"
+        )
+        conf_file = sshd_conf_d / "99-simbox.conf"
+
+        for tool in ("defaults", "launchctl", "mdutil", "pmset"):
+            (bin_dir / tool).write_text("#!/bin/sh\ncat >/dev/null\nexit 0\n", encoding="utf-8")
+        (bin_dir / "sysctl").write_text("#!/bin/sh\ncat >/dev/null\necho 4\n", encoding="utf-8")
+        (bin_dir / "sudo").write_text(
+            '#!/bin/sh\nif [ "$1" = "-n" ]; then shift; fi\nexec "$@"\n',
+            encoding="utf-8",
+        )
+        (bin_dir / "sshd").write_text("#!/bin/sh\ncat >/dev/null\nexit 1\n", encoding="utf-8")
+
+        real_rm = next((p for p in ("/usr/bin/rm", "/bin/rm") if os.path.exists(p)), None)
+        assert real_rm is not None
+        (bin_dir / "rm").write_text(
+            f"#!/bin/sh\n"
+            f'for arg in "$@"; do\n'
+            f'  case "$arg" in\n'
+            f"    */99-simbox.conf) exit 1 ;;\n"
+            f"  esac\n"
+            f"done\n"
+            f'exec {shlex.quote(real_rm)} "$@"\n',
+            encoding="utf-8",
+        )
+        for script in bin_dir.iterdir():
+            script.chmod(0o755)
+
+        env = _controlled_bash_env(bin_dir)
+        env["SIMBOX_SSHD_ETC_DIR"] = str(etc_ssh)
+
+        with importlib.resources.as_file(resource) as script_path:
+            script_text = script_path.read_text(encoding="utf-8")
+
+            # 1. Newly-created 99-simbox.conf rm failure reports rollback failure (not rolled back)
+            assert not conf_file.exists()
+            proc_rm_fail = subprocess.run(
+                [_bash_executable(), "-O", "compat32", "-s", "--", "--no-sim-tune"],
+                input=script_text,
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            assert proc_rm_fail.returncode == 0, proc_rm_fail.stderr
+            assert "rollback failed" in proc_rm_fail.stdout
+            assert "could not remove" in proc_rm_fail.stdout
+            assert "rollback failed" in proc_rm_fail.stderr
+            assert "rolled back" not in proc_rm_fail.stdout
+            (bin_dir / "rm").unlink()
+            conf_file.unlink()
+
+            # 2. Signal during sshd -t preserves pre-existing backup on disk
+            conf_file.write_text("# pre-signal original\n", encoding="utf-8")
+            ready_file = tmp_path / "sshd_ready"
+            ready_tmp = tmp_path / "sshd_ready.tmp"
+            (bin_dir / "sshd").write_text(
+                f"#!/bin/sh\ncat >/dev/null\n"
+                f"echo ready > {shlex.quote(str(ready_tmp))}\n"
+                f"mv -f {shlex.quote(str(ready_tmp))} {shlex.quote(str(ready_file))}\n"
+                f"sleep 30\n",
+                encoding="utf-8",
+            )
+            (bin_dir / "sshd").chmod(0o755)
+
+            proc_sig = subprocess.Popen(
+                [_bash_executable(), "-O", "compat32", "-s", "--", "--no-sim-tune"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+                start_new_session=True,
+            )
+            try:
+                assert proc_sig.stdin is not None
+                proc_sig.stdin.write(script_text)
+                proc_sig.stdin.close()
+                deadline = time.monotonic() + 10.0
+                while not ready_file.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                assert ready_file.exists(), "sshd stub did not reach validation step"
+                os.killpg(proc_sig.pid, signal.SIGTERM)
+                proc_sig.wait(timeout=10.0)
+            finally:
+                if proc_sig.poll() is None:
+                    with contextlib.suppress(OSError):
+                        os.killpg(proc_sig.pid, signal.SIGKILL)
+                    proc_sig.wait(timeout=5.0)
+                if proc_sig.stdout is not None:
+                    proc_sig.stdout.close()
+                if proc_sig.stderr is not None:
+                    proc_sig.stderr.close()
+
+            preserved = [p for p in sshd_conf_d.iterdir() if p.name.startswith(".99-simbox.tmp.")]
+            assert len(preserved) == 1
+            assert preserved[0].read_text(encoding="utf-8") == "# pre-signal original\n"
+
+            # 3. Empty APPLIED array prints zero stray blank bullets under Bash 3.2
+            empty_bin = tmp_path / "empty_applied_bin"
+            empty_bin.mkdir()
+            for tool in ("defaults", "launchctl", "mdutil", "pmset", "sudo", "xcrun", "sshd"):
+                t = empty_bin / tool
+                t.write_text("#!/bin/sh\ncat >/dev/null\nexit 1\n", encoding="utf-8")
+                t.chmod(0o755)
+            empty_env = _controlled_bash_env(empty_bin)
+            empty_env["SIMBOX_SSHD_ETC_DIR"] = str(tmp_path / "missing_etc_ssh")
+            proc_empty = subprocess.run(
+                [_bash_executable(), "-O", "compat32", "-s", "--", "--no-sim-tune"],
+                input=script_text,
+                capture_output=True,
+                text=True,
+                env=empty_env,
+                check=False,
+            )
+            assert proc_empty.returncode == 0, proc_empty.stderr
+            assert "Applied (0):" in proc_empty.stdout
+            assert "\n  + " not in proc_empty.stdout

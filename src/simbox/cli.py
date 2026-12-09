@@ -4,6 +4,7 @@ import argparse
 import contextlib
 import importlib.resources
 import json
+import re
 import sys
 from collections.abc import Iterator, Sequence
 from pathlib import Path
@@ -37,10 +38,27 @@ from simbox.iphone import (
     render_ssh_config_entry,
 )
 from simbox.macos27 import EacsMonitorResult, orchestrate_eacs_first_boot
+from simbox.optimize import (
+    VALID_DISK_CONTROLLERS,
+    OptimizeReport,
+    PinResult,
+    optimize_vm,
+    pin_vm_threads,
+)
 from simbox.paths import SimboxPaths
 from simbox.profiles import VmProfile, get_profile, list_profiles
 from simbox.smoke import SmokeTestResult, run_iphone_smoke_test
-from simbox.vm import VmManager, get_vm_record, parse_snapshot_list, validate_vm_name
+from simbox.vm import (
+    VmManager,
+    VmWakeResult,
+    get_vm_record,
+    parse_snapshot_list,
+    validate_vm_name,
+)
+
+_SIM_UDID_RE = re.compile(
+    r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\Z"
+)
 
 
 def _print_json(payload: Any) -> None:
@@ -281,6 +299,51 @@ def _format_smoke_result(result: SmokeTestResult) -> str:
     return "\n".join(lines)
 
 
+def _format_pin_result(result: PinResult) -> str:
+    pin_pairs = ", ".join(f"vCPU{k}->CPU{v}" for k, v in sorted(result.vcpu_pin_map.items()))
+    io_str = ",".join(str(c) for c in result.io_cpus)
+    return "\n".join(
+        [
+            f"Pinned VM '{result.vm_name}' (pid={result.pid})",
+            f"  vCPUs:          {pin_pairs or '-'}",
+            f"  Helper threads: {result.other_threads_pinned} pinned to CPUs [{io_str}]",
+        ]
+    )
+
+
+def _format_wake_result(result: VmWakeResult) -> str:
+    lines = [
+        f"Woke VM '{result.vm_name}' (action={result.action}, "
+        f"status={result.status.get('status', 'running')}, elapsed={result.elapsed_ms:.1f} ms)",
+    ]
+    if result.pinned:
+        lines.append("  Pinning:  1:1 physical-core vCPU pinning applied")
+    if result.ssh_ready_ms is not None:
+        lines.append(f"  SSH:      ready in {result.ssh_ready_ms:.1f} ms")
+    return "\n".join(lines)
+
+
+def _format_optimize_report(report: OptimizeReport) -> str:
+    state = "running" if report.running else "stopped"
+    lines = [
+        f"Optimization Report for VM '{report.vm_name}' ({report.profile}, {state})",
+    ]
+    badges = {
+        "applied": "[DONE]",
+        "already_optimal": "[OK]  ",
+        "skipped": "[SKIP]",
+        "failed": "[FAIL]",
+    }
+    for step in report.steps:
+        badge = badges.get(step.status, f"[{step.status.upper()}]")
+        lines.append(f"  {badge} {step.name:<18} {step.detail}")
+    if report.notes:
+        lines.append("  Notes:")
+        for note in report.notes:
+            lines.append(f"    - {note}")
+    return "\n".join(lines)
+
+
 def _add_ssh_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--user", default=None, help="Guest SSH username (default from VM state).")
     parser.add_argument("--port", type=int, default=None, help="Guest SSH forwarded port.")
@@ -319,7 +382,13 @@ def _build_ssh_config(
     clean_name = validate_vm_name(vm_name)
     record = get_vm_record(paths, clean_name)
     user = args.user if args.user is not None else (record.ssh_user if record else "simbox")
-    port = args.port if args.port is not None else (record.ssh_port if record else 2222)
+    if args.port is not None:
+        port = args.port
+    elif record is not None:
+        port = record.ssh_port
+    else:
+        resolved_port = VmManager(paths)._resolve_vm_toml_ssh_port(clean_name)
+        port = resolved_port if resolved_port is not None else 2222
     identity = _optional_cli_path(args.identity, "--identity", err_cls=SshError)
     return SshConfig(
         host="127.0.0.1",
@@ -393,6 +462,11 @@ def _register_vm_parsers(subparsers: argparse._SubParsersAction[argparse.Argumen
     vm_start = vm_sub.add_parser("start", help="Start a VM.")
     vm_start.add_argument("name", help="VM name.")
     vm_start.add_argument("--headless", action="store_true", help="Start without display window.")
+    vm_start.add_argument(
+        "--pin",
+        action="store_true",
+        help="Pin guest vCPUs 1:1 to physical host cores after start.",
+    )
 
     vm_stop = vm_sub.add_parser("stop", help="Stop or power off a VM.")
     vm_stop.add_argument("name", help="VM name.")
@@ -409,6 +483,120 @@ def _register_vm_parsers(subparsers: argparse._SubParsersAction[argparse.Argumen
     vm_unpause = vm_sub.add_parser("unpause", help="Resume a QMP-paused VM via QMP.")
     vm_unpause.add_argument("name", help="VM name.")
     vm_unpause.add_argument("--json", action="store_true", help="Output JSON.")
+
+    vm_standby = vm_sub.add_parser(
+        "standby",
+        help="Pause a running VM into 0%% CPU standby via QMP.",
+    )
+    vm_standby.add_argument("name", help="VM name.")
+    vm_standby.add_argument("--json", action="store_true", help="Output JSON.")
+
+    vm_wake = vm_sub.add_parser(
+        "wake",
+        help="Resume a QMP-paused VM or start a stopped VM (defaults to headless start).",
+    )
+    vm_wake.add_argument("name", help="VM name.")
+    vm_wake.add_argument(
+        "--headless",
+        action="store_true",
+        help="Start without display window if stopped (default).",
+    )
+    vm_wake.add_argument(
+        "--windowed",
+        action="store_true",
+        help="Start with display window if stopped.",
+    )
+    vm_wake.add_argument(
+        "--wait-ssh",
+        action="store_true",
+        help="Wait until guest SSH is reachable before returning.",
+    )
+    vm_wake.add_argument(
+        "--pin",
+        action="store_true",
+        help="Pin guest vCPUs 1:1 to physical host cores after waking.",
+    )
+    vm_wake.add_argument(
+        "--timeout",
+        type=float,
+        default=120.0,
+        help="Total timeout in seconds for wake/SSH readiness (default: 120).",
+    )
+    _add_ssh_options(vm_wake)
+    vm_wake.add_argument("--json", action="store_true", help="Output JSON.")
+
+    vm_pin = vm_sub.add_parser(
+        "pin",
+        help="Pin a running VM's guest vCPU threads 1:1 to physical host cores.",
+    )
+    vm_pin.add_argument("name", help="VM name.")
+    vm_pin.add_argument("--json", action="store_true", help="Output JSON.")
+
+    vm_optimize = vm_sub.add_parser(
+        "optimize",
+        help="Apply lossless host, storage, CPUID, pinning, and optional guest optimizations.",
+    )
+    vm_optimize.add_argument("name", help="VM name.")
+    vm_optimize.add_argument("--cpus", type=int, default=None, help="Set vCPU count (stopped VM).")
+    vm_optimize.add_argument(
+        "--memory",
+        type=int,
+        default=None,
+        help="Set VM RAM in GiB (stopped VM).",
+    )
+    vm_optimize.add_argument(
+        "--disk-controller",
+        choices=sorted(VALID_DISK_CONTROLLERS),
+        default=None,
+        help="Set x86_64 disk controller (stopped VM).",
+    )
+    vm_optimize.add_argument(
+        "--defrag",
+        action="store_true",
+        help="Defragment btrfs VM disk (stopped VM without reflink snapshots only).",
+    )
+    vm_optimize.add_argument(
+        "--live-only",
+        action="store_true",
+        help="Apply only live-safe optimizations (skip offline reims-ctl/vm.toml changes).",
+    )
+    vm_optimize.add_argument(
+        "--no-pin",
+        action="store_true",
+        help="Skip live 1:1 vCPU thread pinning.",
+    )
+    vm_optimize.add_argument(
+        "--no-cpuid",
+        action="store_true",
+        help="Skip safe x86_64 CPUID flag additions in vm.toml.",
+    )
+    vm_optimize.add_argument(
+        "--keep-log-level",
+        action="store_true",
+        help="Keep current REIMS_VGPU_LOG level instead of tuning it.",
+    )
+    vm_optimize.add_argument(
+        "--no-shader-cache",
+        action="store_true",
+        help="Skip setting MESA_SHADER_CACHE_MAX_SIZE=4G.",
+    )
+    vm_optimize.add_argument(
+        "--guest",
+        action="store_true",
+        help="Also run lossless macOS & iOS Simulator guest optimization over SSH.",
+    )
+    vm_optimize.add_argument(
+        "--minimal-ui",
+        action="store_true",
+        help="With --guest, also opt in to disabling macOS transparency/motion/animations.",
+    )
+    vm_optimize.add_argument(
+        "--no-sim-tune",
+        action="store_true",
+        help="With --guest, skip iOS Simulator background daemon throttling.",
+    )
+    _add_ssh_options(vm_optimize)
+    vm_optimize.add_argument("--json", action="store_true", help="Output JSON.")
 
     vm_screendump = vm_sub.add_parser("screendump", help="Capture VM framebuffer via QMP.")
     vm_screendump.add_argument("name", help="VM name.")
@@ -499,6 +687,16 @@ def _register_vm_parsers(subparsers: argparse._SubParsersAction[argparse.Argumen
         "--minimal-ui",
         action="store_true",
         help="Also disable macOS transparency, motion, and window animations.",
+    )
+    vm_debloat.add_argument(
+        "--no-sim-tune",
+        action="store_true",
+        help="Skip iOS Simulator zero-feature-loss daemon throttling.",
+    )
+    vm_debloat.add_argument(
+        "--sim-udid",
+        default=None,
+        help="Target a specific iOS Simulator UDID for daemon throttling.",
     )
     _add_ssh_options(vm_debloat)
 
@@ -805,7 +1003,7 @@ def _handle_vm_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
         return 0
 
     if args.vm_cmd == "start":
-        _print_output(mgr.start_vm(args.name, headless=args.headless))
+        _print_output(mgr.start_vm(args.name, headless=args.headless, pin=args.pin))
         return 0
 
     if args.vm_cmd == "stop":
@@ -831,6 +1029,101 @@ def _handle_vm_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
         else:
             print(f"Resumed VM '{args.name}' via QMP (status={status.get('status', 'running')})")
         return 0
+
+    if args.vm_cmd == "standby":
+        standby_res = mgr.standby_vm(args.name)
+        if args.json:
+            _print_json({"ok": True, **standby_res})
+        else:
+            print(
+                f"Placed VM '{standby_res['vm_name']}' into standby "
+                f"(status={standby_res['status']}, elapsed={standby_res['elapsed_ms']:.1f} ms)"
+            )
+        return 0
+
+    if args.vm_cmd == "wake":
+        if args.headless and args.windowed:
+            raise VmError(
+                "Cannot combine --headless with --windowed",
+                hint="Pass either --headless (default) or --windowed.",
+            )
+        if not args.wait_ssh:
+            ssh_only: list[str] = []
+            if args.user is not None:
+                ssh_only.append("--user")
+            if args.port is not None:
+                ssh_only.append("--port")
+            if args.identity is not None:
+                ssh_only.append("--identity")
+            if ssh_only:
+                raise VmError(
+                    f"{', '.join(ssh_only)} can only be used with --wait-ssh",
+                    hint="Pass --wait-ssh when specifying SSH options for 'simbox vm wake'.",
+                )
+        ssh_cfg = _build_ssh_config(paths, args.name, args) if args.wait_ssh else None
+        wake_res = mgr.wake_vm(
+            args.name,
+            headless=not args.windowed,
+            wait_ssh=args.wait_ssh,
+            ssh_config=ssh_cfg,
+            timeout=args.timeout,
+            pin=args.pin,
+        )
+        if args.json:
+            _print_json({"ok": True, **wake_res.to_dict()})
+        else:
+            print(_format_wake_result(wake_res))
+        return 0
+
+    if args.vm_cmd == "pin":
+        pin_res = pin_vm_threads(mgr, args.name)
+        if args.json:
+            _print_json({"ok": True, **pin_res.to_dict()})
+        else:
+            print(_format_pin_result(pin_res))
+        return 0
+
+    if args.vm_cmd == "optimize":
+        if not args.guest:
+            guest_only: list[str] = []
+            if args.minimal_ui:
+                guest_only.append("--minimal-ui")
+            if args.no_sim_tune:
+                guest_only.append("--no-sim-tune")
+            if args.user is not None:
+                guest_only.append("--user")
+            if args.port is not None:
+                guest_only.append("--port")
+            if args.identity is not None:
+                guest_only.append("--identity")
+            if guest_only:
+                raise VmError(
+                    f"{', '.join(guest_only)} can only be used with --guest",
+                    hint="Pass --guest to apply guest optimization or SSH connection flags.",
+                )
+        ssh_cfg = _build_ssh_config(paths, args.name, args) if args.guest else None
+        opt_report = optimize_vm(
+            mgr,
+            args.name,
+            cpus=args.cpus,
+            memory_gb=args.memory,
+            disk_controller=args.disk_controller,
+            defrag=args.defrag,
+            live_only=args.live_only,
+            pin=not args.no_pin,
+            cpuid=not args.no_cpuid,
+            tune_log_level=not args.keep_log_level,
+            shader_cache=not args.no_shader_cache,
+            guest=args.guest,
+            minimal_ui=args.minimal_ui,
+            sim_tune=not args.no_sim_tune,
+            ssh_config=ssh_cfg,
+        )
+        if args.json:
+            _print_json(opt_report.to_dict())
+        else:
+            print(_format_optimize_report(opt_report))
+        return 0 if opt_report.ok else 1
 
     if args.vm_cmd == "screendump":
         saved = mgr.screendump_vm(args.name, _require_cli_path(args.out, "--out"), fmt=args.format)
@@ -892,7 +1185,18 @@ def _handle_vm_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
 
     if args.vm_cmd == "debloat":
         ssh_cfg = _build_ssh_config(paths, args.name, args)
-        script_args = ["--minimal-ui"] if args.minimal_ui else []
+        script_args: list[str] = []
+        if args.minimal_ui:
+            script_args.append("--minimal-ui")
+        if args.no_sim_tune:
+            script_args.append("--no-sim-tune")
+        if args.sim_udid is not None:
+            if not _SIM_UDID_RE.match(args.sim_udid):
+                raise IphoneBridgeError(
+                    f"Invalid --sim-udid value: {args.sim_udid!r}",
+                    hint="Provide a hexadecimal iOS Simulator UDID (e.g. A1B2C3D4-...).",
+                )
+            script_args.extend(["--sim-udid", args.sim_udid])
         bridge = IphoneBridge(GuestSshClient(ssh_cfg))
         with _resolve_guest_script("debloat-macos.sh", paths) as script:
             _print_output(bridge.run_guest_script(script, args=script_args))

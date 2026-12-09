@@ -68,12 +68,13 @@ class TestBuiltinProfiles:
         assert p.macos_version == "26.6"
         assert p.arch is Architecture.X86_64
         assert p.accelerator is Accelerator.KVM
-        assert p.cpus == 8
+        assert p.cpus == 4
         assert p.memory_gb == 8
         assert p.disk_gb == 100
         assert p.min_free_gb == 80
         assert p.ssh_port == 2223
         assert p.experimental is False
+        assert "4-vCPU" in p.notes
 
     def test_macos27_x64_hybrid_spec(self) -> None:
         p = get_profile("macos27-x64-hybrid")
@@ -168,15 +169,15 @@ class TestRecommendResources:
     def test_ample_host_does_not_clamp(self) -> None:
         profile = get_profile("macos26-x64")
         rec = recommend_resources(profile, host_cpus=16, host_ram_gb=32.0)
-        assert rec.cpus == 8
+        assert rec.cpus == 4
         assert rec.memory_gb == 8
         assert rec.clamped is False
         assert rec.notes == ()
 
     def test_tight_host_clamps_both_cpus_and_ram(self) -> None:
         profile = get_profile("macos26-x64")
-        rec = recommend_resources(profile, host_cpus=6, host_ram_gb=8.0)
-        assert rec.cpus == 4  # leaves 2 host CPUs
+        rec = recommend_resources(profile, host_cpus=4, host_ram_gb=8.0)
+        assert rec.cpus == 2  # leaves 2 host CPUs
         assert rec.memory_gb == 4  # leaves 4 GiB host RAM
         assert rec.clamped is True
         assert len(rec.notes) == 2
