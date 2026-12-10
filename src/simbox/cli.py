@@ -29,18 +29,23 @@ if TYPE_CHECKING:
     )
     from simbox.macos27 import EacsMonitorResult
     from simbox.optimize import OptimizeReport, PinResult
-    from simbox.profiles import VmProfile
+    from simbox.profiles import MacDisplayPreset, VmProfile
     from simbox.smoke import SmokeTestResult
-    from simbox.vm import VmWakeResult
+    from simbox.vm import VmStandbyBenchmarkResult, VmWakeResult
     from simbox.x86sim import (
+        DarlingCliSummary,
         NativeBenchmarkResult,
         NativeBootResult,
+        NativeDevicePreset,
+        NativeDuoReadiness,
         X86SimDevice,
         X86SimDeviceModel,
         X86SimGpuReport,
         X86SimInstallStatus,
+        X86SimPair,
         X86SimReadiness,
         X86SimRuntime,
+        X86SimRuntimeDeleteResult,
     )
 
 _DISK_CONTROLLER_CHOICES: tuple[str, ...] = ("ahci", "nvme", "virtio")
@@ -76,12 +81,16 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     "PinResult": ("simbox.optimize", "PinResult"),
     "optimize_vm": ("simbox.optimize", "optimize_vm"),
     "pin_vm_threads": ("simbox.optimize", "pin_vm_threads"),
+    "MacDisplayPreset": ("simbox.profiles", "MacDisplayPreset"),
     "VmProfile": ("simbox.profiles", "VmProfile"),
+    "effective_accelerator": ("simbox.profiles", "effective_accelerator"),
     "get_profile": ("simbox.profiles", "get_profile"),
+    "list_mac_display_presets": ("simbox.profiles", "list_mac_display_presets"),
     "list_profiles": ("simbox.profiles", "list_profiles"),
     "SmokeTestResult": ("simbox.smoke", "SmokeTestResult"),
     "run_iphone_smoke_test": ("simbox.smoke", "run_iphone_smoke_test"),
     "VmManager": ("simbox.vm", "VmManager"),
+    "VmStandbyBenchmarkResult": ("simbox.vm", "VmStandbyBenchmarkResult"),
     "VmWakeResult": ("simbox.vm", "VmWakeResult"),
     "get_vm_record": ("simbox.vm", "get_vm_record"),
     "parse_snapshot_list": ("simbox.vm", "parse_snapshot_list"),
@@ -91,6 +100,7 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     "get_x86sim_status": ("simbox.x86sim", "get_x86sim_status"),
     "has_usable_udmabuf": ("simbox.x86sim", "has_usable_udmabuf"),
     "install_x86sim": ("simbox.x86sim", "install_x86sim"),
+    "list_native_device_presets": ("simbox.x86sim", "list_native_device_presets"),
     "setup_x86sim_xcode_parts": ("simbox.x86sim", "setup_x86sim_xcode_parts"),
     "setup_x86sim_xcode_parts_from_vm": ("simbox.x86sim", "setup_x86sim_xcode_parts_from_vm"),
     "register_turbo_parsers": ("simbox._turbo_cli", "register_turbo_parsers"),
@@ -152,11 +162,17 @@ def _format_profile_table(profiles: Sequence[VmProfile]) -> str:
 
 
 def _format_profile_detail(profile: VmProfile) -> str:
+    eff_accel = _resolve_attr("effective_accelerator")(profile)
+    accel_str = (
+        f"{eff_accel.value} (expected on this host; profile default: {profile.accelerator.value})"
+        if eff_accel is not profile.accelerator
+        else f"{profile.accelerator.value} (expected)"
+    )
     lines = [
         f"{profile.name} — {profile.title}",
         f"  macOS:         {profile.macos_version} (build {profile.macos_build})",
         f"  iOS SDK:       {profile.ios_sdk_target}",
-        f"  Arch / Accel:  {profile.arch.value} / {profile.accelerator.value}",
+        f"  Arch / Accel:  {profile.arch.value} / {accel_str}",
         f"  vGPU Driver:   {profile.vgpu_driver}",
         f"  Resources:     {profile.cpus} vCPUs, {profile.memory_gb} GiB RAM, "
         f"{profile.disk_gb} GiB disk",
@@ -171,6 +187,114 @@ def _format_profile_detail(profile: VmProfile) -> str:
         lines.append(f"    - {fwd.to_reims_spec()}{label}")
     if profile.notes:
         lines.append(f"  Notes:         {profile.notes}")
+    return "\n".join(lines)
+
+
+def _format_mac_display_presets(presets: Sequence[MacDisplayPreset]) -> str:
+    lines = [
+        f"{'PRESET':<18} {'RESOLUTION':<12} {'REC SPEC':<14} TITLE",
+        "-" * 86,
+    ]
+    for preset in presets:
+        spec = f"{preset.recommended_cpus}c / {preset.recommended_memory_gb}G"
+        lines.append(f"{preset.name:<18} {preset.resolution:<12} {spec:<14} {preset.title}")
+    return "\n".join(lines)
+
+
+def _format_standby_benchmark(result: VmStandbyBenchmarkResult) -> str:
+    cpu_str = f"{result.standby_cpu_pct:.2f}%" if result.standby_cpu_pct is not None else "n/a"
+    rss_str = f"{result.standby_rss_mib:.1f} MiB" if result.standby_rss_mib is not None else "n/a"
+    lines = [
+        f"macOS Instant Standby/Wake Benchmark — {result.vm_name}",
+        f"  Standby Operation:  {result.standby_ms:.2f} ms",
+        f"  Standby Host CPU:   {cpu_str}",
+        f"  Standby Host RSS:   {rss_str}",
+        f"  Wake ({result.wake_action}):  {result.wake_ms:.2f} ms",
+        f"  vCPU Pinning:       {'applied' if result.pinned else 'skipped'}",
+    ]
+    if result.ssh_ready_ms is not None:
+        lines.append(f"  SSH Ready:          {result.ssh_ready_ms:.2f} ms")
+    return "\n".join(lines)
+
+
+def _format_native_presets(presets: Sequence[NativeDevicePreset]) -> str:
+    if not presets:
+        return "No native device presets found."
+    lines = [
+        f"{'PRESET':<20} {'PLATFORM':<9} {'RUNTIME':<10} {'RES':<11} {'MODEL':<34} NOTES",
+        "-" * 112,
+    ]
+    for p in presets:
+        lines.append(
+            f"{p.alias:<20} {p.platform:<9} {p.recommended_runtime:<10} "
+            f"{p.resolution:<11} {p.model:<34} {p.notes}"
+        )
+    return "\n".join(lines)
+
+
+def _format_native_pairs(pairs: Sequence[X86SimPair]) -> str:
+    if not pairs:
+        return "No Apple Watch / iPhone simulator pairs configured."
+    lines = [
+        f"{'PAIR ID':<38} {'WATCH':<16} {'PHONE':<16} {'ACTIVE':<7} TOGETHER",
+        "-" * 92,
+    ]
+    for pair in pairs:
+        lines.append(
+            f"{pair.pair_id:<38} {pair.watch_name or pair.watch_udid:<16} "
+            f"{pair.phone_name or pair.phone_udid:<16} "
+            f"{'yes' if pair.active else 'no':<7} {'on' if pair.together else 'off'}"
+        )
+    return "\n".join(lines)
+
+
+def _format_native_runtime_delete(result: X86SimRuntimeDeleteResult) -> str:
+    mode = "DRY RUN" if result.dry_run else ("DELETED" if result.deleted else "BLOCKED")
+    lines = [f"Native runtime {result.build} ({result.label or result.dir_name}) — {mode}"]
+    if result.freed_bytes is not None and not result.dry_run:
+        freed_gb = result.freed_bytes / (1024**3)
+        lines.append(f"  Freed space:   {freed_gb:.2f} GiB")
+    else:
+        rt_gb = result.runtime_bytes / (1024**3)
+        cache_gb = result.caches_bytes / (1024**3)
+        lines.append(f"  Runtime files: {rt_gb:.2f} GiB")
+        lines.append(f"  AOT/JIT cache: {cache_gb:.2f} GiB")
+    lines.append(f"  Devices on it: {len(result.devices)}")
+    if result.blocker:
+        lines.append(f"  Blocker:       {result.blocker}")
+    return "\n".join(lines)
+
+
+def _format_native_duo_readiness(report: NativeDuoReadiness) -> str:
+    state = "READY" if report.ready_to_create else "NEEDS SETUP"
+    free_str = f"{report.free_disk_gb:.1f} GiB" if report.free_disk_gb is not None else "unknown"
+    lines = [
+        f"iPhone Duo (iPhone19,4 / {report.runtime_build}) — {state}",
+        f"  3D Hinge Model (V68.usdz): {'present' if report.v68_usdz_present else 'missing'} "
+        f"({report.v68_usdz_path})",
+        f"  Runtime {report.runtime_build}:       "
+        f"{'installed' if report.runtime_installed else 'not downloaded'}",
+        f"  Free Disk Space:           {free_str} (need >= {report.required_peak_gb:.1f} GiB peak)",
+    ]
+    if report.runtime_url:
+        lines.append(f"  Apple CDN URL:             {report.runtime_url}")
+    for note in report.notes:
+        lines.append(f"  Note:                      {note}")
+    return "\n".join(lines)
+
+
+def _format_darling_cli_summary(summary: DarlingCliSummary) -> str:
+    state = "AVAILABLE" if summary.available else "UNAVAILABLE"
+    tools_str = ", ".join(summary.sample_tools) if summary.sample_tools else "none"
+    lines = [
+        f"Linux-Native macOS / Darling Dev Environment — {state}",
+        f"  Darling Binary:   {summary.darling_bin or 'not found'}",
+        f"  macOS CLI Tools:  {tools_str}",
+        f"  Swift Toolchain:  {'ready' if summary.swift_ready else 'not installed'}",
+        f"  xtool Builder:    {'ready' if summary.xtool_ready else 'not installed'}",
+        f"  iOS/macOS SDK:    {'ready' if summary.sdk_ready else 'not built'}",
+        f"  xcresulttool:     {'ready' if summary.xcresulttool_ready else 'not installed'}",
+    ]
     return "\n".join(lines)
 
 
@@ -837,7 +961,14 @@ def _register_vm_parsers(subparsers: argparse._SubParsersAction[argparse.Argumen
     )
     vm_create.add_argument("--cpus", type=int, default=None, help="Override vCPU count.")
     vm_create.add_argument("--memory", type=int, default=None, help="Override RAM in GiB.")
-    vm_create.add_argument("--resolution", default=None, help="Override display WxH resolution.")
+    vm_create.add_argument(
+        "--resolution",
+        default=None,
+        help=(
+            "Override display WxH resolution or Mac preset "
+            "(e.g. 1280x800, macbook-pro-14, macbook-pro-16, mac-studio, studio-display, 4k)."
+        ),
+    )
     vm_create.add_argument(
         "--ssh-port",
         type=int,
@@ -966,6 +1097,36 @@ def _register_vm_parsers(subparsers: argparse._SubParsersAction[argparse.Argumen
     )
     vm_pin.add_argument("name", help="VM name.")
     vm_pin.add_argument("--json", action="store_true", help="Output JSON.")
+
+    vm_standby_bench = vm_sub.add_parser(
+        "standby-bench",
+        help="Measure live QMP standby (0%% CPU) and instant wake (+ optional SSH) latency.",
+    )
+    vm_standby_bench.add_argument("name", help="Running VM name.")
+    vm_standby_bench.add_argument(
+        "--no-pin",
+        action="store_true",
+        help="Skip 1:1 physical-core vCPU pinning on wake.",
+    )
+    vm_standby_bench.add_argument(
+        "--wait-ssh",
+        action="store_true",
+        help="Also measure SSH readiness latency after wake.",
+    )
+    vm_standby_bench.add_argument(
+        "--settle",
+        type=float,
+        default=1.0,
+        help="Seconds to sample host CPU while in standby (0..30, default: 1.0).",
+    )
+    vm_standby_bench.add_argument(
+        "--timeout",
+        type=float,
+        default=60.0,
+        help="Wake + SSH timeout in seconds (default: 60).",
+    )
+    _add_ssh_options(vm_standby_bench)
+    vm_standby_bench.add_argument("--json", action="store_true", help="Output JSON.")
 
     vm_optimize = vm_sub.add_parser(
         "optimize",
@@ -1563,11 +1724,40 @@ def _register_native_parsers(
     native_parser = subparsers.add_parser(
         "native",
         help=(
-            "Fast Linux-native iOS 27.2+ Simulator backend via x86sim "
-            "(zero macOS VM, Intel/AMD/NVIDIA/CPU Vulkan)."
+            "Fast Linux-native Apple Simulator backend via x86sim "
+            "(iOS, iPadOS, watchOS, tvOS, visionOS, iPhone Duo; Intel/AMD/NVIDIA/CPU Vulkan)."
         ),
     )
     native_sub = native_parser.add_subparsers(dest="native_cmd", required=True)
+
+    native_presets = native_sub.add_parser(
+        "presets",
+        help="List device presets across iPhone, iPhone Duo, iPad, Watch, TV, and Vision Pro.",
+    )
+    native_presets.add_argument(
+        "--platform",
+        default=None,
+        choices=("ios", "ipados", "watchos", "tvos", "visionos", "xros", "all"),
+        help="Optional platform filter.",
+    )
+    native_presets.add_argument("--json", action="store_true", help="Output JSON.")
+
+    native_duo = native_sub.add_parser(
+        "duo-status",
+        help="Check dual-display iPhone Duo (24B91016s + V68.usdz hinge) readiness & disk guard.",
+    )
+    native_duo.add_argument(
+        "--no-url",
+        action="store_true",
+        help="Skip live Apple CDN URL resolution.",
+    )
+    native_duo.add_argument("--json", action="store_true", help="Output JSON.")
+
+    native_dev = native_sub.add_parser(
+        "dev-status",
+        help="Check Linux-native Darling macOS userland CLI and x86sim Swift/xtool dev toolchain.",
+    )
+    native_dev.add_argument("--json", action="store_true", help="Output JSON.")
 
     native_status = native_sub.add_parser(
         "status",
@@ -1639,12 +1829,15 @@ def _register_native_parsers(
         "fetch",
         help="Download and unpack an Apple simulator runtime build (no Apple ID required).",
     )
-    rt_fetch.add_argument("build", help="Apple runtime build ID (e.g. 24B8117 or 24B91016s).")
+    rt_fetch.add_argument("build", help="Apple runtime build ID (e.g. 24B8117, 24S118, 24K150).")
     rt_fetch.add_argument(
         "--min-free-gb",
         type=float,
-        default=45.0,
-        help="Required peak free GiB guard before download (default: 45).",
+        default=None,
+        help=(
+            "Override peak free GiB guard before download "
+            "(defaults per platform: ~13-14 GiB watchOS/tvOS, ~34 GiB visionOS, ~38 GiB iOS)."
+        ),
     )
     rt_fetch.add_argument(
         "--timeout",
@@ -1654,14 +1847,49 @@ def _register_native_parsers(
     )
     rt_fetch.add_argument("--json", action="store_true", help="Output JSON.")
 
+    rt_url = native_rt_sub.add_parser(
+        "url",
+        help="Resolve Apple's direct CDN download URL for a runtime build.",
+    )
+    rt_url.add_argument("build", help="Apple runtime build ID (e.g. 24B91016s, 24S118, 24K150).")
+    rt_url.add_argument("--json", action="store_true", help="Output JSON.")
+
+    rt_delete = native_rt_sub.add_parser(
+        "delete",
+        help="Delete an installed Apple simulator runtime (and optionally its AOT/JIT caches).",
+    )
+    rt_delete.add_argument("build", help="Installed runtime build ID (e.g. 24S118, 24K150).")
+    rt_delete.add_argument(
+        "--all",
+        dest="delete_all",
+        action="store_true",
+        help="Also delete pre-translated AOT/JIT caches for this build.",
+    )
+    rt_delete.add_argument(
+        "--stop",
+        action="store_true",
+        help="Stop running devices using this runtime before deleting.",
+    )
+    rt_delete.add_argument(
+        "--yes",
+        action="store_true",
+        help="Confirm non-interactive deletion (required unless --dry-run is passed).",
+    )
+    rt_delete.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview sizes and affected devices without deleting anything.",
+    )
+    rt_delete.add_argument("--json", action="store_true", help="Output JSON.")
+
     native_models = native_sub.add_parser(
         "models",
-        help="List supported native simulator device models (iPhone 18 Pro, iPhone Duo, iPad Pro).",
+        help="List 85+ supported native simulator models (iPhone, iPad, Watch, TV, Vision Pro).",
     )
     native_models.add_argument(
         "--platform",
         default=None,
-        choices=("ios", "tvos", "watchos", "visionos", "xros", "all"),
+        choices=("ios", "iphone", "ipados", "ipad", "tvos", "watchos", "visionos", "xros", "all"),
         help="Optional platform filter.",
     )
     native_models.add_argument("--json", action="store_true", help="Output JSON.")
@@ -1670,11 +1898,16 @@ def _register_native_parsers(
     native_devices.add_argument("--json", action="store_true", help="Output JSON.")
 
     native_create = native_sub.add_parser("create", help="Create a new native simulator device.")
-    native_create.add_argument("name", help="Device name (e.g. iphone18, duo).")
+    native_create.add_argument("name", help="Device name (e.g. iphone18, ipad13, watch4, tv4k).")
     native_create.add_argument(
         "--model",
-        required=True,
-        help="Device model name (e.g. 'iPhone 18 Pro', 'iPhone Duo', 'iPad Pro 13-inch (M5)').",
+        default=None,
+        help="Device model name or preset alias (e.g. 'iPhone 18 Pro Max', 'ipad-pro-13').",
+    )
+    native_create.add_argument(
+        "--preset",
+        default=None,
+        help="First-class preset alias (run 'simbox native presets' to list all).",
     )
     native_create.add_argument(
         "--gpu",
@@ -1776,6 +2009,17 @@ def _register_native_parsers(
         help="Optional integer scale divisor (1..8).",
     )
     native_shot.add_argument(
+        "--dual",
+        action="store_true",
+        help="Capture both folded (cover) and unfolded (inner) postures on iPhone Duo.",
+    )
+    native_shot.add_argument(
+        "--settle",
+        type=float,
+        default=None,
+        help="Seconds to settle after each hinge fold with --dual (default: 2.5).",
+    )
+    native_shot.add_argument(
         "--timeout",
         type=float,
         default=30.0,
@@ -1790,7 +2034,7 @@ def _register_native_parsers(
     native_fold.add_argument("name", help="Device name.")
     native_fold.add_argument(
         "--posture",
-        choices=("folded", "unfolded", "half-portrait", "half-landscape", "closed", "open"),
+        choices=("folded", "unfolded", "half", "half-portrait", "half-landscape", "closed", "open"),
         default=None,
         help="Named foldable hinge posture.",
     )
@@ -1842,6 +2086,303 @@ def _register_native_parsers(
     )
     native_bench.add_argument("--json", action="store_true", help="Output JSON.")
 
+    native_pointer = native_sub.add_parser(
+        "pointer",
+        help="Drive iPadOS / visionOS pointer capture (move, at, click, down, up, scroll, remove).",
+    )
+    native_pointer.add_argument("name", help="Device name.")
+    native_pointer.add_argument(
+        "action",
+        choices=("move", "at", "click", "down", "up", "scroll", "remove"),
+        help="Pointer action.",
+    )
+    native_pointer.add_argument(
+        "--dx", type=float, default=None, help="Horizontal delta (move/scroll)."
+    )
+    native_pointer.add_argument(
+        "--dy", type=float, default=None, help="Vertical delta (move/scroll)."
+    )
+    native_pointer.add_argument("--nx", type=float, default=None, help="Normalized X 0..1 (at).")
+    native_pointer.add_argument("--ny", type=float, default=None, help="Normalized Y 0..1 (at).")
+    native_pointer.add_argument("--json", action="store_true", help="Output JSON.")
+
+    native_trackpad = native_sub.add_parser(
+        "trackpad",
+        help="Enable or disable iPadOS simulated trackpad.",
+    )
+    native_trackpad.add_argument("name", help="Device name.")
+    native_trackpad.add_argument("state", choices=("on", "off"), help="Trackpad state.")
+    native_trackpad.add_argument("--json", action="store_true", help="Output JSON.")
+
+    native_rotate = native_sub.add_parser(
+        "rotate",
+        help="Rotate an iOS / iPadOS simulator left or right.",
+    )
+    native_rotate.add_argument("name", help="Device name.")
+    native_rotate.add_argument("direction", choices=("left", "right"), help="Rotation direction.")
+    native_rotate.add_argument("--json", action="store_true", help="Output JSON.")
+
+    native_orient = native_sub.add_parser(
+        "orientation",
+        help="Query or set device orientation.",
+    )
+    native_orient.add_argument("name", help="Device name.")
+    native_orient.add_argument(
+        "value",
+        nargs="?",
+        default=None,
+        choices=(
+            "portrait",
+            "portraitUpsideDown",
+            "landscapeLeft",
+            "landscapeRight",
+            "faceUp",
+            "faceDown",
+        ),
+        help="Target orientation (omit to query current orientation).",
+    )
+    native_orient.add_argument("--json", action="store_true", help="Output JSON.")
+
+    native_pair = native_sub.add_parser(
+        "pair",
+        help="Pair an Apple Watch simulator with an iPhone simulator.",
+    )
+    native_pair.add_argument("watch", help="Apple Watch device name.")
+    native_pair.add_argument("phone", help="iPhone device name.")
+    native_pair.add_argument("--json", action="store_true", help="Output JSON.")
+
+    native_unpair = native_sub.add_parser(
+        "unpair",
+        help="Unpair a watch-phone simulator pair by UUID.",
+    )
+    native_unpair.add_argument("pair_id", help="Pair UUID from 'simbox native pairs'.")
+    native_unpair.add_argument("--json", action="store_true", help="Output JSON.")
+
+    native_pairs = native_sub.add_parser(
+        "pairs",
+        help="List watch-phone pairs, activate a pair, or toggle start/stop-together.",
+    )
+    native_pairs.add_argument(
+        "--activate",
+        default=None,
+        metavar="PAIR_ID",
+        help="Set the specified pair UUID as the phone's active pair.",
+    )
+    native_pairs.add_argument(
+        "--set-together",
+        nargs=2,
+        metavar=("PAIR_ID", "ON_OFF"),
+        default=None,
+        help="Configure whether a pair's watch and iPhone boot/stop together (on|off).",
+    )
+    native_pairs.add_argument("--json", action="store_true", help="Output JSON.")
+
+    native_crown = native_sub.add_parser(
+        "crown",
+        help="Turn the Digital Crown on Apple Watch or Apple Vision Pro.",
+    )
+    native_crown.add_argument("name", help="Device name.")
+    native_crown.add_argument(
+        "delta", type=float, help="Crown rotation delta (positive or negative)."
+    )
+    native_crown.add_argument("--steps", type=int, default=None, help="Optional step count.")
+    native_crown.add_argument("--json", action="store_true", help="Output JSON.")
+
+    native_gesture = native_sub.add_parser(
+        "gesture",
+        help="Trigger an Apple Watch hand gesture (doubletap or wristflick).",
+    )
+    native_gesture.add_argument("name", help="Apple Watch device name.")
+    native_gesture.add_argument(
+        "gesture_name",
+        choices=("doubletap", "wristflick"),
+        help="Watch hand gesture.",
+    )
+    native_gesture.add_argument("--json", action="store_true", help="Output JSON.")
+
+    native_button = native_sub.add_parser(
+        "button",
+        help="Press a Siri Remote or hardware button (select, menu, tv, playpause, siri, ...).",
+    )
+    native_button.add_argument("name", help="Device name.")
+    native_button.add_argument(
+        "button_name",
+        choices=(
+            "select",
+            "menu",
+            "tv",
+            "playpause",
+            "siri",
+            "home",
+            "lock",
+            "side",
+            "volup",
+            "voldown",
+            "action",
+            "wallet",
+            "back",
+            "mute",
+        ),
+        help="Hardware or Siri Remote button name.",
+    )
+    native_button.add_argument(
+        "--ms",
+        type=int,
+        default=None,
+        help="Optional hold duration in milliseconds.",
+    )
+    native_button.add_argument("--json", action="store_true", help="Output JSON.")
+
+    native_snapshot = native_sub.add_parser(
+        "snapshot",
+        help="Capture fast (10-35 ms) accessibility tree snapshot of the front screen.",
+    )
+    native_snapshot.add_argument("name", help="Device name.")
+    native_snapshot.add_argument(
+        "--diff", action="store_true", help="Only changes since last snapshot."
+    )
+    native_snapshot.add_argument(
+        "--all", dest="all_elements", action="store_true", help="All elements."
+    )
+    native_snapshot.add_argument("--compact", action="store_true", help="Compact single-line JSON.")
+    native_snapshot.add_argument("--ocr", action="store_true", help="Include OCR text from pixels.")
+    native_snapshot.add_argument(
+        "--text", action="store_true", help="Return human text instead of JSON."
+    )
+    native_snapshot.add_argument("--json", action="store_true", help="Output structured JSON.")
+
+    native_tap = native_sub.add_parser(
+        "tap",
+        help="Tap an accessibility target (@e3, button:Save) or pixel coordinates (--x --y).",
+    )
+    native_tap.add_argument("name", help="Device name.")
+    native_tap.add_argument("target", nargs="?", default=None, help="Accessibility target.")
+    native_tap.add_argument("--x", type=int, default=None, help="Device pixel X coordinate.")
+    native_tap.add_argument("--y", type=int, default=None, help="Device pixel Y coordinate.")
+    native_tap.add_argument(
+        "--long-press-ms",
+        type=int,
+        default=None,
+        help="Perform a long-press for N milliseconds (requires target).",
+    )
+    native_tap.add_argument("--json", action="store_true", help="Output JSON.")
+
+    native_type = native_sub.add_parser(
+        "type",
+        help="Type text into the focused field or a specific accessibility target.",
+    )
+    native_type.add_argument("name", help="Device name.")
+    native_type.add_argument("text", help="Text to enter.")
+    native_type.add_argument(
+        "--into", default=None, help="Focus accessibility target before typing."
+    )
+    native_type.add_argument("--clear", action="store_true", help="Clear field before typing.")
+    native_type.add_argument("--submit", action="store_true", help="Press Return after typing.")
+    native_type.add_argument("--keys", action="store_true", help="Send as hardware key presses.")
+    native_type.add_argument("--json", action="store_true", help="Output JSON.")
+
+    native_swipe = native_sub.add_parser(
+        "swipe",
+        help="Swipe directionally (up/down/left/right/home/back) or between pixel coordinates.",
+    )
+    native_swipe.add_argument("name", help="Device name.")
+    native_swipe.add_argument(
+        "direction",
+        nargs="?",
+        default=None,
+        choices=("up", "down", "left", "right", "home", "back"),
+        help="Directional swipe.",
+    )
+    native_swipe.add_argument(
+        "--coords",
+        nargs=4,
+        type=int,
+        metavar=("X1", "Y1", "X2", "Y2"),
+        default=None,
+        help="Explicit pixel coordinates X1 Y1 X2 Y2.",
+    )
+    native_swipe.add_argument("--ms", type=int, default=None, help="Swipe duration in ms.")
+    native_swipe.add_argument("--json", action="store_true", help="Output JSON.")
+
+    native_bio = native_sub.add_parser(
+        "biometric",
+        help="Simulate Face ID, Touch ID, or Optic ID enrollment / match / nomatch.",
+    )
+    native_bio.add_argument("name", help="Device name.")
+    native_bio.add_argument(
+        "action",
+        choices=("enroll", "unenroll", "match", "nomatch"),
+        help="Biometric action.",
+    )
+    native_bio.add_argument(
+        "--kind",
+        choices=("face", "touch", "optic"),
+        default=None,
+        help="Optional biometric sensor type (face, touch, optic).",
+    )
+    native_bio.add_argument("--json", action="store_true", help="Output JSON.")
+
+    native_fid = native_sub.add_parser(
+        "fidelity",
+        help="Query or switch device fidelity (fast=2x + reduced effects, high=native).",
+    )
+    native_fid.add_argument("name", help="Device name.")
+    native_fid.add_argument(
+        "mode",
+        nargs="?",
+        default=None,
+        choices=("fast", "high"),
+        help="Fidelity mode (omit to query current setting).",
+    )
+    native_fid.add_argument("--json", action="store_true", help="Output JSON.")
+
+    native_open = native_sub.add_parser(
+        "open",
+        help="Open the x86sim desktop hub GUI window (optionally for a device or page).",
+    )
+    native_open.add_argument(
+        "target",
+        nargs="?",
+        default=None,
+        help="Optional device name or hub page (devices, versions, aot, settings, setup, develop).",
+    )
+    native_open.add_argument("--json", action="store_true", help="Output JSON.")
+
+    native_serve = native_sub.add_parser(
+        "serve",
+        help="Control the live H.264/JPEG browser viewer for all simulated Apple devices.",
+    )
+    native_serve.add_argument(
+        "action",
+        nargs="?",
+        default="status",
+        choices=("status", "start", "stop", "link"),
+        help="Server action (default: status).",
+    )
+    native_serve.add_argument(
+        "--listen", default=None, help="Bind address (default 127.0.0.1:7380)."
+    )
+    native_serve.add_argument("--phone", default=None, help="Optional single device name.")
+    native_serve.add_argument(
+        "--foreground",
+        action="store_true",
+        help="Run server in foreground instead of --bg.",
+    )
+    native_serve.add_argument("--ttl", default=None, help="Link/server TTL (e.g. 1h, 2h, 1d).")
+    native_serve.add_argument(
+        "--control", action="store_true", help="Include interactive control link."
+    )
+    native_serve.add_argument(
+        "--open", dest="open_browser", action="store_true", help="Open in browser."
+    )
+    native_serve.add_argument(
+        "--tunnel",
+        choices=("tailscale", "funnel", "cloudflared"),
+        default=None,
+        help="Optional HTTPS tunnel backend.",
+    )
+    native_serve.add_argument("--json", action="store_true", help="Output JSON.")
+
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -1876,6 +2417,12 @@ def build_parser() -> argparse.ArgumentParser:
     profiles_show = profiles_sub.add_parser("show", help="Show details of a VM profile.")
     profiles_show.add_argument("name", help="Profile name.")
     profiles_show.add_argument("--json", action="store_true", help="Output JSON.")
+
+    profiles_presets = profiles_sub.add_parser(
+        "presets",
+        help="List modern Mac Retina/desktop display presets for macOS 26 & macOS 27 VMs.",
+    )
+    profiles_presets.add_argument("--json", action="store_true", help="Output JSON.")
 
     engine_parser = subparsers.add_parser(
         "engine",
@@ -2108,6 +2655,38 @@ def _handle_vm_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
             _print_json({"ok": True, **pin_res.to_dict()})
         else:
             print(_format_pin_result(pin_res))
+        return 0
+
+    if args.vm_cmd == "standby-bench":
+        if not args.wait_ssh:
+            ssh_only = [
+                flag
+                for flag, val in (
+                    ("--user", args.user),
+                    ("--port", args.port),
+                    ("--identity", args.identity),
+                )
+                if val is not None
+            ]
+            if ssh_only:
+                raise VmError(
+                    f"{', '.join(ssh_only)} can only be used with --wait-ssh",
+                    hint=(
+                        "Pass --wait-ssh when specifying SSH options for 'simbox vm standby-bench'."
+                    ),
+                )
+        ssh_cfg = _build_ssh_config(paths, args.name, args) if args.wait_ssh else None
+        sb_res = mgr.standby_wake_benchmark(
+            args.name,
+            ssh_config=ssh_cfg,
+            pin=not args.no_pin,
+            settle_seconds=args.settle,
+            timeout=args.timeout,
+        )
+        if args.json:
+            _print_json({"ok": True, **sb_res.to_dict()})
+        else:
+            print(_format_standby_benchmark(sb_res))
         return 0
 
     if args.vm_cmd == "optimize":
@@ -2580,7 +3159,31 @@ def _handle_drivers_command(paths: SimboxPaths, args: argparse.Namespace) -> int
 
 
 def _handle_native_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
+    if args.native_cmd == "presets":
+        presets = _resolve_attr("list_native_device_presets")(platform_filter=args.platform)
+        if args.json:
+            _print_json([p.to_dict() for p in presets])
+        else:
+            print(_format_native_presets(presets))
+        return 0
+
     client = _resolve_attr("NativeSimulatorClient")(paths=paths)
+
+    if args.native_cmd == "duo-status":
+        duo_rep = client.duo_readiness(resolve_url=not args.no_url)
+        if args.json:
+            _print_json({"ok": duo_rep.ready_to_create, **duo_rep.to_dict()})
+        else:
+            print(_format_native_duo_readiness(duo_rep))
+        return 0 if duo_rep.ready_to_create else 1
+
+    if args.native_cmd == "dev-status":
+        dev_rep = client.dev_status()
+        if args.json:
+            _print_json({"ok": dev_rep.available, **dev_rep.to_dict()})
+        else:
+            print(_format_darling_cli_summary(dev_rep))
+        return 0 if dev_rep.available else 1
 
     if args.native_cmd == "status":
         report = client.status(no_aot=args.no_aot)
@@ -2677,8 +3280,28 @@ def _handle_native_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
             if args.json:
                 _print_json({"ok": True, "build": args.build, "path": str(dest)})
             else:
-                print(f"Fetched iOS Simulator runtime {args.build} into {dest}")
+                print(f"Fetched Apple Simulator runtime {args.build} into {dest}")
             return 0
+        if args.native_runtime_cmd == "url":
+            url = client.runtime_url(args.build)
+            if args.json:
+                _print_json({"ok": True, "build": args.build, "url": url})
+            else:
+                print(url)
+            return 0
+        if args.native_runtime_cmd == "delete":
+            del_res = client.delete_runtime(
+                args.build,
+                delete_all=args.delete_all,
+                stop=args.stop,
+                yes=args.yes,
+                dry_run=args.dry_run,
+            )
+            if args.json:
+                _print_json({"ok": del_res.blocker is None, **del_res.to_dict()})
+            else:
+                print(_format_native_runtime_delete(del_res))
+            return 0 if del_res.blocker is None else 1
 
     if args.native_cmd == "models":
         models = client.list_models(platform_filter=args.platform)
@@ -2697,7 +3320,21 @@ def _handle_native_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
         return 0
 
     if args.native_cmd == "create":
-        created = client.create_device(args.name, args.model, gpu=args.gpu)
+        if (args.model is None) == (args.preset is None):
+            raise SimboxError(
+                "Specify exactly one of --model or --preset",
+                hint=(
+                    "Examples: 'simbox native create iphone18max --preset iphone-18-pro-max' or "
+                    "'simbox native create ipad13 --model \"iPad Pro 13-inch (M5)\"'."
+                ),
+            )
+        chosen = args.preset if args.preset is not None else args.model
+        created = client.create_device(
+            args.name,
+            chosen,
+            gpu=args.gpu,
+            strict_preset=(args.preset is not None),
+        )
         if args.json:
             _print_json({"ok": True, **created})
         else:
@@ -2773,6 +3410,25 @@ def _handle_native_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
 
     if args.native_cmd == "screenshot":
         out_path = _require_cli_path(args.out, "--out", err_cls=IphoneBridgeError)
+        if not args.dual and args.settle is not None:
+            raise SimboxError(
+                "--settle can only be used with --dual",
+                hint="Pass --dual when specifying --settle for dual-posture screenshots.",
+            )
+        if args.dual:
+            dual_res = client.screenshot_dual(
+                args.name,
+                out_path,
+                settle_seconds=2.5 if args.settle is None else args.settle,
+                scale=args.scale,
+                timeout=args.timeout,
+            )
+            if args.json:
+                _print_json({"ok": True, **dual_res})
+            else:
+                for cap in dual_res["captures"]:
+                    print(f"Saved native {cap['posture']} screenshot to {cap['path']}")
+            return 0
         saved = client.screenshot(
             args.name,
             out_path,
@@ -2828,6 +3484,241 @@ def _handle_native_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
             print(_format_native_benchmark(bench))
         return 0
 
+    if args.native_cmd == "pointer":
+        res = client.pointer(
+            args.name,
+            args.action,
+            dx=args.dx,
+            dy=args.dy,
+            nx=args.nx,
+            ny=args.ny,
+        )
+        if args.json:
+            _print_json({"ok": True, **res})
+        else:
+            _print_output(res.get("output") or f"Pointer {args.action} sent to {args.name}")
+        return 0
+
+    if args.native_cmd == "trackpad":
+        res = client.trackpad(args.name, enabled=(args.state == "on"))
+        if args.json:
+            _print_json({"ok": True, **res})
+        else:
+            _print_output(res.get("output") or f"Trackpad {args.state} on {args.name}")
+        return 0
+
+    if args.native_cmd == "rotate":
+        res = client.rotate(args.name, args.direction)
+        if args.json:
+            _print_json({"ok": True, **res})
+        else:
+            _print_output(res.get("output") or f"Rotated {args.name} {args.direction}")
+        return 0
+
+    if args.native_cmd == "orientation":
+        res = client.orientation(args.name, args.value)
+        if args.json:
+            _print_json({"ok": True, **res})
+        else:
+            _print_output(res.get("output") or f"{args.name} orientation: {res['orientation']}")
+        return 0
+
+    if args.native_cmd == "pair":
+        res = client.pair_devices(args.watch, args.phone)
+        if args.json:
+            _print_json({"ok": True, **res})
+        else:
+            print(f"Paired {args.watch} <-> {args.phone}: {res['pair_id']}")
+        return 0
+
+    if args.native_cmd == "unpair":
+        res = client.unpair_devices(args.pair_id)
+        if args.json:
+            _print_json({"ok": True, **res})
+        else:
+            print(f"Unpaired {args.pair_id}")
+        return 0
+
+    if args.native_cmd == "pairs":
+        if args.activate is not None and args.set_together is not None:
+            raise SimboxError("Cannot combine --activate with --set-together")
+        if args.activate is not None:
+            res = client.activate_pair(args.activate)
+            if args.json:
+                _print_json({"ok": True, **res})
+            else:
+                print(f"Activated pair {args.activate}")
+            return 0
+        if args.set_together is not None:
+            pair_id, raw_mode = args.set_together
+            mode_low = raw_mode.strip().lower()
+            if mode_low not in {"on", "off"}:
+                raise IphoneBridgeError(
+                    f"Invalid --set-together value {raw_mode!r}; expected 'on' or 'off'"
+                )
+            res = client.set_pair_together(pair_id, together=(mode_low == "on"))
+            if args.json:
+                _print_json({"ok": True, **res})
+            else:
+                print(f"Set pair {pair_id} together={mode_low}")
+            return 0
+        pairs = client.list_pairs()
+        if args.json:
+            _print_json([p.to_dict() for p in pairs])
+        else:
+            print(_format_native_pairs(pairs))
+        return 0
+
+    if args.native_cmd == "crown":
+        res = client.crown(args.name, args.delta, steps=args.steps)
+        if args.json:
+            _print_json({"ok": True, **res})
+        else:
+            _print_output(
+                res.get("output") or f"Turned Digital Crown on {args.name} by {args.delta:g}"
+            )
+        return 0
+
+    if args.native_cmd == "gesture":
+        res = client.gesture(args.name, args.gesture_name)
+        if args.json:
+            _print_json({"ok": True, **res})
+        else:
+            _print_output(res.get("output") or f"Sent {args.gesture_name} gesture to {args.name}")
+        return 0
+
+    if args.native_cmd == "button":
+        res = client.button(args.name, args.button_name, ms=args.ms)
+        if args.json:
+            _print_json({"ok": True, **res})
+        else:
+            _print_output(res.get("output") or f"Pressed {args.button_name} on {args.name}")
+        return 0
+
+    if args.native_cmd == "snapshot":
+        if args.text and args.json:
+            raise SimboxError(
+                "Cannot combine --text with --json",
+                hint="Pass either --text for plain-text output or --json/--compact for JSON.",
+            )
+        if args.text and args.compact:
+            raise SimboxError(
+                "Cannot combine --text with --compact",
+                hint="--compact emits compact JSON; omit --text or omit --compact.",
+            )
+        snap_res = client.snapshot(
+            args.name,
+            diff=args.diff,
+            all_elements=args.all_elements,
+            as_json=not args.text,
+            compact=args.compact,
+            ocr=args.ocr,
+        )
+        if args.json or not args.text:
+            payload = {"ok": True, **snap_res}
+            if args.compact:
+                _print_output(json.dumps(payload, separators=(",", ":"), allow_nan=False))
+            else:
+                _print_json(payload)
+        else:
+            _print_output(snap_res.get("text", ""))
+        return 0
+
+    if args.native_cmd == "tap":
+        res = client.tap(
+            args.name,
+            args.target,
+            x=args.x,
+            y=args.y,
+            long_press_ms=args.long_press_ms,
+        )
+        if args.json:
+            _print_json({"ok": True, **res})
+        else:
+            _print_output(res.get("output") or f"Tapped {args.name}")
+        return 0
+
+    if args.native_cmd == "type":
+        res = client.type_text(
+            args.name,
+            args.text,
+            into=args.into,
+            clear=args.clear,
+            submit=args.submit,
+            keys=args.keys,
+        )
+        if args.json:
+            _print_json({"ok": True, **res})
+        else:
+            _print_output(res.get("output") or f"Typed {res['length']} char(s) on {args.name}")
+        return 0
+
+    if args.native_cmd == "swipe":
+        if args.coords is not None:
+            x1, y1, x2, y2 = args.coords
+            res = client.swipe(
+                args.name,
+                direction=args.direction,
+                x1=x1,
+                y1=y1,
+                x2=x2,
+                y2=y2,
+                ms=args.ms,
+            )
+        else:
+            res = client.swipe(args.name, direction=args.direction, ms=args.ms)
+        if args.json:
+            _print_json({"ok": True, **res})
+        else:
+            _print_output(res.get("output") or f"Swiped on {args.name}")
+        return 0
+
+    if args.native_cmd == "biometric":
+        res = client.biometric(args.name, args.action, kind=args.kind)
+        if args.json:
+            _print_json({"ok": True, **res})
+        else:
+            _print_output(res.get("output") or f"Biometric {args.action} on {args.name}")
+        return 0
+
+    if args.native_cmd == "fidelity":
+        res = client.fidelity(args.name, args.mode)
+        if args.json:
+            _print_json({"ok": True, **res})
+        else:
+            _print_output(res.get("output") or f"{args.name} fidelity: {res['mode']}")
+        return 0
+
+    if args.native_cmd == "open":
+        res = client.open_hub(args.target)
+        if args.json:
+            _print_json({"ok": True, **res})
+        else:
+            _print_output(res.get("output") or f"Opened x86sim hub ({res['target']})")
+        return 0
+
+    if args.native_cmd == "serve":
+        if args.foreground and args.json:
+            raise SimboxError(
+                "Cannot combine --foreground with --json",
+                hint="Omit --foreground for JSON mode or omit --json for foreground mode.",
+            )
+        res = client.serve(
+            args.action,
+            listen=args.listen,
+            phone=args.phone,
+            background=not args.foreground,
+            ttl=args.ttl,
+            control=args.control,
+            open_browser=args.open_browser,
+            tunnel=args.tunnel,
+        )
+        if args.json:
+            _print_json({"ok": True, **res})
+        else:
+            _print_output(res.get("output") or f"serve {args.action}: ok")
+        return 0
+
     raise SimboxError(f"Unhandled native subcommand: {args.native_cmd!r}")
 
 
@@ -2860,6 +3751,13 @@ def _handle_command(args: argparse.Namespace) -> int:
                 _print_json(profile.to_dict())
             else:
                 print(_format_profile_detail(profile))
+            return 0
+        if args.profiles_cmd == "presets":
+            mac_presets = _resolve_attr("list_mac_display_presets")()
+            if args.json:
+                _print_json([p.to_dict() for p in mac_presets])
+            else:
+                print(_format_mac_display_presets(mac_presets))
             return 0
 
     if args.command == "engine":

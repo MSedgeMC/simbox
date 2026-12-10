@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import platform
 import re
 from dataclasses import dataclass
 from enum import StrEnum
@@ -10,7 +11,7 @@ from simbox.errors import ProfileError
 
 _VALID_PROTOCOLS = ("tcp", "udp")
 _VALID_BINDS = ("127.0.0.1", "0.0.0.0")
-_RESOLUTION_RE = re.compile(r"^[1-9]\d{2,4}x[1-9]\d{2,4}$")
+_RESOLUTION_RE = re.compile(r"^[1-9][0-9]{2,4}x[1-9][0-9]{2,4}\Z")
 
 
 class Architecture(StrEnum):
@@ -133,6 +134,215 @@ class VmProfile:
             "experimental": self.experimental,
             "notes": self.notes,
         }
+
+
+@dataclass(frozen=True)
+class MacDisplayPreset:
+    """Modern Mac Retina/desktop display preset usable with `simbox vm create --resolution`."""
+
+    name: str
+    title: str
+    resolution: str
+    recommended_cpus: int
+    recommended_memory_gb: int
+    notes: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "title": self.title,
+            "resolution": self.resolution,
+            "recommended_cpus": self.recommended_cpus,
+            "recommended_memory_gb": self.recommended_memory_gb,
+            "notes": self.notes,
+        }
+
+
+MAC_DISPLAY_PRESETS: tuple[MacDisplayPreset, ...] = (
+    MacDisplayPreset(
+        name="compact",
+        title="Compact 16:10 (Fast Default)",
+        resolution="1280x800",
+        recommended_cpus=4,
+        recommended_memory_gb=8,
+        notes="Lowest framebuffer/VRAM overhead for instant headless or windowed macOS 26/27.",
+    ),
+    MacDisplayPreset(
+        name="macbook-air-13",
+        title="MacBook Air 13-inch (M4/M5 Liquid Retina)",
+        resolution="1470x956",
+        recommended_cpus=4,
+        recommended_memory_gb=8,
+        notes="Logical Liquid Retina workspace matching MacBook Air 13-inch.",
+    ),
+    MacDisplayPreset(
+        name="macbook-air-15",
+        title="MacBook Air 15-inch (M4/M5 Liquid Retina)",
+        resolution="1710x1107",
+        recommended_cpus=4,
+        recommended_memory_gb=8,
+        notes="Logical Liquid Retina workspace matching MacBook Air 15-inch.",
+    ),
+    MacDisplayPreset(
+        name="macbook-pro-14",
+        title="MacBook Pro 14-inch (M4/M5 Liquid Retina XDR)",
+        resolution="1512x982",
+        recommended_cpus=4,
+        recommended_memory_gb=8,
+        notes="Default macOS logical Retina layout for 14-inch MacBook Pro.",
+    ),
+    MacDisplayPreset(
+        name="macbook-pro-16",
+        title="MacBook Pro 16-inch (M4/M5 Liquid Retina XDR)",
+        resolution="1728x1117",
+        recommended_cpus=6,
+        recommended_memory_gb=12,
+        notes="Spacious macOS logical Retina layout for 16-inch MacBook Pro (Xcode + Simulator).",
+    ),
+    MacDisplayPreset(
+        name="mac-mini",
+        title="Mac mini (1080p Desktop)",
+        resolution="1920x1080",
+        recommended_cpus=4,
+        recommended_memory_gb=8,
+        notes="Crisp 60 fps 1080p desktop for daily KVM macOS 26.6 / ARM64 macOS 27.2.1.",
+    ),
+    MacDisplayPreset(
+        name="imac-24",
+        title="iMac 24-inch (4.5K Retina Logical)",
+        resolution="2240x1260",
+        recommended_cpus=6,
+        recommended_memory_gb=12,
+        notes="Logical 4.5K Retina desktop workspace matching 24-inch iMac.",
+    ),
+    MacDisplayPreset(
+        name="mac-studio",
+        title="Mac Studio + Studio Display (5K Retina Logical)",
+        resolution="2560x1440",
+        recommended_cpus=6,
+        recommended_memory_gb=16,
+        notes="2560x1440 logical 5K workspace for Xcode, multi-simulator QA, and Metal workloads.",
+    ),
+    MacDisplayPreset(
+        name="studio-display",
+        title="Apple Studio Display (5K Retina Logical)",
+        resolution="2560x1440",
+        recommended_cpus=4,
+        recommended_memory_gb=8,
+        notes="Apple Studio Display 5K logical 2x resolution.",
+    ),
+    MacDisplayPreset(
+        name="pro-display-xdr",
+        title="Apple Pro Display XDR (6K Retina Logical)",
+        resolution="3008x1692",
+        recommended_cpus=6,
+        recommended_memory_gb=16,
+        notes="Apple Pro Display XDR 6K logical workspace (best with discrete GPU VRAM).",
+    ),
+    MacDisplayPreset(
+        name="fhd",
+        title="Full HD 1080p",
+        resolution="1920x1080",
+        recommended_cpus=4,
+        recommended_memory_gb=8,
+        notes="Standard 1920x1080 display.",
+    ),
+    MacDisplayPreset(
+        name="qhd",
+        title="QHD 1440p",
+        resolution="2560x1440",
+        recommended_cpus=4,
+        recommended_memory_gb=8,
+        notes="Standard 2560x1440 display.",
+    ),
+    MacDisplayPreset(
+        name="4k",
+        title="4K UHD",
+        resolution="3840x2160",
+        recommended_cpus=6,
+        recommended_memory_gb=12,
+        notes="Native 3840x2160 display (best with discrete AMD/Intel/NVIDIA Vulkan GPU).",
+    ),
+)
+
+_MAC_DISPLAY_PRESETS_BY_NAME: dict[str, MacDisplayPreset] = {
+    preset.name: preset for preset in MAC_DISPLAY_PRESETS
+}
+_MAC_DISPLAY_ALIASES: dict[str, str] = {
+    "mbp14": "macbook-pro-14",
+    "mbp-14": "macbook-pro-14",
+    "mbp16": "macbook-pro-16",
+    "mbp-16": "macbook-pro-16",
+    "mba13": "macbook-air-13",
+    "mba15": "macbook-air-15",
+    "macmini": "mac-mini",
+    "macstudio": "mac-studio",
+    "imac": "imac-24",
+    "studio": "studio-display",
+    "xdr": "pro-display-xdr",
+    "1080p": "fhd",
+    "1440p": "qhd",
+    "uhd": "4k",
+}
+
+
+def list_mac_display_presets() -> list[MacDisplayPreset]:
+    """Return all built-in modern Mac display/hardware presets in deterministic order."""
+    return list(MAC_DISPLAY_PRESETS)
+
+
+def resolve_mac_display_preset(value: str) -> tuple[str, MacDisplayPreset | None]:
+    """Resolve a Mac display preset name (e.g. 'macbook-pro-14', 'mac-studio') or raw WxH string."""
+    if (
+        not isinstance(value, str)
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+        or not value.strip()
+    ):
+        raise ProfileError(
+            f"Invalid resolution {value!r}; expected WxH (e.g. 1280x800) or Mac display preset"
+        )
+    raw = value.strip()
+    norm = raw.lower().replace("_", "-")
+    preset = _MAC_DISPLAY_PRESETS_BY_NAME.get(norm)
+    if preset is None:
+        mapped = _MAC_DISPLAY_ALIASES.get(norm) or _MAC_DISPLAY_ALIASES.get(norm.replace("-", ""))
+        if mapped is not None:
+            preset = _MAC_DISPLAY_PRESETS_BY_NAME.get(mapped)
+    if preset is not None:
+        return preset.resolution, preset
+    if not _RESOLUTION_RE.match(raw):
+        valid = ", ".join(p.name for p in MAC_DISPLAY_PRESETS)
+        raise ProfileError(
+            f"Invalid resolution {value!r}; expected WIDTHxHEIGHT or preset ({valid})"
+        )
+    return raw, None
+
+
+def effective_accelerator(
+    profile: VmProfile,
+    *,
+    host_arch: str | None = None,
+    host_os: str | None = None,
+) -> Accelerator:
+    """Return the expected accelerator for a profile on the given host OS/architecture.
+
+    This is a host-architecture prediction (not a runtime KVM/HVF availability probe).
+    """
+    arch = (host_arch if host_arch is not None else platform.machine()).lower()
+    sys_name = host_os if host_os is not None else platform.system()
+    if profile.arch is Architecture.ARM64:
+        if sys_name == "Darwin" and arch in {"arm64", "aarch64"}:
+            return Accelerator.HVF
+        if sys_name == "Linux" and arch in {"arm64", "aarch64"}:
+            return Accelerator.KVM
+        return Accelerator.TCG
+    if profile.arch is Architecture.X86_64:
+        if sys_name == "Linux" and arch in {"x86_64", "amd64"}:
+            return Accelerator.KVM
+        if sys_name == "Darwin" and arch in {"x86_64", "amd64"}:
+            return Accelerator.HVF
+        return Accelerator.TCG
+    return profile.accelerator
 
 
 @dataclass(frozen=True)

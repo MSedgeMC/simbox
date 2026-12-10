@@ -1526,3 +1526,216 @@ class TestWave6VmRegistryEnrichmentAndAdopt:
         )
         cleared_fwd = mgr.register_existing_vm("hybrid27", notes="empty-fwds")
         assert cleared_fwd.forwards == ()
+
+
+class TestMacDisplayPresetAndStandbyWakeBenchmark:
+    def test_build_create_argv_accepts_mac_display_preset(self) -> None:
+        profile = get_profile("macos26-x64")
+        argv = build_create_argv(
+            Path("/usr/bin/reims-ctl"),
+            "studio26",
+            profile,
+            resolution="macbook-pro-14",
+        )
+        res_idx = argv.index("--resolution")
+        assert argv[res_idx + 1] == "1512x982"
+
+    def test_standby_wake_benchmark_samples_zero_cpu_and_wake(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from simbox.vm import VmWakeResult
+
+        paths = SimboxPaths(tmp_path / "simbox")
+        mgr = VmManager(paths)
+        vm_dir = tmp_path / "vms" / "mac26"
+        vm_dir.mkdir(parents=True)
+        (vm_dir / "qemu.pid").write_text("4242\n", encoding="utf-8")
+
+        proc_root = tmp_path / "proc"
+        pid_dir = proc_root / "4242"
+        pid_dir.mkdir(parents=True)
+        (pid_dir / "stat").write_text(
+            "4242 (qemu-system-x86) S 1 1 1 0 -1 0 0 0 0 0 1200 300 0 0 20 0 4 0 0 0 0\n",
+            encoding="utf-8",
+        )
+        (pid_dir / "status").write_text("Name:\tqemu\nVmRSS:\t2048000 kB\n", encoding="utf-8")
+        (pid_dir / "cmdline").write_bytes(
+            f"/usr/bin/qemu-system-x86_64\x00-pidfile\x00{vm_dir / 'qemu.pid'}\x00".encode()
+        )
+
+        monkeypatch.setattr(mgr, "vm_dir", lambda _n: vm_dir)
+        status_seq = iter(
+            [
+                {"status": "running", "running": True},
+                {"status": "paused", "running": False},
+            ]
+        )
+        monkeypatch.setattr(mgr, "query_vm_status_qmp", lambda _n: next(status_seq))
+        monkeypatch.setattr(
+            mgr,
+            "standby_vm",
+            lambda _n, **_kw: {
+                "vm_name": "mac26",
+                "status": "paused",
+                "running": False,
+                "elapsed_ms": 4.2,
+                "rss_mib": 2000.0,
+            },
+        )
+        monkeypatch.setattr(
+            mgr,
+            "wake_vm",
+            lambda _n, **_kw: VmWakeResult(
+                vm_name="mac26",
+                action="resumed",
+                status={"running": True, "status": "running"},
+                elapsed_ms=11.5,
+                ssh_ready_ms=None,
+                pinned=True,
+                pin_result=None,
+            ),
+        )
+
+        res = mgr.standby_wake_benchmark(
+            "mac26",
+            settle_seconds=0.01,
+            proc_root=proc_root,
+        )
+        assert res.standby_ms == pytest.approx(4.2)
+        assert res.standby_cpu_pct == pytest.approx(0.0)
+        assert res.standby_rss_mib == pytest.approx(2000.0)
+        assert res.wake_action == "resumed"
+        assert res.wake_ms == pytest.approx(11.5)
+        assert res.pinned is True
+
+    def test_standby_vm_rss_and_benchmark_interrupt_recovery(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        paths = SimboxPaths(tmp_path / "simbox")
+        mgr = VmManager(paths)
+        vm_dir = tmp_path / "vms" / "mac26"
+        vm_dir.mkdir(parents=True)
+        (vm_dir / "qemu.pid").write_text("4242\n", encoding="utf-8")
+
+        proc_root = tmp_path / "proc"
+        pid_dir = proc_root / "4242"
+        pid_dir.mkdir(parents=True)
+        (pid_dir / "stat").write_text(
+            "4242 (qemu-system-x86) S 1 1 1 0 -1 0 0 0 0 0 100 50 0 0 20 0 4 0 0 0 0\n",
+            encoding="utf-8",
+        )
+        (pid_dir / "status").write_text("Name:\tqemu\nVmRSS:\t1024000 kB\n", encoding="utf-8")
+        (pid_dir / "cmdline").write_bytes(
+            f"/usr/bin/qemu-system-x86_64\x00-pidfile\x00{vm_dir / 'qemu.pid'}\x00".encode()
+        )
+        monkeypatch.setattr(mgr, "vm_dir", lambda _n: vm_dir)
+        monkeypatch.setattr(
+            mgr,
+            "pause_vm_qmp",
+            lambda _n: {"status": "paused", "running": False},
+        )
+
+        sb = mgr.standby_vm("mac26", proc_root=proc_root)
+        assert sb["running"] is False
+        assert sb["rss_mib"] == pytest.approx(1000.0)
+
+        # KeyboardInterrupt during settle must trigger best-effort resume_vm_qmp
+        resumed_calls: list[str] = []
+        monkeypatch.setattr(
+            mgr,
+            "query_vm_status_qmp",
+            lambda _n: {"status": "running", "running": True},
+        )
+        monkeypatch.setattr(
+            mgr,
+            "resume_vm_qmp",
+            lambda n: resumed_calls.append(n) or {"status": "running", "running": True},
+        )
+
+        def boom_sleep(_s: float) -> None:
+            raise KeyboardInterrupt()
+
+        monkeypatch.setattr("simbox.vm.time.sleep", boom_sleep)
+        with pytest.raises(KeyboardInterrupt):
+            mgr.standby_wake_benchmark("mac26", settle_seconds=1.0, proc_root=proc_root)
+        assert resumed_calls == ["mac26"]
+
+        # Non-paused standby_vm state is rejected cleanly
+        monkeypatch.setattr(
+            mgr,
+            "pause_vm_qmp",
+            lambda _n: {"status": "running", "running": True},
+        )
+        with pytest.raises(VmError, match="did not enter paused standby"):
+            mgr.standby_wake_benchmark("mac26", settle_seconds=0.0, proc_root=proc_root)
+
+        # Already-paused guest is rejected upfront without calling standby_vm or resume_vm_qmp
+        resumed_calls.clear()
+        standby_called = False
+
+        def fail_if_standby(_n: str, **_kw: object) -> dict[str, object]:
+            nonlocal standby_called
+            standby_called = True
+            return {"status": "paused", "running": False, "elapsed_ms": 1.0}
+
+        monkeypatch.setattr(
+            mgr, "query_vm_status_qmp", lambda _n: {"status": "paused", "running": False}
+        )
+        monkeypatch.setattr(mgr, "standby_vm", fail_if_standby)
+        with pytest.raises(VmError, match="not actively running"):
+            mgr.standby_wake_benchmark("mac26", settle_seconds=0.0, proc_root=proc_root)
+        assert standby_called is False
+        assert resumed_calls == []
+
+        # Failure inside standby_vm (e.g. post-stop timeout/interrupt) triggers best-effort resume
+        resumed_calls.clear()
+        monkeypatch.setattr(
+            mgr, "query_vm_status_qmp", lambda _n: {"status": "running", "running": True}
+        )
+        monkeypatch.setattr(
+            mgr,
+            "standby_vm",
+            lambda _n, **_kw: (_ for _ in ()).throw(VmError("post-stop status timeout")),
+        )
+        with pytest.raises(VmError, match="post-stop status timeout"):
+            mgr.standby_wake_benchmark("mac26", settle_seconds=0.0, proc_root=proc_root)
+        assert resumed_calls == ["mac26"]
+
+        # Guest resumed externally during settle window is rejected (no running CPU reported)
+        resumed_calls.clear()
+        monkeypatch.setattr("simbox.vm.time.sleep", lambda _s: None)
+        ext_seq = iter(
+            [
+                {"status": "running", "running": True},
+                {"status": "running", "running": True},
+            ]
+        )
+        monkeypatch.setattr(mgr, "query_vm_status_qmp", lambda _n: next(ext_seq))
+        monkeypatch.setattr(
+            mgr,
+            "standby_vm",
+            lambda _n, **_kw: {"status": "paused", "running": False, "elapsed_ms": 2.0},
+        )
+        with pytest.raises(VmError, match="did not remain paused"):
+            mgr.standby_wake_benchmark("mac26", settle_seconds=0.01, proc_root=proc_root)
+        assert resumed_calls == []
+
+        # wake_vm(allow_start=False) must NOT start a replacement VM if QEMU exited
+        from simbox.errors import QmpError
+
+        start_called = False
+
+        def fail_if_started(*_a: object, **_kw: object) -> None:
+            nonlocal start_called
+            start_called = True
+
+        monkeypatch.setattr(
+            mgr,
+            "qmp_session",
+            lambda *_a, **_kw: (_ for _ in ()).throw(QmpError("qmp gone")),
+        )
+        monkeypatch.setattr("simbox.vm.resolve_live_vm_pid", lambda *_a, **_kw: None)
+        monkeypatch.setattr(mgr, "start_vm", fail_if_started)
+        with pytest.raises(QmpError, match="qmp gone"):
+            mgr.wake_vm("mac26", allow_start=False)
+        assert start_called is False

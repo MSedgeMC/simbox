@@ -2790,3 +2790,88 @@ class TestWave4JemallocAndExtraEnvAndLegacyHda:
         assert "legacy HDA" not in joined_notes
         assert "CPUID" not in joined_notes
         assert "jemalloc" in joined_notes
+
+
+class TestMultiVendorGpuShaderCacheOptimize:
+    def test_detect_host_gpu_vendors_and_nvidia_shader_cache(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from simbox.optimize import (
+            RECOMMENDED_NVIDIA_SHADER_CACHE_SIZE,
+            detect_host_gpu_vendors,
+            optimize_vm,
+        )
+
+        pci_root = tmp_path / "pci"
+        nv = pci_root / "0000:01:00.0"
+        amd = pci_root / "0000:02:00.0"
+        net = pci_root / "0000:03:00.0"
+        for d in (nv, amd, net):
+            d.mkdir(parents=True)
+        (nv / "class").write_text("0x030000\n", encoding="utf-8")
+        (nv / "vendor").write_text("0x10de\n", encoding="utf-8")
+        (amd / "class").write_text("0x030200\n", encoding="utf-8")
+        (amd / "vendor").write_text("0x1002\n", encoding="utf-8")
+        (net / "class").write_text("0x020000\n", encoding="utf-8")
+        (net / "vendor").write_text("0x8086\n", encoding="utf-8")
+
+        assert detect_host_gpu_vendors(pci_root=pci_root) == ("nvidia", "amd")
+
+        monkeypatch.setattr("simbox.optimize._SYS_PCI_DEVICES_ROOT", pci_root)
+        vm_dir = tmp_path / "vm"
+        vm_dir.mkdir()
+        (vm_dir / "vm.toml").write_text(
+            'name = "mac26"\nprofile = "q35-x86_64"\ncpus = 4\ndisk = "disk.qcow2"\n'
+            '[q35]\ncpu_flags = "+ssse3,check"\n',
+            encoding="utf-8",
+        )
+        (vm_dir / "disk.qcow2").write_bytes(b"qcow2")
+
+        recorded: dict[str, object] = {}
+
+        class FakeMgr:
+            def vm_dir(self, _name: str) -> Path:
+                return vm_dir
+
+            def set_vm_options(self, _name: str, **kwargs: object) -> str:
+                recorded.update(kwargs)
+                return ""
+
+        optimize_vm(
+            FakeMgr(),  # type: ignore[arg-type]
+            "mac26",
+            pin=False,
+            cpuid=False,
+            enable_jemalloc=False,
+            disable_legacy_hda=False,
+        )
+        env_vars = recorded.get("env_vars")
+        assert isinstance(env_vars, dict)
+        assert env_vars["MESA_SHADER_CACHE_MAX_SIZE"] == RECOMMENDED_MESA_SHADER_CACHE_MAX_SIZE
+        assert env_vars["__GL_SHADER_DISK_CACHE"] == "1"
+        assert env_vars["__GL_SHADER_DISK_CACHE_SIZE"] == RECOMMENDED_NVIDIA_SHADER_CACHE_SIZE
+
+        # When MESA_SHADER_CACHE_MAX_SIZE is already 4G, report only the NVIDIA keys applied
+        mesa_sz = RECOMMENDED_MESA_SHADER_CACHE_MAX_SIZE
+        (vm_dir / "vm.toml").write_text(
+            'name = "mac26"\nprofile = "q35-x86_64"\ncpus = 4\ndisk = "disk.qcow2"\n'
+            '[q35]\ncpu_flags = "+ssse3,check"\n'
+            f'[extra_env]\nMESA_SHADER_CACHE_MAX_SIZE = "{mesa_sz}"\n',
+            encoding="utf-8",
+        )
+        recorded.clear()
+        rep_nv_only = optimize_vm(
+            FakeMgr(),  # type: ignore[arg-type]
+            "mac26",
+            pin=False,
+            cpuid=False,
+            tune_log_level=False,
+            enable_jemalloc=False,
+            disable_legacy_hda=False,
+        )
+        vm_step = next(s for s in rep_nv_only.steps if s.name == "vm_settings")
+        assert "MESA_SHADER_CACHE_MAX_SIZE" not in vm_step.detail
+        assert "__GL_SHADER_DISK_CACHE=1" in vm_step.detail
+        assert (
+            f"__GL_SHADER_DISK_CACHE_SIZE={RECOMMENDED_NVIDIA_SHADER_CACHE_SIZE}" in vm_step.detail
+        )

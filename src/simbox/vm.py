@@ -18,7 +18,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from simbox.errors import DiskSpaceError, QmpError, VmError
+from simbox.errors import DiskSpaceError, ProfileError, QmpError, VmError
 from simbox.optimize import (
     _MAX_TOML_BYTES,
     MAX_VM_CPUS,
@@ -39,7 +39,13 @@ from simbox.paths import (
     reims_config_dir,
     reims_data_dir,
 )
-from simbox.profiles import Architecture, VmProfile, get_profile, validate_profile_ports
+from simbox.profiles import (
+    Architecture,
+    VmProfile,
+    get_profile,
+    resolve_mac_display_preset,
+    validate_profile_ports,
+)
 from simbox.qmp import DEFAULT_QMP_TIMEOUT, QmpClient, discover_qmp_socket
 
 if TYPE_CHECKING:
@@ -49,7 +55,6 @@ logger = logging.getLogger(__name__)
 
 _VM_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 _SNAPSHOT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._ -]{0,63}\Z")
-_RESOLUTION_RE = re.compile(r"^[1-9]\d{2,4}x[1-9]\d{2,4}\Z")
 _SSH_USER_RE = re.compile(r"^[a-z_][a-z0-9_.-]{0,63}\Z")
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\Z")
 
@@ -176,9 +181,16 @@ def _validate_positive_timeout(value: float, field_name: str) -> float:
 
 
 def _validate_resolution(resolution: str) -> str:
-    if not isinstance(resolution, str) or not _RESOLUTION_RE.match(resolution):
-        raise VmError(f"Invalid resolution {resolution!r}; expected WIDTHxHEIGHT (e.g. 1280x800)")
-    return resolution
+    if not isinstance(resolution, str):
+        raise VmError(
+            f"Invalid resolution {resolution!r}; expected WIDTHxHEIGHT (e.g. 1280x800) "
+            "or a Mac display preset (e.g. macbook-pro-14, mac-studio)"
+        )
+    try:
+        resolved, _preset = resolve_mac_display_preset(resolution)
+    except ProfileError as exc:
+        raise VmError(exc.message, hint=exc.hint) from exc
+    return resolved
 
 
 def _validate_cli_value(value: str, field_name: str) -> str:
@@ -410,6 +422,108 @@ class VmWakeResult:
             "pinned": self.pinned,
             "pin_result": dict(self.pin_result) if self.pin_result is not None else None,
         }
+
+
+@dataclass(frozen=True)
+class VmStandbyBenchmarkResult:
+    """Measured QMP standby -> 0% CPU verification -> instant wake latency report."""
+
+    vm_name: str
+    standby_ms: float
+    standby_cpu_pct: float | None
+    standby_rss_mib: float | None
+    wake_action: str
+    wake_ms: float
+    ssh_ready_ms: float | None
+    pinned: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "vm_name": self.vm_name,
+            "standby_ms": self.standby_ms,
+            "standby_cpu_pct": self.standby_cpu_pct,
+            "standby_rss_mib": self.standby_rss_mib,
+            "wake_action": self.wake_action,
+            "wake_ms": self.wake_ms,
+            "ssh_ready_ms": self.ssh_ready_ms,
+            "pinned": self.pinned,
+        }
+
+
+def _read_bounded_proc_file(path: Path, max_bytes: int = 65536) -> bytes | None:
+    """Read at most ``max_bytes`` from a /proc file without buffering unbounded contents."""
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        chunks: list[bytes] = []
+        remaining = max_bytes
+        while remaining > 0:
+            chunk = os.read(fd, min(remaining, 8192))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _read_proc_rss_mib(pid: int, *, proc_root: Path = Path("/proc")) -> float | None:
+    """Read best-effort process VmRSS in MiB from /proc/<pid>/status."""
+    status_path = proc_root / str(pid) / "status"
+    raw_bytes = _read_bounded_proc_file(status_path, 65536)
+    if raw_bytes is None:
+        return None
+    raw = raw_bytes.decode("utf-8", errors="replace")
+    for line in raw.splitlines():
+        if line.startswith("VmRSS:"):
+            parts = line.split()
+            if (
+                len(parts) >= 2
+                and len(parts[1]) <= 20
+                and parts[1].isascii()
+                and parts[1].isdigit()
+            ):
+                try:
+                    return round(int(parts[1]) / 1024.0, 1)
+                except ValueError:
+                    return None
+    return None
+
+
+def _read_proc_cpu_ticks(pid: int, *, proc_root: Path = Path("/proc")) -> int | None:
+    """Read utime + stime clock ticks from /proc/<pid>/stat."""
+    stat_path = proc_root / str(pid) / "stat"
+    raw_bytes = _read_bounded_proc_file(stat_path, 65536)
+    if raw_bytes is None:
+        return None
+    raw = raw_bytes.decode("utf-8", errors="replace")
+    rparen = raw.rfind(")")
+    if rparen == -1:
+        return None
+    fields = raw[rparen + 2 :].split()
+    # After comm: state(0), ppid(1), ..., utime(11), stime(12).
+    if len(fields) <= 12:
+        return None
+    u_tok, s_tok = fields[11], fields[12]
+    if (
+        len(u_tok) <= 20
+        and len(s_tok) <= 20
+        and u_tok.isascii()
+        and u_tok.isdigit()
+        and s_tok.isascii()
+        and s_tok.isdigit()
+    ):
+        try:
+            return int(u_tok) + int(s_tok)
+        except ValueError:
+            return None
+    return None
 
 
 def parse_snapshot_list(output: str) -> list[SnapshotInfo]:
@@ -1459,6 +1573,12 @@ class VmManager:
         )
         return proc.stdout
 
+    def query_vm_status_qmp(self, name: str) -> dict[str, Any]:
+        """Query a live VM's QMP run status without altering its state."""
+        clean_name = validate_vm_name(name)
+        with self.qmp_session(clean_name) as qmp:
+            return qmp.query_status()
+
     def pause_vm_qmp(self, name: str) -> dict[str, Any]:
         """Pause a running VM via QMP `stop` (0% host CPU) and return its QMP status."""
         clean_name = validate_vm_name(name)
@@ -1475,18 +1595,138 @@ class VmManager:
             qmp.resume()
             return qmp.query_status()
 
-    def standby_vm(self, name: str) -> dict[str, Any]:
+    def standby_vm(self, name: str, *, proc_root: Path = Path("/proc")) -> dict[str, Any]:
         """Place a running VM into 0% CPU standby via QMP `stop` and return timing metadata."""
         clean_name = validate_vm_name(name)
         started = time.monotonic()
         status = self.pause_vm_qmp(clean_name)
         elapsed_ms = round(max(0.0, (time.monotonic() - started) * 1000.0), 2)
-        return {
+        rss_mib: float | None = None
+        try:
+            pid = resolve_live_vm_pid(self.vm_dir(clean_name), proc_root=proc_root)
+            if pid is not None:
+                rss_mib = _read_proc_rss_mib(pid, proc_root=proc_root)
+        except VmError:
+            rss_mib = None
+        result: dict[str, Any] = {
             "vm_name": clean_name,
             "status": str(status.get("status", "paused")),
             "running": bool(status.get("running", False)),
             "elapsed_ms": elapsed_ms,
         }
+        if rss_mib is not None:
+            result["rss_mib"] = rss_mib
+        return result
+
+    def standby_wake_benchmark(
+        self,
+        name: str,
+        *,
+        ssh_config: SshConfig | None = None,
+        pin: bool = True,
+        settle_seconds: float = 1.0,
+        timeout: float = 60.0,
+        proc_root: Path = Path("/proc"),
+    ) -> VmStandbyBenchmarkResult:
+        """Measure QMP standby latency, standby 0% CPU usage, and instant wake (+ SSH) latency."""
+        clean_name = validate_vm_name(name)
+        clean_timeout = _validate_positive_timeout(timeout, "timeout")
+        if isinstance(settle_seconds, bool) or not isinstance(settle_seconds, (int, float)):
+            raise VmError(
+                f"settle_seconds must be a finite number between 0 and 30, got {settle_seconds!r}"
+            )
+        try:
+            clean_settle = float(settle_seconds)
+        except OverflowError as exc:
+            raise VmError("settle_seconds is too large to represent as a finite float") from exc
+        if not math.isfinite(clean_settle) or not (0.0 <= clean_settle <= 30.0):
+            raise VmError(
+                f"settle_seconds must be a finite number between 0 and 30, got {clean_settle!r}"
+            )
+
+        vm_dir = self.vm_dir(clean_name)
+        pid = resolve_live_vm_pid(vm_dir, proc_root=proc_root)
+        if pid is None:
+            raise VmError(
+                f"VM {clean_name!r} is not running",
+                hint=f"Start the VM first ('simbox vm start {clean_name}') before benchmarking.",
+            )
+
+        initial_status = self.query_vm_status_qmp(clean_name)
+        if initial_status.get("running") is not True:
+            raise VmError(
+                f"VM {clean_name!r} is not actively running "
+                f"(status={initial_status.get('status')!r}, "
+                f"running={initial_status.get('running')!r}); refusing to alter its state",
+                hint=f"Resume the VM first ('simbox vm wake {clean_name}') before benchmarking.",
+            )
+
+        resumed = False
+        try:
+            standby_info = self.standby_vm(clean_name, proc_root=proc_root)
+            if standby_info.get("running") is not False:
+                if standby_info.get("running") is True:
+                    resumed = True
+                raise VmError(
+                    f"VM {clean_name!r} did not enter paused standby "
+                    f"(status={standby_info.get('status')!r}, "
+                    f"running={standby_info.get('running')!r})"
+                )
+            standby_ms = float(standby_info["elapsed_ms"])
+            standby_rss_mib = _read_proc_rss_mib(pid, proc_root=proc_root)
+
+            standby_cpu_pct: float | None = None
+            if clean_settle > 0.0:
+                ticks_before = _read_proc_cpu_ticks(pid, proc_root=proc_root)
+                t0 = time.monotonic()
+                time.sleep(clean_settle)
+                dt = max(1e-6, time.monotonic() - t0)
+                ticks_after = _read_proc_cpu_ticks(pid, proc_root=proc_root)
+                post_settle_status = self.query_vm_status_qmp(clean_name)
+                if post_settle_status.get("running") is not False:
+                    if post_settle_status.get("running") is True:
+                        resumed = True
+                    raise VmError(
+                        f"VM {clean_name!r} did not remain paused during standby settle window "
+                        f"(status={post_settle_status.get('status')!r}); "
+                        "discarding standby CPU sample"
+                    )
+                if ticks_before is not None and ticks_after is not None:
+                    clk_tck = float(os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100)
+                    if clk_tck > 0.0:
+                        delta_ticks = max(0, ticks_after - ticks_before)
+                        standby_cpu_pct = round(((delta_ticks / clk_tck) / dt) * 100.0, 2)
+
+            wake_res = self.wake_vm(
+                clean_name,
+                wait_ssh=(ssh_config is not None),
+                ssh_config=ssh_config,
+                timeout=clean_timeout,
+                pin=pin,
+                allow_start=False,
+            )
+            resumed = True
+            if wake_res.action != "resumed":
+                raise VmError(
+                    f"VM {clean_name!r} wake reported {wake_res.action!r} instead of 'resumed'; "
+                    "discarding standby benchmark sample"
+                )
+        except BaseException:
+            if not resumed:
+                with contextlib.suppress(Exception):
+                    self.resume_vm_qmp(clean_name)
+            raise
+
+        return VmStandbyBenchmarkResult(
+            vm_name=clean_name,
+            standby_ms=standby_ms,
+            standby_cpu_pct=standby_cpu_pct,
+            standby_rss_mib=standby_rss_mib,
+            wake_action=wake_res.action,
+            wake_ms=wake_res.elapsed_ms,
+            ssh_ready_ms=wake_res.ssh_ready_ms,
+            pinned=wake_res.pinned,
+        )
 
     def wake_vm(
         self,
@@ -1497,6 +1737,7 @@ class VmManager:
         ssh_config: SshConfig | None = None,
         timeout: float = 120.0,
         pin: bool = False,
+        allow_start: bool = True,
     ) -> VmWakeResult:
         """Wake a paused/stopped VM, optionally pinning vCPUs and waiting for SSH readiness."""
         clean_name = validate_vm_name(name)
@@ -1589,7 +1830,7 @@ class VmManager:
                     pinned = True
                     pin_result_dict = pin_res.to_dict()
         except QmpError:
-            if resolve_live_vm_pid(vm_dir) is not None:
+            if not allow_start or resolve_live_vm_pid(vm_dir) is not None:
                 raise
             rem_start = _remaining_or_timeout("VM start")
             self.start_vm(clean_name, headless=headless, timeout=rem_start)

@@ -69,6 +69,7 @@ def _isolate_host_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iter
         monkeypatch.setattr("simbox.optimize._TRUSTED_SYSTEM_LIB_ROOTS", ())
         fake_sys = tmp_path / "_isolated_sys"
         monkeypatch.setattr("simbox.doctor._PROC_CPUINFO", tmp_path / "_isolated_proc_cpuinfo")
+        monkeypatch.setattr("simbox.doctor._PROC_SWAPS", tmp_path / "_isolated_proc_swaps")
         monkeypatch.setattr("simbox.doctor._SYS_MGLRU_MIN_TTL_MS", fake_sys / "mglru_min_ttl_ms")
         monkeypatch.setattr("simbox.doctor._SYS_THP_ENABLED", fake_sys / "thp_enabled")
         monkeypatch.setattr("simbox.doctor._SYS_THP_SHMEM_ENABLED", fake_sys / "thp_shmem_enabled")
@@ -94,4 +95,9 @@ def _isolate_host_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iter
             "simbox.turbo._PROC_IO_URING_DISABLED", tmp_path / "_isolated_io_uring_disabled"
         )
         monkeypatch.setattr("simbox.turbo._DEV_KVM", tmp_path / "_isolated_dev_kvm")
+        monkeypatch.setattr(
+            "simbox.doctor._SYS_KVM_INTEL_APICV", fake_sys / "kvm_intel_enable_apicv"
+        )
+        monkeypatch.setattr("simbox.doctor._SYS_KVM_INTEL_EPT", fake_sys / "kvm_intel_ept")
+        monkeypatch.setattr("simbox.optimize._SYS_PCI_DEVICES_ROOT", fake_sys / "pci_devices")
         yield
