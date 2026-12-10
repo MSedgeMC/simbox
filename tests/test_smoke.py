@@ -1441,8 +1441,11 @@ class TestRunIphoneSmokeTest:
             "screenshot",
             "verify_png",
         ]
-        # Probe used ONE compound SSH command instead of separate env + list_devices calls.
-        assert ssh.run.call_args_list[0].args[0] == _ENV_AND_DEVICES_PROBE_CMD
+        # Probe used ONE compound SSH command wrapped in guest watchdog.
+        from simbox.iphone import _SIMCTL_LIST_TIMEOUT, _wrap_guest_timeout
+
+        probe_cmd = ssh.run.call_args_list[0].args[0]
+        assert probe_cmd == _wrap_guest_timeout(_ENV_AND_DEVICES_PROBE_CMD, _SIMCTL_LIST_TIMEOUT)
         assert ssh.run.call_args_list[0].kwargs.get("retry_on_stale_mux") is True
         assert ssh.run.call_count == 3
         ssh.run_stdout_to_file.assert_called_once()
@@ -1827,3 +1830,81 @@ class TestWave4SmokeDisplaySelection:
             run_iphone_smoke_test(bridge, "macos27", display="all")
         with pytest.raises(IphoneBridgeError, match="Invalid display selector"):
             run_iphone_smoke_test(bridge, "macos27", display="--evil")
+
+    def test_smoke_test_forwards_boot_and_action_timeouts_and_aliases(self, tmp_path: Path) -> None:
+        bridge = MagicMock(spec=IphoneBridge)
+        bridge.check_environment.return_value = GuestEnvironmentInfo(
+            macos_version="27.2.1",
+            macos_build="26B131",
+            arch="arm64",
+            xcode_version="Xcode 27.2",
+            simctl_available=True,
+            runtimes=["iOS 27.2"],
+        )
+        ipad_udid = "1E4FC7FE-2C2F-49B5-8773-3B87A070FFFC"
+        bridge.list_devices.return_value = [
+            SimulatorDevice(
+                udid=ipad_udid,
+                name="iPad Pro 13-inch (M5)",
+                state="Shutdown",
+                runtime="com.apple.CoreSimulator.SimRuntime.iOS-27-2",
+                is_available=True,
+            ),
+            SimulatorDevice(
+                udid="41C85DFC-60D7-47D3-9408-CAC61DACEB92",
+                name="iPad Air 13-inch (M4)",
+                state="Shutdown",
+                runtime="com.apple.CoreSimulator.SimRuntime.iOS-27-2",
+                is_available=True,
+            ),
+        ]
+        bridge.boot.return_value = "booted"
+        bridge.wait_booted.return_value = "ready"
+        bridge.open_url.return_value = "opened"
+
+        def fake_shot(_udid: str, dest: Path, *, timeout: float | None = None) -> Path:
+            assert timeout == pytest.approx(120.0)
+            return _write_png(
+                dest,
+                2,
+                2,
+                [
+                    b"\x00\x00\x00\xff\xff\xff",
+                    b"\x10\x20\x30\x40\x50\x60",
+                ],
+                color_type=2,
+            )
+
+        bridge.screenshot.side_effect = fake_shot
+        out_png = tmp_path / "ipad13-smoke.png"
+        res = run_iphone_smoke_test(
+            bridge,
+            "macos27",
+            device="ipad-13",
+            screenshot_out=out_png,
+            settle_seconds=0.0,
+            boot_timeout=360.0,
+            action_timeout=120.0,
+        )
+        assert res.passed is True
+        assert res.device_udid == ipad_udid
+        bridge.boot.assert_called_once_with(ipad_udid, timeout=360.0)
+        bridge.wait_booted.assert_called_once_with(ipad_udid, timeout=360.0)
+        bridge.open_url.assert_called_once_with(ipad_udid, "https://example.com", timeout=120.0)
+
+        from simbox.iphone import _MAX_GUEST_TIMEOUT_SECS
+
+        for bad in (
+            True,
+            0,
+            -1.0,
+            float("nan"),
+            float("inf"),
+            _MAX_GUEST_TIMEOUT_SECS + 1,
+            10**400,
+            10**5000,
+        ):
+            with pytest.raises(IphoneBridgeError, match="boot_timeout"):
+                run_iphone_smoke_test(bridge, "macos27", boot_timeout=bad)  # type: ignore[arg-type]
+            with pytest.raises(IphoneBridgeError, match="action_timeout"):
+                run_iphone_smoke_test(bridge, "macos27", action_timeout=bad)  # type: ignore[arg-type]

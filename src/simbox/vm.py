@@ -202,6 +202,47 @@ def _validate_cli_path(path: Path, field_name: str) -> str:
     return expanded
 
 
+def _validate_ssh_identity(identity: str | None) -> str | None:
+    """Validate (and anchor non-tilde relative) optional SSH private key path for VmRecord."""
+    if identity is None:
+        return None
+    if (
+        not isinstance(identity, str)
+        or not identity.strip()
+        or identity.startswith("-")
+        or _has_control_chars(identity)
+        or '"' in identity
+        or "%" in identity
+        or "${" in identity
+    ):
+        raise VmError(
+            f"Invalid ssh_identity path {identity!r}",
+            hint=(
+                "SSH identity paths must not be empty, start with '-', or contain control "
+                "characters, double quotes, '%', or '${...}' tokens."
+            ),
+        )
+    try:
+        expanded_path = Path(identity).expanduser()
+        anchored_path = expanded_path.absolute()
+    except (RuntimeError, OSError) as exc:
+        raise VmError(f"Failed to normalize ssh_identity path {identity!r}: {exc}") from exc
+    for candidate in (str(expanded_path), str(anchored_path)):
+        if (
+            not candidate
+            or candidate.startswith("-")
+            or _has_control_chars(candidate)
+            or '"' in candidate
+            or "%" in candidate
+            or "${" in candidate
+        ):
+            raise VmError(f"Invalid expanded ssh_identity path {candidate!r}")
+    # Preserve portable ~/... notation; anchor relative paths to CWD once so other CWDs work.
+    if identity.startswith("~") or Path(identity).is_absolute():
+        return identity
+    return str(anchored_path)
+
+
 @dataclass(frozen=True)
 class VmRecord:
     """Persisted simbox metadata for a managed VM."""
@@ -211,6 +252,7 @@ class VmRecord:
     arch: str
     ssh_port: int
     ssh_user: str = "simbox"
+    ssh_identity: str | None = None
     forwards: tuple[str, ...] = ()
     created_at: str = ""
     notes: str = ""
@@ -219,9 +261,10 @@ class VmRecord:
         validate_vm_name(self.name)
         _validate_port(self.ssh_port, "ssh_port")
         validate_ssh_user(self.ssh_user)
+        object.__setattr__(self, "ssh_identity", _validate_ssh_identity(self.ssh_identity))
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "name": self.name,
             "profile": self.profile,
             "arch": self.arch,
@@ -231,6 +274,9 @@ class VmRecord:
             "created_at": self.created_at,
             "notes": self.notes,
         }
+        if self.ssh_identity is not None:
+            payload["ssh_identity"] = self.ssh_identity
+        return payload
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> VmRecord:
@@ -258,6 +304,13 @@ class VmRecord:
         if not isinstance(raw_user, str):
             raise VmError(f"Malformed VM record: 'ssh_user' must be a string, got {raw_user!r}")
 
+        raw_identity = data.get("ssh_identity")
+        if raw_identity is not None and not isinstance(raw_identity, str):
+            raise VmError(
+                f"Malformed VM record: 'ssh_identity' must be a string or null, "
+                f"got {raw_identity!r}"
+            )
+
         raw_forwards = data.get("forwards", [])
         if not isinstance(raw_forwards, list):
             raise VmError(
@@ -282,6 +335,7 @@ class VmRecord:
             arch=arch,
             ssh_port=raw_port,
             ssh_user=raw_user,
+            ssh_identity=raw_identity,
             forwards=tuple(forwards),
             created_at=created_at,
             notes=notes,
@@ -621,6 +675,82 @@ def _ensure_free_disk_space(target_dir: Path, min_free_gb: int) -> None:
         )
 
 
+_REIMS_PROFILE_ARCH: dict[str, str] = {
+    "vmapple-arm64": "arm64",
+    "q35-x86_64": "x86_64",
+}
+_REIMS_TO_SIMBOX_PROFILE: dict[str, str] = {
+    "vmapple-arm64": "macos27-arm64",
+    "q35-x86_64": "macos26-x64",
+}
+
+
+def _read_vm_toml_metadata(vm_dir: Path, *, strict: bool = False) -> dict[str, Any]:
+    """Read profile, arch, ssh_port, and forwards from <vm_dir>/vm.toml via bounded O_NOFOLLOW."""
+    toml_path = vm_dir / "vm.toml"
+    try:
+        raw_bytes = _read_bounded_regular_bytes(toml_path, _MAX_TOML_BYTES)
+        parsed = tomllib.loads(raw_bytes.decode("utf-8"))
+    except (
+        OSError,
+        tomllib.TOMLDecodeError,
+        UnicodeDecodeError,
+        ValueError,
+        RecursionError,
+    ) as exc:
+        if strict:
+            raise VmError(f"Failed to read or parse {toml_path}: {exc}") from exc
+        return {}
+
+    meta: dict[str, Any] = {}
+    raw_profile = parsed.get("profile")
+    if isinstance(raw_profile, str) and raw_profile.strip():
+        clean_profile = raw_profile.strip()
+        meta["profile"] = clean_profile
+        inferred_arch = _REIMS_PROFILE_ARCH.get(clean_profile)
+        if inferred_arch is not None:
+            meta["arch"] = inferred_arch
+
+    network = parsed.get("network")
+    if isinstance(network, dict):
+        enabled = network.get("enabled", True)
+        if isinstance(enabled, bool):
+            meta["network_enabled"] = enabled
+            if enabled:
+                raw_port = network.get("ssh_port")
+                if (
+                    not isinstance(raw_port, bool)
+                    and isinstance(raw_port, int)
+                    and (1 <= raw_port <= 65535)
+                ):
+                    meta["ssh_port"] = raw_port
+                raw_fwds = network.get("forwards")
+                if isinstance(raw_fwds, list):
+                    specs: list[str] = []
+                    for fwd in raw_fwds:
+                        if not isinstance(fwd, dict):
+                            continue
+                        proto = fwd.get("protocol", "tcp")
+                        bind_raw = fwd.get("bind", "loopback")
+                        bind = "127.0.0.1" if bind_raw == "loopback" else str(bind_raw)
+                        hport = fwd.get("host_port")
+                        gport = fwd.get("guest_port")
+                        if (
+                            isinstance(proto, str)
+                            and proto in ("tcp", "udp")
+                            and bind in ("127.0.0.1", "0.0.0.0")
+                            and not isinstance(hport, bool)
+                            and isinstance(hport, int)
+                            and 1 <= hport <= 65535
+                            and not isinstance(gport, bool)
+                            and isinstance(gport, int)
+                            and 1 <= gport <= 65535
+                        ):
+                            specs.append(f"{proto}:{bind}:{hport}-:{gport}")
+                    meta["forwards"] = specs
+    return meta
+
+
 def _parse_reims_list_output(stdout: str) -> list[dict[str, Any]]:
     stripped = stdout.strip()
     if not stripped:
@@ -758,6 +888,23 @@ class VmManager:
                 vm_state = "running" if running else "stopped"
 
             vm_dir = entry.get("dir")
+            toml_meta: dict[str, Any] = {}
+            if record is None and isinstance(vm_dir, str) and vm_dir.strip():
+                try:
+                    expanded_dir = Path(vm_dir).expanduser()
+                    if expanded_dir.is_dir():
+                        toml_meta = _read_vm_toml_metadata(expanded_dir)
+                except (RuntimeError, ValueError, OSError):
+                    toml_meta = {}
+
+            resolved_ssh_port: Any
+            if record is not None:
+                resolved_ssh_port = record.ssh_port
+            elif toml_meta.get("network_enabled") is False:
+                resolved_ssh_port = None
+            else:
+                resolved_ssh_port = entry.get("ssh_port") or toml_meta.get("ssh_port")
+
             combined.append(
                 {
                     "name": vm_name,
@@ -767,11 +914,14 @@ class VmManager:
                     "pid": entry.get("pid"),
                     "present_in_reims": True,
                     "registered": record is not None,
-                    "profile": record.profile if record else None,
-                    "arch": record.arch if record else entry.get("arch"),
-                    "ssh_port": record.ssh_port if record else entry.get("ssh_port"),
+                    "profile": record.profile if record else toml_meta.get("profile"),
+                    "arch": record.arch if record else (entry.get("arch") or toml_meta.get("arch")),
+                    "ssh_port": resolved_ssh_port,
                     "ssh_user": record.ssh_user if record else None,
-                    "forwards": list(record.forwards) if record else [],
+                    "ssh_identity": record.ssh_identity if record else None,
+                    "forwards": (
+                        list(record.forwards) if record else list(toml_meta.get("forwards", []))
+                    ),
                     "created_at": record.created_at if record else None,
                     "reims": entry,
                 }
@@ -794,6 +944,7 @@ class VmManager:
                     "arch": record.arch,
                     "ssh_port": record.ssh_port,
                     "ssh_user": record.ssh_user,
+                    "ssh_identity": record.ssh_identity,
                     "forwards": list(record.forwards),
                     "created_at": record.created_at,
                     "reims": None,
@@ -830,11 +981,13 @@ class VmManager:
         ssh_port: int | None = None,
         start: bool = False,
         ssh_user: str = "simbox",
+        ssh_identity: str | None = None,
         notes: str = "",
     ) -> VmRecord:
         """Validate disk space, create a VM via reims-ctl, and register it in state.json."""
         clean_name = validate_vm_name(name)
         clean_user = validate_ssh_user(ssh_user)
+        clean_identity = _validate_ssh_identity(ssh_identity)
         profile = get_profile(profile_name)
         eff_ssh_port = (
             profile.ssh_port if ssh_port is None else _validate_port(ssh_port, "ssh_port")
@@ -873,11 +1026,143 @@ class VmManager:
             arch=profile.arch.value,
             ssh_port=eff_ssh_port,
             ssh_user=clean_user,
+            ssh_identity=clean_identity,
             forwards=tuple(fwd.to_reims_spec() for fwd in profile.forwards),
             created_at=datetime.now(UTC).isoformat(),
             notes=notes,
         )
         return register_vm(self.paths, record)
+
+    def register_existing_vm(
+        self,
+        name: str,
+        *,
+        profile_name: str | None = None,
+        ssh_port: int | None = None,
+        ssh_user: str | None = None,
+        ssh_identity: str | None = None,
+        notes: str | None = None,
+    ) -> VmRecord:
+        """Adopt or update an existing reims-ctl VM in simbox state.json from vm.toml."""
+        clean_name = validate_vm_name(name)
+        vm_dir = self.vm_dir(clean_name)
+        toml_path = vm_dir / "vm.toml"
+        try:
+            dir_ok = vm_dir.is_dir()
+        except OSError as exc:
+            raise VmError(
+                f"Cannot inspect VM directory for {clean_name!r}: {exc}",
+                hint="Verify directory permissions and 'reims-ctl list'.",
+            ) from exc
+        if not dir_ok:
+            raise VmError(
+                f"Cannot register VM {clean_name!r}: {toml_path} not found",
+                hint="Create the VM with 'simbox vm create' or verify 'reims-ctl list'.",
+            )
+        try:
+            toml_meta = _read_vm_toml_metadata(vm_dir, strict=True)
+        except VmError as exc:
+            raise VmError(
+                f"Cannot register VM {clean_name!r}: {exc.message}",
+                hint=(
+                    "Create the VM with 'simbox vm create' or verify vm.toml is a readable "
+                    "regular file."
+                ),
+            ) from exc
+
+        validated_prof = get_profile(profile_name) if profile_name is not None else None
+        validated_port = _validate_port(ssh_port, "ssh_port") if ssh_port is not None else None
+        validated_user = validate_ssh_user(ssh_user) if ssh_user is not None else None
+        validated_identity = (
+            _validate_ssh_identity(ssh_identity) if ssh_identity is not None else None
+        )
+        if notes is not None and not isinstance(notes, str):
+            raise VmError(f"notes must be a string, got {type(notes).__name__}")
+
+        with _state_lock(self.paths):
+            state = load_state(self.paths)
+            raw_existing = state["vms"].get(clean_name)
+            existing = VmRecord.from_dict(raw_existing) if isinstance(raw_existing, dict) else None
+
+            if validated_prof is not None:
+                eff_profile = validated_prof.name
+                eff_arch = validated_prof.arch.value
+                default_port = validated_prof.ssh_port
+            else:
+                reims_prof = str(toml_meta.get("profile") or "")
+                toml_arch = str(toml_meta.get("arch") or "")
+                mapped = _REIMS_TO_SIMBOX_PROFILE.get(reims_prof)
+                keep_existing_profile = (
+                    existing is not None
+                    and bool(existing.profile)
+                    and existing.profile != "unknown"
+                    and (not toml_arch or existing.arch == toml_arch)
+                )
+                if keep_existing_profile and existing is not None:
+                    eff_profile = existing.profile
+                    eff_arch = existing.arch
+                    default_port = existing.ssh_port
+                elif mapped is not None:
+                    prof = get_profile(mapped)
+                    eff_profile = prof.name
+                    eff_arch = prof.arch.value
+                    default_port = prof.ssh_port
+                elif existing is not None:
+                    eff_profile = existing.profile
+                    eff_arch = existing.arch
+                    default_port = existing.ssh_port
+                else:
+                    eff_profile = reims_prof or "unknown"
+                    eff_arch = toml_arch or "unknown"
+                    default_port = 2222
+
+            if validated_port is not None:
+                eff_port = validated_port
+            elif isinstance(toml_meta.get("ssh_port"), int):
+                eff_port = int(toml_meta["ssh_port"])
+            elif existing is not None:
+                eff_port = existing.ssh_port
+            else:
+                eff_port = default_port
+
+            eff_user = (
+                validated_user
+                if validated_user is not None
+                else (existing.ssh_user if existing is not None else "simbox")
+            )
+            eff_identity = (
+                validated_identity
+                if validated_identity is not None
+                else (existing.ssh_identity if existing is not None else None)
+            )
+            eff_notes = (
+                notes if notes is not None else (existing.notes if existing is not None else "")
+            )
+            toml_forwards = tuple(toml_meta.get("forwards", ()))
+            eff_forwards = (
+                toml_forwards
+                if toml_forwards
+                else (existing.forwards if existing is not None else ())
+            )
+            eff_created = (
+                existing.created_at
+                if existing is not None and existing.created_at
+                else datetime.now(UTC).isoformat()
+            )
+            record = VmRecord(
+                name=clean_name,
+                profile=eff_profile,
+                arch=eff_arch,
+                ssh_port=eff_port,
+                ssh_user=eff_user,
+                ssh_identity=eff_identity,
+                forwards=eff_forwards,
+                created_at=eff_created,
+                notes=eff_notes,
+            )
+            state["vms"][record.name] = record.to_dict()
+            save_state(self.paths, state)
+        return record
 
     def set_extra_args(self, name: str, extra_args: str) -> str:
         """Configure additional QEMU arguments via `reims-ctl set <name> --extra-args <value>`."""

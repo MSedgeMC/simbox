@@ -16,8 +16,10 @@ from typing import Any, TypedDict
 from simbox._png import ADAM7_PASSES, parse_and_validate_png_file
 from simbox.errors import IphoneBridgeError, SimboxError
 from simbox.iphone import (
+    _MAX_GUEST_TIMEOUT_SECS,
     IphoneBridge,
     SimulatorDevice,
+    resolve_simulator_device,
     validate_bundle_id,
     validate_display_selector,
     validate_open_url,
@@ -809,78 +811,11 @@ def is_png_non_blank(png_path: Path) -> tuple[bool, dict[str, Any]]:
     return True, meta
 
 
-def _format_device_candidates(devices: list[SimulatorDevice]) -> str:
-    return ", ".join(f"{dev.name} ({dev.udid})" for dev in devices[:6])
-
-
 def _select_simulator_device(
     devices: list[SimulatorDevice],
     requested: str | None,
 ) -> SimulatorDevice:
-    available = [dev for dev in devices if dev.is_available]
-    if not available:
-        raise IphoneBridgeError(
-            "No available iOS Simulator devices found on guest",
-            hint="Install an iOS Simulator runtime in Xcode and run 'simbox vm bootstrap <VM>'.",
-        )
-
-    if requested is not None:
-        if requested == "booted":
-            booted = [dev for dev in available if dev.state.lower() == "booted"]
-            if not booted:
-                raise IphoneBridgeError(
-                    "No currently booted iOS Simulator found",
-                    hint="Pass a specific device name/UDID or omit --device to auto-select.",
-                )
-            if len(booted) > 1:
-                raise IphoneBridgeError(
-                    f"Multiple booted iOS Simulators found: {_format_device_candidates(booted)}",
-                    hint="Pass an explicit simulator UDID with --device <UDID>.",
-                )
-            return booted[0]
-
-        requested_lower = requested.lower()
-        for dev in available:
-            if dev.udid.lower() == requested_lower:
-                return dev
-
-        by_name = [dev for dev in available if dev.name == requested]
-        if len(by_name) == 1:
-            return by_name[0]
-        if len(by_name) > 1:
-            raise IphoneBridgeError(
-                f"Ambiguous simulator name {requested!r} matches {len(by_name)} devices: "
-                f"{_format_device_candidates(by_name)}",
-                hint="Pass an explicit simulator UDID with --device <UDID>.",
-            )
-
-        preview = ", ".join(sorted({dev.name for dev in available})[:6])
-        raise IphoneBridgeError(
-            f"Requested iOS Simulator {requested!r} not found among available devices",
-            hint=f"Available simulators: {preview}.",
-        )
-
-    booted_any = [dev for dev in available if dev.state.lower() == "booted"]
-    if len(booted_any) == 1:
-        return booted_any[0]
-    if len(booted_any) > 1:
-        raise IphoneBridgeError(
-            f"Multiple booted iOS Simulators found: {_format_device_candidates(booted_any)}",
-            hint="Pass an explicit simulator UDID with --device <UDID>.",
-        )
-
-    if len(available) == 1:
-        return available[0]
-
-    simbox_named = [dev for dev in available if dev.name == "simbox-iphone"]
-    if len(simbox_named) == 1:
-        return simbox_named[0]
-
-    raise IphoneBridgeError(
-        f"Multiple available iOS Simulators found and none are booted: "
-        f"{_format_device_candidates(available)}",
-        hint="Pass an explicit simulator UDID with --device <UDID>.",
-    )
+    return resolve_simulator_device(devices, requested, prefer_booted=False)
 
 
 def _sleep(seconds: float) -> None:
@@ -905,6 +840,24 @@ def _validate_settle_seconds(value: float) -> float:
     return 0.0 if result == 0.0 else result
 
 
+def _validate_optional_positive_timeout(value: float | None, label: str) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise IphoneBridgeError(f"{label} must be a finite number > 0, got {value!r}")
+    try:
+        numeric = float(value)
+    except OverflowError as exc:
+        raise IphoneBridgeError(f"{label} is too large to represent as a finite float") from exc
+    if not math.isfinite(numeric) or numeric <= 0.0:
+        raise IphoneBridgeError(f"{label} must be a finite number > 0, got {value!r}")
+    if numeric > _MAX_GUEST_TIMEOUT_SECS:
+        raise IphoneBridgeError(
+            f"{label} must be <= {_MAX_GUEST_TIMEOUT_SECS:g} seconds, got {numeric:g}"
+        )
+    return numeric
+
+
 def run_iphone_smoke_test(
     bridge: IphoneBridge,
     vm_name: str,
@@ -916,10 +869,14 @@ def run_iphone_smoke_test(
     bundle_id: str | None = None,
     settle_seconds: float = _DEFAULT_SETTLE_SECONDS,
     display: str | None = None,
+    boot_timeout: float | None = None,
+    action_timeout: float | None = None,
 ) -> SmokeTestResult:
     """Run an end-to-end Virtual iPhone Simulator check: env -> boot -> launch/URL -> PNG verify."""
     clean_vm = validate_vm_name(vm_name)
     clean_settle = _validate_settle_seconds(settle_seconds)
+    clean_boot_timeout = _validate_optional_positive_timeout(boot_timeout, "boot_timeout")
+    clean_action_timeout = _validate_optional_positive_timeout(action_timeout, "action_timeout")
     clean_display: str | None = None
     if display is not None:
         clean_display = validate_display_selector(display)
@@ -1028,30 +985,37 @@ def run_iphone_smoke_test(
             }
         )
 
+        boot_kwargs: dict[str, Any] = (
+            {"timeout": clean_boot_timeout} if clean_boot_timeout is not None else {}
+        )
+        action_kwargs: dict[str, Any] = (
+            {"timeout": clean_action_timeout} if clean_action_timeout is not None else {}
+        )
+
         state_lower = selected.state.lower()
         if state_lower not in ("booted", "booting"):
             current_step = "boot"
-            boot_msg = bridge.boot(selected.udid)
+            boot_msg = bridge.boot(selected.udid, **boot_kwargs)
             steps.append({"step": "boot", "ok": True, "detail": boot_msg})
         current_step = "bootstatus"
-        status_msg = bridge.wait_booted(selected.udid)
+        status_msg = bridge.wait_booted(selected.udid, **boot_kwargs)
         steps.append({"step": "bootstatus", "ok": True, "detail": status_msg})
 
         if validated_app is not None:
             current_step = "install_app"
-            install_msg = bridge.install_app(selected.udid, validated_app)
+            install_msg = bridge.install_app(selected.udid, validated_app, **action_kwargs)
             steps.append({"step": "install_app", "ok": True, "detail": install_msg})
 
         launched_or_opened = False
         if clean_bundle_id is not None:
             current_step = "launch_app"
-            launch_msg = bridge.launch_app(selected.udid, clean_bundle_id)
+            launch_msg = bridge.launch_app(selected.udid, clean_bundle_id, **action_kwargs)
             steps.append({"step": "launch_app", "ok": True, "detail": launch_msg})
             launched_or_opened = True
 
         if clean_url is not None:
             current_step = "open_url"
-            open_msg = bridge.open_url(selected.udid, clean_url)
+            open_msg = bridge.open_url(selected.udid, clean_url, **action_kwargs)
             url_opened = clean_url
             steps.append({"step": "open_url", "ok": True, "detail": open_msg})
             launched_or_opened = True
@@ -1078,10 +1042,10 @@ def run_iphone_smoke_test(
 
             if clean_display is not None:
                 captured_actual = bridge.screenshot(
-                    selected.udid, captured_tmp, display=clean_display
+                    selected.udid, captured_tmp, display=clean_display, **action_kwargs
                 )
             else:
-                captured_actual = bridge.screenshot(selected.udid, captured_tmp)
+                captured_actual = bridge.screenshot(selected.udid, captured_tmp, **action_kwargs)
             try:
                 screenshot_bytes = int(captured_actual.stat().st_size)
             except OSError:

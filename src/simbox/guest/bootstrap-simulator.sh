@@ -76,18 +76,44 @@ def ver_key(text: str) -> tuple[int, ...]:
     return tuple(nums) if nums else (0,)
 
 
-def run_simctl(args: list[str]) -> subprocess.CompletedProcess[str] | None:
-    if not shutil.which("xcrun"):
+def _is_exec_file(path: str) -> bool:
+    return bool(path) and os.path.isfile(path) and os.access(path, os.X_OK)
+
+
+def resolve_simctl_argv() -> list[str] | None:
+    override = os.environ.get("SIMBOX_SIMCTL_BIN", "").strip()
+    if override == "xcrun":
+        return ["xcrun", "simctl"] if shutil.which("xcrun") else None
+    if override and ("/" in override) and _is_exec_file(override):
+        return [override]
+    if os.environ.get("SIMBOX_DISABLE_DIRECT_SIMCTL", "") != "1":
+        direct = "/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/Resources/bin/simctl"
+        if _is_exec_file(direct):
+            return [direct]
+        xdp = os.environ.get("XCODE_PATH", "").strip()
+        if xdp:
+            xcode_simctl = os.path.join(xdp, "usr", "bin", "simctl")
+            if _is_exec_file(xcode_simctl):
+                return [xcode_simctl]
+    if shutil.which("xcrun"):
+        return ["xcrun", "simctl"]
+    return None
+
+
+def run_simctl(args: list[str], timeout: float = 120.0) -> subprocess.CompletedProcess[str] | None:
+    prefix = resolve_simctl_argv()
+    if prefix is None:
         return None
     try:
         return subprocess.run(
-            ["xcrun", "simctl", *args],
+            [*prefix, *args],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            timeout=timeout,
             check=False,
         )
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         return None
 
 
@@ -255,7 +281,25 @@ PY
 else
   # Minimal POSIX / macOS Bash 3.2 fallback JSON when working python3 is absent.
   SIMCTL_AVAILABLE=0
-  if command -v xcrun >/dev/null 2>&1 && xcrun simctl list runtimes --json </dev/null >/dev/null 2>&1; then
+  _direct_simctl="/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/Resources/bin/simctl"
+  _simctl_override="${SIMBOX_SIMCTL_BIN:-}"
+  if [[ "$_simctl_override" == "xcrun" ]]; then
+    if command -v xcrun >/dev/null 2>&1 && xcrun simctl list runtimes --json </dev/null >/dev/null 2>&1; then
+      SIMCTL_AVAILABLE=1
+    fi
+  elif [[ -n "$_simctl_override" && "$_simctl_override" == */* && -f "$_simctl_override" && -x "$_simctl_override" ]]; then
+    if "$_simctl_override" list runtimes --json </dev/null >/dev/null 2>&1; then
+      SIMCTL_AVAILABLE=1
+    fi
+  elif [[ "${SIMBOX_DISABLE_DIRECT_SIMCTL:-0}" != "1" && -f "$_direct_simctl" && -x "$_direct_simctl" ]]; then
+    if "$_direct_simctl" list runtimes --json </dev/null >/dev/null 2>&1; then
+      SIMCTL_AVAILABLE=1
+    fi
+  elif [[ "${SIMBOX_DISABLE_DIRECT_SIMCTL:-0}" != "1" && -n "$XCODE_PATH" && -f "${XCODE_PATH}/usr/bin/simctl" && -x "${XCODE_PATH}/usr/bin/simctl" ]]; then
+    if "${XCODE_PATH}/usr/bin/simctl" list runtimes --json </dev/null >/dev/null 2>&1; then
+      SIMCTL_AVAILABLE=1
+    fi
+  elif command -v xcrun >/dev/null 2>&1 && xcrun simctl list runtimes --json </dev/null >/dev/null 2>&1; then
     SIMCTL_AVAILABLE=1
   fi
 

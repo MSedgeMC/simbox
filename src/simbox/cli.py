@@ -24,6 +24,7 @@ if TYPE_CHECKING:
         SimulatorDevice,
         SimulatorDisplay,
         SshConfig,
+        UnwedgeResult,
     )
     from simbox.macos27 import EacsMonitorResult
     from simbox.optimize import OptimizeReport, PinResult
@@ -55,6 +56,7 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     "SimulatorDevice": ("simbox.iphone", "SimulatorDevice"),
     "SimulatorDisplay": ("simbox.iphone", "SimulatorDisplay"),
     "SshConfig": ("simbox.iphone", "SshConfig"),
+    "UnwedgeResult": ("simbox.iphone", "UnwedgeResult"),
     "render_ssh_config_entry": ("simbox.iphone", "render_ssh_config_entry"),
     "EacsMonitorResult": ("simbox.macos27", "EacsMonitorResult"),
     "orchestrate_eacs_first_boot": ("simbox.macos27", "orchestrate_eacs_first_boot"),
@@ -297,6 +299,22 @@ def _format_simulator_list(devices: Sequence[SimulatorDevice]) -> str:
     for dev in devices:
         avail = "yes" if dev.is_available else "no"
         lines.append(f"{dev.name:<24} {dev.state:<10} {avail:<6} {dev.udid:<38} {dev.runtime}")
+    return "\n".join(lines)
+
+
+def _format_unwedge_result(result: UnwedgeResult) -> str:
+    if not result.killed_pids:
+        return (
+            f"No wedged xpcproxy_sim launchers found on {result.target} "
+            f"(scanned {result.scanned} launcher(s))."
+        )
+    lines = [
+        f"Cleared {len(result.killed_pids)} wedged xpcproxy_sim launcher(s) on {result.target} "
+        f"(scanned {result.scanned}):",
+    ]
+    for pid, label in zip(result.killed_pids, result.killed_labels, strict=False):
+        suffix = f" ({label})" if label else ""
+        lines.append(f"  - pid {pid}{suffix}")
     return "\n".join(lines)
 
 
@@ -567,6 +585,8 @@ def _build_ssh_config(
         else:
             port = 2222
     identity = _optional_cli_path(args.identity, "--identity", err_cls=SshError)
+    if identity is None and record is not None and record.ssh_identity is not None:
+        identity = Path(record.ssh_identity)
     return _resolve_attr("SshConfig")(
         host="127.0.0.1",
         port=port,
@@ -632,11 +652,49 @@ def _register_vm_parsers(subparsers: argparse._SubParsersAction[argparse.Argumen
         help="Guest SSH username to record in simbox state (default: simbox).",
     )
     vm_create.add_argument(
+        "--identity",
+        default=None,
+        help="Optional SSH private key path to persist for this VM.",
+    )
+    vm_create.add_argument(
         "--start",
         action="store_true",
         help="Start VM immediately after create.",
     )
     vm_create.add_argument("--json", action="store_true", help="Output JSON.")
+
+    vm_register = vm_sub.add_parser(
+        "register",
+        help="Adopt or update an existing reims-ctl VM in simbox state (reads vm.toml defaults).",
+    )
+    vm_register.add_argument("name", help="VM name.")
+    vm_register.add_argument(
+        "--profile",
+        default=None,
+        help="Optional built-in VM profile name (auto-detected from vm.toml if omitted).",
+    )
+    vm_register.add_argument(
+        "--ssh-port",
+        type=int,
+        default=None,
+        help="Override host SSH port recorded in simbox state.",
+    )
+    vm_register.add_argument(
+        "--ssh-user",
+        default=None,
+        help="Guest SSH username to record in simbox state (default: existing or 'simbox').",
+    )
+    vm_register.add_argument(
+        "--identity",
+        default=None,
+        help="SSH private key path to persist for this VM.",
+    )
+    vm_register.add_argument(
+        "--notes",
+        default=None,
+        help="Optional notes to record for this VM.",
+    )
+    vm_register.add_argument("--json", action="store_true", help="Output JSON.")
 
     vm_start = vm_sub.add_parser("start", help="Start a VM.")
     vm_start.add_argument("name", help="VM name.")
@@ -997,7 +1055,7 @@ def _register_iphone_parsers(
 
     iphone_launch = iphone_sub.add_parser("launch", help="Launch an installed app by bundle ID.")
     iphone_launch.add_argument("name", help="VM name.")
-    iphone_launch.add_argument("device", help="Simulator UDID, 'booted', or device name.")
+    iphone_launch.add_argument("device", help="Simulator UDID, 'booted', or device name/alias.")
     iphone_launch.add_argument("bundle_id", help="App bundle identifier.")
     iphone_launch.add_argument(
         "--timeout",
@@ -1005,11 +1063,16 @@ def _register_iphone_parsers(
         default=None,
         help="Guest simctl launch timeout in seconds (default: 60).",
     )
+    iphone_launch.add_argument(
+        "--no-auto-unwedge",
+        action="store_true",
+        help="Disable automatic wedged xpcproxy_sim pre-exec launcher recovery.",
+    )
     _add_ssh_options(iphone_launch)
 
     iphone_open_url = iphone_sub.add_parser("open-url", help="Open a URL/deep link on simulator.")
     iphone_open_url.add_argument("name", help="VM name.")
-    iphone_open_url.add_argument("device", help="Simulator UDID, 'booted', or device name.")
+    iphone_open_url.add_argument("device", help="Simulator UDID, 'booted', or device name/alias.")
     iphone_open_url.add_argument("url", help="URL or custom scheme deep link.")
     iphone_open_url.add_argument(
         "--timeout",
@@ -1017,7 +1080,77 @@ def _register_iphone_parsers(
         default=None,
         help="Guest simctl openurl timeout in seconds (default: 60).",
     )
+    iphone_open_url.add_argument(
+        "--no-auto-unwedge",
+        action="store_true",
+        help="Disable automatic wedged xpcproxy_sim pre-exec launcher recovery.",
+    )
     _add_ssh_options(iphone_open_url)
+
+    iphone_unwedge = iphone_sub.add_parser(
+        "unwedge",
+        help="Detect and reap wedged iOS Simulator xpcproxy_sim pre-exec launchers.",
+    )
+    iphone_unwedge.add_argument("name", help="VM name.")
+    iphone_unwedge.add_argument(
+        "device",
+        nargs="?",
+        default="booted",
+        help="Simulator UDID, 'booted', or device name/alias (default: booted).",
+    )
+    iphone_unwedge.add_argument(
+        "--min-age",
+        type=int,
+        default=15,
+        help="Minimum process age in seconds to consider wedged (default: 15).",
+    )
+    iphone_unwedge.add_argument(
+        "--max-rss-kb",
+        type=int,
+        default=4096,
+        help="Maximum RSS in KiB for pre-exec xpcproxy_sim processes (default: 4096).",
+    )
+    iphone_unwedge.add_argument(
+        "--all-daemons",
+        action="store_true",
+        help="Also reap wedged non-UIKitApplication xpcproxy_sim daemon launchers.",
+    )
+    iphone_unwedge.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="Guest unwedge timeout in seconds (default: 30).",
+    )
+    _add_ssh_options(iphone_unwedge)
+    iphone_unwedge.add_argument("--json", action="store_true", help="Output JSON.")
+
+    iphone_tunnel = iphone_sub.add_parser(
+        "tunnel",
+        help=(
+            "Run or print a dual-stack (127.0.0.1 + [::1]) reverse SSH tunnel for host "
+            "dev servers (Metro/FastAPI)."
+        ),
+    )
+    iphone_tunnel.add_argument("name", help="VM name.")
+    iphone_tunnel.add_argument(
+        "--port-forward",
+        dest="port_forwards",
+        action="append",
+        required=True,
+        help="Port spec 'PORT' or 'HOST_PORT:GUEST_PORT' (repeatable, e.g. 8081, 8000).",
+    )
+    iphone_tunnel.add_argument(
+        "--ipv4-only",
+        action="store_true",
+        help="Bind only 127.0.0.1 on the macOS guest (skip [::1] IPv6 loopback).",
+    )
+    iphone_tunnel.add_argument(
+        "--print-cmd",
+        action="store_true",
+        help="Print the SSH reverse-tunnel command without executing it.",
+    )
+    _add_ssh_options(iphone_tunnel)
+    iphone_tunnel.add_argument("--json", action="store_true", help="Output JSON.")
 
     iphone_screenshot = iphone_sub.add_parser(
         "screenshot",
@@ -1086,6 +1219,19 @@ def _register_iphone_parsers(
         type=float,
         default=None,
         help="Guest simctl display command timeout in seconds per step (default: 60).",
+    )
+    iphone_display.add_argument(
+        "--no-wait-boot",
+        action="store_true",
+        help="With --posture, skip waiting for simctl bootstatus before toggling displays.",
+    )
+    iphone_display.add_argument(
+        "--settle",
+        type=float,
+        default=None,
+        help=(
+            "With --posture, seconds to wait between power-on and power-off (0..30, default: 1.0)."
+        ),
     )
     _add_ssh_options(iphone_display)
     iphone_display.add_argument("--json", action="store_true", help="Output JSON.")
@@ -1163,6 +1309,18 @@ def _register_iphone_parsers(
         "--display",
         default=None,
         help="Optional target display selector (e.g. cover, inner, 1, 3) for screenshot.",
+    )
+    iphone_smoke.add_argument(
+        "--boot-timeout",
+        type=float,
+        default=None,
+        help="Optional timeout in seconds for simulator boot / bootstatus.",
+    )
+    iphone_smoke.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="Optional timeout in seconds for install / launch / open-url / screenshot.",
     )
     _add_ssh_options(iphone_smoke)
     iphone_smoke.add_argument("--json", action="store_true", help="Output JSON.")
@@ -1316,21 +1474,26 @@ def _handle_vm_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
         return 0
 
     if args.vm_cmd == "create":
+        create_kwargs: dict[str, Any] = {
+            "ipsw": args.ipsw,
+            "macos": args.macos,
+            "disk": _optional_cli_path(args.disk, "--disk"),
+            "opencore": _optional_cli_path(args.opencore, "--opencore"),
+            "offline": args.offline,
+            "network": not args.no_network,
+            "cpus": args.cpus,
+            "memory_gb": args.memory,
+            "resolution": args.resolution,
+            "ssh_port": args.ssh_port,
+            "ssh_user": args.ssh_user,
+            "start": args.start,
+        }
+        if args.identity is not None:
+            create_kwargs["ssh_identity"] = str(_optional_cli_path(args.identity, "--identity"))
         record = mgr.create_vm(
             args.name,
             args.profile,
-            ipsw=args.ipsw,
-            macos=args.macos,
-            disk=_optional_cli_path(args.disk, "--disk"),
-            opencore=_optional_cli_path(args.opencore, "--opencore"),
-            offline=args.offline,
-            network=not args.no_network,
-            cpus=args.cpus,
-            memory_gb=args.memory,
-            resolution=args.resolution,
-            ssh_port=args.ssh_port,
-            ssh_user=args.ssh_user,
-            start=args.start,
+            **create_kwargs,
         )
         if args.json:
             _print_json(record.to_dict())
@@ -1338,6 +1501,30 @@ def _handle_vm_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
             print(
                 f"Created VM '{record.name}' (profile={record.profile}, "
                 f"arch={record.arch}, ssh=127.0.0.1:{record.ssh_port})"
+            )
+        return 0
+
+    if args.vm_cmd == "register":
+        reg_identity = (
+            str(_optional_cli_path(args.identity, "--identity"))
+            if args.identity is not None
+            else None
+        )
+        record = mgr.register_existing_vm(
+            args.name,
+            profile_name=args.profile,
+            ssh_port=args.ssh_port,
+            ssh_user=args.ssh_user,
+            ssh_identity=reg_identity,
+            notes=args.notes,
+        )
+        if args.json:
+            _print_json({"ok": True, **record.to_dict()})
+        else:
+            id_note = f", identity={record.ssh_identity}" if record.ssh_identity else ""
+            print(
+                f"Registered VM '{record.name}' (profile={record.profile}, "
+                f"arch={record.arch}, ssh={record.ssh_user}@127.0.0.1:{record.ssh_port}{id_note})"
             )
         return 0
 
@@ -1651,18 +1838,73 @@ def _handle_iphone_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
         return 0
 
     if args.iphone_cmd == "launch":
+        launch_kwargs: dict[str, Any] = {}
         if args.timeout is not None:
-            _print_output(bridge.launch_app(args.device, args.bundle_id, timeout=args.timeout))
-        else:
-            _print_output(bridge.launch_app(args.device, args.bundle_id))
+            launch_kwargs["timeout"] = args.timeout
+        if args.no_auto_unwedge:
+            launch_kwargs["auto_unwedge"] = False
+        _print_output(bridge.launch_app(args.device, args.bundle_id, **launch_kwargs))
         return 0
 
     if args.iphone_cmd == "open-url":
+        open_kwargs: dict[str, Any] = {}
         if args.timeout is not None:
-            _print_output(bridge.open_url(args.device, args.url, timeout=args.timeout))
-        else:
-            _print_output(bridge.open_url(args.device, args.url))
+            open_kwargs["timeout"] = args.timeout
+        if args.no_auto_unwedge:
+            open_kwargs["auto_unwedge"] = False
+        _print_output(bridge.open_url(args.device, args.url, **open_kwargs))
         return 0
+
+    if args.iphone_cmd == "unwedge":
+        unwedge_kwargs: dict[str, Any] = {
+            "min_age_seconds": args.min_age,
+            "max_rss_kb": args.max_rss_kb,
+            "include_daemons": args.all_daemons,
+        }
+        if args.timeout is not None:
+            unwedge_kwargs["timeout"] = args.timeout
+        res = bridge.unwedge_launchers(args.device, **unwedge_kwargs)
+        if args.json:
+            _print_json({"ok": True, **res.to_dict()})
+        else:
+            print(_format_unwedge_result(res))
+        return 0
+
+    if args.iphone_cmd == "tunnel":
+        import shlex
+        import shutil
+        import subprocess
+
+        client = bridge.ssh
+        argv = client.build_reverse_tunnel_argv(
+            args.port_forwards,
+            dual_stack=not args.ipv4_only,
+        )
+        cmd_str = shlex.join(argv)
+        if args.json:
+            _print_json(
+                {
+                    "ok": True,
+                    "argv": argv,
+                    "command": cmd_str,
+                    "dual_stack": not args.ipv4_only,
+                }
+            )
+            return 0
+        if args.print_cmd:
+            print(cmd_str)
+            return 0
+        client._ensure_known_hosts_dir()
+        if not shutil.which("ssh"):
+            raise SshError(
+                "OpenSSH client ('ssh') not found in PATH",
+                hint="Install the OpenSSH client package on the host.",
+            )
+        try:
+            proc = subprocess.run(argv, check=False)
+        except OSError as exc:
+            raise SshError(f"Failed to start SSH reverse tunnel: {exc}") from exc
+        return proc.returncode
 
     if args.iphone_cmd == "screenshot":
         out_path = _require_cli_path(args.out, "--out")
@@ -1723,16 +1965,24 @@ def _handle_iphone_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
                 ),
             )
         if has_posture:
-            msg = (
-                bridge.set_posture(args.device, args.posture, timeout=args.timeout)
-                if args.timeout is not None
-                else bridge.set_posture(args.device, args.posture)
-            )
+            posture_kwargs: dict[str, Any] = {}
+            if args.timeout is not None:
+                posture_kwargs["timeout"] = args.timeout
+            if args.no_wait_boot:
+                posture_kwargs["wait_booted"] = False
+            if args.settle is not None:
+                posture_kwargs["settle_seconds"] = args.settle
+            msg = bridge.set_posture(args.device, args.posture, **posture_kwargs)
             if args.json:
                 _print_json({"ok": True, "posture": args.posture, "message": msg})
             else:
                 _print_output(msg)
             return 0
+        if args.no_wait_boot or args.settle is not None:
+            raise IphoneBridgeError(
+                "--no-wait-boot and --settle can only be used with --posture",
+                hint="Pass --posture <folded|unfolded|both> when using posture safety options.",
+            )
         if args.display is None or args.power is None:
             raise IphoneBridgeError(
                 "Must specify either --posture <folded|unfolded|both> or both "
@@ -1783,6 +2033,10 @@ def _handle_iphone_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
         }
         if args.display is not None:
             smoke_kwargs["display"] = args.display
+        if args.boot_timeout is not None:
+            smoke_kwargs["boot_timeout"] = args.boot_timeout
+        if args.timeout is not None:
+            smoke_kwargs["action_timeout"] = args.timeout
         smoke_res = _resolve_attr("run_iphone_smoke_test")(bridge, args.name, **smoke_kwargs)
         if args.json:
             _print_json(smoke_res.to_dict())

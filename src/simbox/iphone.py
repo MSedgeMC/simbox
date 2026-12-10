@@ -55,12 +55,44 @@ _GUEST_TIMEOUT_GRACE_SECONDS = 10.0
 _MAX_GUEST_TIMEOUT_SECS = 86400 * 7  # 7 days (well under Linux epoll/poll INT32_MAX ms cap)
 _MAX_HOST_SSH_TIMEOUT_SECS = _MAX_GUEST_TIMEOUT_SECS + _GUEST_TIMEOUT_GRACE_SECONDS
 _VALID_POSTURES: frozenset[str] = frozenset({"folded", "unfolded", "both"})
+_MAX_POSTURE_SETTLE_SECONDS = 30.0
+_DEFAULT_POSTURE_SETTLE_SECONDS = 1.0
+_DEFAULT_UNWEDGE_MIN_AGE_SECONDS = 15
+_DEFAULT_UNWEDGE_MAX_RSS_KB = 4096
+_MAX_UNWEDGE_AGE_SECONDS = 86400
+_MAX_UNWEDGE_RSS_KB = 65536
+_WAIT_READY_AUTH_FAIL_THRESHOLD = 3
+_SIMCTL_DIRECT_BIN = (
+    "/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/Resources/bin/simctl"
+)
 _DEVICE_HUB_APP_PATH = "/Applications/Xcode.app/Contents/Applications/DeviceHub.app"
 _SIMULATOR_APP_PATH = "/Applications/Xcode.app/Contents/Developer/Applications/Simulator.app"
 _CONTROL_SOCKET_ERROR_MARKERS: tuple[str, ...] = (
     "control socket connect",
     "mux_client_hello_exchange",
 )
+
+
+def _simctl_cmd(subcmd: str) -> str:
+    """Invoke CoreSimulator's direct simctl binary when present, falling back to xcrun simctl.
+
+    On cold-booted macOS guests (especially ARM64 TCG), `xcrun simctl` spawns `xcodebuild`
+    twice to locate `simctl`, adding 60+ seconds of avoidable overhead. Invoking
+    CoreSimulator.framework's `simctl` binary directly avoids that lookup while falling
+    back cleanly to `xcrun simctl` when the framework path is absent.
+    """
+    return (
+        'if [ "${SIMBOX_DISABLE_DIRECT_SIMCTL:-0}" != "1" ] '
+        '&& [ "${SIMBOX_SIMCTL_BIN:-}" != "xcrun" ] '
+        f"&& [ -f {_SIMCTL_DIRECT_BIN} ] && [ -x {_SIMCTL_DIRECT_BIN} ]; then "
+        f"{_SIMCTL_DIRECT_BIN} {subcmd}; else xcrun simctl {subcmd}; fi"
+    )
+
+
+def _sleep(seconds: float) -> None:
+    """Sleep helper isolated for deterministic monkeypatching in tests."""
+    time.sleep(seconds)
+
 
 _XCODE_VER_SHELL_SNIPPET = (
     "XDP=$(xcode-select -p 2>/dev/null || true); "
@@ -83,7 +115,7 @@ _ENV_PROBE_CMD = (
     "printf 'ARCH=%s\\n' \"$(uname -m 2>/dev/null || true)\"; "
     + _XCODE_VER_SHELL_SNIPPET
     + "printf 'XCODE_VERSION=%s\\n' \"$XCODE_VER\"; "
-    "if RUNTIMES_OUT=$(xcrun simctl list runtimes --json 2>/dev/null); then "
+    + f"if RUNTIMES_OUT=$({_simctl_cmd('list runtimes --json')} 2>/dev/null); then "
     "printf 'SIMCTL_AVAILABLE=1\\n'; "
     "printf 'RUNTIMES_JSON_BEGIN\\n'; "
     "printf '%s\\n' \"$RUNTIMES_OUT\"; "
@@ -99,7 +131,7 @@ _ENV_AND_DEVICES_PROBE_CMD = (
     "printf 'ARCH=%s\\n' \"$(uname -m 2>/dev/null || true)\"; "
     + _XCODE_VER_SHELL_SNIPPET
     + "printf 'XCODE_VERSION=%s\\n' \"$XCODE_VER\"; "
-    "if SIMCTL_OUT=$(xcrun simctl list --json 2>/dev/null); then "
+    + f"if SIMCTL_OUT=$({_simctl_cmd('list --json')} 2>/dev/null); then "
     "printf 'SIMCTL_AVAILABLE=1\\n'; "
     "printf 'SIMCTL_JSON_BEGIN\\n'; "
     "printf '%s\\n' \"$SIMCTL_OUT\"; "
@@ -2523,14 +2555,74 @@ class GuestSshClient:
             _control_path=ctrl_path,
         )
 
-    def wait_ready(self, timeout_seconds: float = 120.0, poll_interval: float = 2.0) -> bool:
+    def build_reverse_tunnel_argv(
+        self,
+        port_specs: Sequence[str],
+        *,
+        dual_stack: bool = True,
+    ) -> list[str]:
+        """Build a safe non-interactive SSH reverse tunnel argv (`-R`) for host dev servers.
+
+        When ``dual_stack=True`` (the default), each port is bound on BOTH ``127.0.0.1`` and
+        ``[::1]`` inside the macOS guest because macOS resolves ``localhost`` to ``::1`` before
+        ``127.0.0.1`` (preventing IPv6 connect delays or failures for Metro / FastAPI dev servers).
+        """
+        if not isinstance(dual_stack, bool):
+            raise SshError(f"dual_stack must be a boolean, got {dual_stack!r}")
+        if (
+            not isinstance(port_specs, Sequence)
+            or isinstance(port_specs, (str, bytes))
+            or not port_specs
+        ):
+            raise SshError(
+                "At least one port specification must be provided (e.g. '8081' or '8000:8000')"
+            )
+        parsed_specs: list[tuple[int, int]] = []
+        seen_guest_ports: set[int] = set()
+        for raw_spec in port_specs:
+            host_port, guest_port = parse_tunnel_port_spec(raw_spec)
+            if guest_port in seen_guest_ports:
+                raise SshError(f"Duplicate guest reverse-tunnel port {guest_port}")
+            seen_guest_ports.add(guest_port)
+            parsed_specs.append((host_port, guest_port))
+
+        argv = [
+            "ssh",
+            *self._common_options(_control_path=None),
+            "-N",
+            "-o",
+            "ExitOnForwardFailure=yes",
+            "-o",
+            "ServerAliveInterval=15",
+            "-o",
+            "ServerAliveCountMax=3",
+        ]
+        for host_port, guest_port in parsed_specs:
+            argv.extend(["-R", f"127.0.0.1:{guest_port}:127.0.0.1:{host_port}"])
+            if dual_stack:
+                argv.extend(["-R", f"[::1]:{guest_port}:127.0.0.1:{host_port}"])
+        argv.extend(["-p", str(self.config.port), "--", self._target()])
+        return argv
+
+    def wait_ready(
+        self,
+        timeout_seconds: float = 120.0,
+        poll_interval: float = 2.0,
+        *,
+        fail_fast_on_auth_error: bool = True,
+    ) -> bool:
         """Poll SSH until the guest accepts a command or timeout_seconds elapses."""
         clean_timeout_seconds = _validate_timeout_float(timeout_seconds, "timeout_seconds")
         clean_poll_interval = _validate_non_negative_float(poll_interval, "poll_interval")
+        if not isinstance(fail_fast_on_auth_error, bool):
+            raise SshError(
+                f"fail_fast_on_auth_error must be a boolean, got {fail_fast_on_auth_error!r}"
+            )
 
         self._ensure_known_hosts_dir()
 
         deadline = time.monotonic() + clean_timeout_seconds
+        consecutive_auth_errors = 0
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -2539,7 +2631,25 @@ class GuestSshClient:
             try:
                 self.run("true", timeout=probe_timeout, retry_on_stale_mux=True)
                 return True
-            except SshError:
+            except SshError as exc:
+                lowered_msg = exc.message.lower()
+                is_auth_err = (
+                    "permission denied (" in lowered_msg
+                    or "too many authentication failures" in lowered_msg
+                )
+                if fail_fast_on_auth_error and is_auth_err:
+                    consecutive_auth_errors += 1
+                    if consecutive_auth_errors >= _WAIT_READY_AUTH_FAIL_THRESHOLD:
+                        raise SshError(
+                            f"Guest SSH at {self._target()}:{self.config.port} is reachable "
+                            f"but rejected authentication: {exc.message}",
+                            hint=(
+                                "Pass --identity <PRIVATE_KEY> or persist the VM key with "
+                                "'simbox vm register <VM> --identity <PRIVATE_KEY>'."
+                            ),
+                        ) from exc
+                else:
+                    consecutive_auth_errors = 0
                 remaining_after = deadline - time.monotonic()
                 if remaining_after <= 0:
                     return False
@@ -3157,23 +3267,500 @@ def _pack_app_bundle_tar(bundle_root: Path, tar_path: Path, *, validated: bool =
                 tar_path.unlink(missing_ok=True)
 
 
+_TUNNEL_PORT_SPEC_RE = re.compile(r"^([0-9]{1,5})(?::([0-9]{1,5}))?\Z")
+_DEVICE_NORM_RE = re.compile(r"[\s_-]+")
+_IPAD_SIZE_ALIASES: dict[str, str] = {
+    "ipad 13": "13-inch",
+    "13 inch ipad": "13-inch",
+    "ipad 13 inch": "13-inch",
+    "ipad 11": "11-inch",
+    "11 inch ipad": "11-inch",
+    "ipad 11 inch": "11-inch",
+}
+_EXACT_DEVICE_ALIASES: dict[str, str] = {
+    "duo": "iPhone Duo",
+    "iphone duo": "iPhone Duo",
+}
+
+
+def parse_tunnel_port_spec(spec: str) -> tuple[int, int]:
+    """Parse a reverse-tunnel port spec ('PORT' or 'HOST_PORT:GUEST_PORT') into (host, guest)."""
+    if not isinstance(spec, str) or not spec or spec.startswith("-") or _has_control_chars(spec):
+        raise SshError(
+            f"Invalid tunnel port specification {spec!r}",
+            hint="Use 'PORT' (e.g. '8081') or 'HOST_PORT:GUEST_PORT' (e.g. '8000:8000').",
+        )
+    match = _TUNNEL_PORT_SPEC_RE.match(spec)
+    if not match:
+        raise SshError(
+            f"Invalid tunnel port specification {spec!r}",
+            hint="Use 'PORT' (e.g. '8081') or 'HOST_PORT:GUEST_PORT' (e.g. '8000:8000').",
+        )
+    host_port = _validate_port(int(match.group(1)))
+    guest_port = _validate_port(int(match.group(2))) if match.group(2) is not None else host_port
+    return host_port, guest_port
+
+
+def _normalize_device_key(value: str) -> str:
+    return _DEVICE_NORM_RE.sub(" ", value.strip()).lower()
+
+
+def _device_version_sort_key(name: str) -> tuple[int, ...]:
+    nums = [int(x) for x in re.findall(r"[0-9]+", name)]
+    return tuple(nums) if nums else (0,)
+
+
+def _format_device_candidates(devices: Sequence[SimulatorDevice]) -> str:
+    return ", ".join(f"{dev.name} ({dev.udid})" for dev in devices[:6])
+
+
+def resolve_simulator_device(
+    devices: Sequence[SimulatorDevice],
+    requested: str | None,
+    *,
+    prefer_booted: bool = True,
+) -> SimulatorDevice:
+    """Resolve a simulator device by UDID, 'booted', exact/CI/normalized name, or matrix alias.
+
+    Priority order:
+      1. ``'booted'`` (requires exactly 1 booted available simulator)
+      2. Exact UUID match (case-insensitive)
+      3. Exact name match (case-sensitive)
+      4. Case-insensitive exact name match
+      5. Whitespace/hyphen-normalized name match (e.g. ``iphone-18-pro`` -> ``iPhone 18 Pro``)
+      6. Built-in 6-device matrix aliases (``duo``, ``ipad-13`` / ``13-inch ipad``,
+         ``ipad-11`` / ``11-inch ipad``), preferring ``iPad Pro`` over ``iPad Air``
+         when both exist for the requested display size.
+    """
+    if requested is not None and (not isinstance(requested, str) or not requested.strip()):
+        raise IphoneBridgeError("Simulator target must be a non-empty UDID, 'booted', or name")
+
+    available = [dev for dev in devices if dev.is_available]
+    if not available:
+        if requested is not None and requested != "booted":
+            req_lower = requested.lower()
+            unavailable = [
+                dev
+                for dev in devices
+                if dev.name.lower() == req_lower or dev.udid.lower() == req_lower
+            ]
+            if unavailable:
+                raise IphoneBridgeError(
+                    f"Simulator {requested!r} exists but is marked unavailable",
+                    hint="Install the matching iOS Simulator runtime in Xcode.",
+                )
+        raise IphoneBridgeError(
+            "No available iOS Simulator devices found on guest",
+            hint="Install an iOS Simulator runtime in Xcode and run 'simbox vm bootstrap <VM>'.",
+        )
+
+    if requested is not None:
+        if requested == "booted":
+            booted = [dev for dev in available if dev.state.lower() == "booted"]
+            if not booted:
+                raise IphoneBridgeError(
+                    "No currently booted iOS Simulator found",
+                    hint="Pass a specific device name/UDID or omit --device to auto-select.",
+                )
+            if len(booted) > 1:
+                raise IphoneBridgeError(
+                    f"Multiple booted iOS Simulators found: {_format_device_candidates(booted)}",
+                    hint="Pass an explicit simulator UDID with --device <UDID>.",
+                )
+            return booted[0]
+
+        requested_lower = requested.lower()
+        for dev in available:
+            if dev.udid.lower() == requested_lower:
+                return dev
+
+        def _pick_single(matches: list[SimulatorDevice], label: str) -> SimulatorDevice:
+            if len(matches) == 1:
+                return matches[0]
+            if prefer_booted:
+                booted = [dev for dev in matches if dev.state.lower() == "booted"]
+                if len(booted) == 1:
+                    return booted[0]
+            raise IphoneBridgeError(
+                f"Ambiguous simulator name {label!r} matches {len(matches)} devices: "
+                f"{_format_device_candidates(matches)}",
+                hint="Pass an explicit simulator UDID instead of its name.",
+            )
+
+        by_exact = [dev for dev in available if dev.name == requested]
+        if by_exact:
+            return _pick_single(by_exact, requested)
+
+        by_ci = [dev for dev in available if dev.name.lower() == requested_lower]
+        if by_ci:
+            return _pick_single(by_ci, requested)
+
+        norm_req = _normalize_device_key(requested)
+        by_norm = [dev for dev in available if _normalize_device_key(dev.name) == norm_req]
+        if by_norm:
+            return _pick_single(by_norm, requested)
+
+        exact_alias = _EXACT_DEVICE_ALIASES.get(norm_req)
+        if exact_alias is not None:
+            alias_matches = [dev for dev in available if dev.name.lower() == exact_alias.lower()]
+            if alias_matches:
+                return _pick_single(alias_matches, requested)
+
+        ipad_size = _IPAD_SIZE_ALIASES.get(norm_req)
+        if ipad_size is not None:
+            sized = [
+                dev
+                for dev in available
+                if "ipad" in dev.name.lower() and ipad_size in dev.name.lower()
+            ]
+            if sized:
+                pro_matches = [dev for dev in sized if "ipad pro" in dev.name.lower()]
+                tier = (
+                    pro_matches
+                    if pro_matches
+                    else [dev for dev in sized if "ipad air" in dev.name.lower()]
+                )
+                candidates = tier if tier else sized
+                if len(candidates) == 1:
+                    return candidates[0]
+                if prefer_booted:
+                    booted = [dev for dev in candidates if dev.state.lower() == "booted"]
+                    if len(booted) == 1:
+                        return booted[0]
+                # Prefer base (non-16GB) flagship model of the highest chip generation when unique.
+                base_tier = [dev for dev in candidates if "(16gb)" not in dev.name.lower()]
+                ranked_pool = base_tier if base_tier else candidates
+                max_key = max(_device_version_sort_key(dev.name) for dev in ranked_pool)
+                top_models = [
+                    dev for dev in ranked_pool if _device_version_sort_key(dev.name) == max_key
+                ]
+                return _pick_single(top_models, requested)
+
+        unavailable = [
+            dev
+            for dev in devices
+            if not dev.is_available
+            and (
+                dev.name == requested
+                or dev.name.lower() == requested_lower
+                or dev.udid.lower() == requested_lower
+            )
+        ]
+        if unavailable:
+            raise IphoneBridgeError(
+                f"Simulator {requested!r} exists but is marked unavailable",
+                hint="Install the matching iOS Simulator runtime in Xcode.",
+            )
+
+        available_names = sorted({dev.name for dev in available})
+        preview = ", ".join(available_names[:6]) if available_names else "none"
+        raise IphoneBridgeError(
+            f"No available iOS Simulator named {requested!r}",
+            hint=f"Available simulators: {preview}. Run 'simbox iphone list <VM>'.",
+        )
+
+    booted_any = [dev for dev in available if dev.state.lower() == "booted"]
+    if len(booted_any) == 1:
+        return booted_any[0]
+    if len(booted_any) > 1:
+        raise IphoneBridgeError(
+            f"Multiple booted iOS Simulators found: {_format_device_candidates(booted_any)}",
+            hint="Pass an explicit simulator UDID with --device <UDID>.",
+        )
+
+    if len(available) == 1:
+        return available[0]
+
+    simbox_named = [dev for dev in available if dev.name == "simbox-iphone"]
+    if len(simbox_named) == 1:
+        return simbox_named[0]
+
+    raise IphoneBridgeError(
+        f"Multiple available iOS Simulators found and none are booted: "
+        f"{_format_device_candidates(available)}",
+        hint="Pass an explicit simulator UDID with --device <UDID>.",
+    )
+
+
+@dataclass(frozen=True)
+class UnwedgeResult:
+    """Result of scanning and clearing wedged iOS Simulator xpcproxy_sim pre-exec launchers."""
+
+    target: str
+    killed_pids: tuple[int, ...]
+    killed_labels: tuple[str, ...]
+    scanned: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "target": self.target,
+            "killed_pids": list(self.killed_pids),
+            "killed_labels": list(self.killed_labels),
+            "killed_count": len(self.killed_pids),
+            "scanned": self.scanned,
+        }
+
+
+def _validate_unwedge_int(value: int, label: str, *, minimum: int, maximum: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise IphoneBridgeError(
+            f"{label} must be an integer between {minimum} and {maximum}, "
+            f"got {type(value).__name__}"
+        )
+    if not (minimum <= value <= maximum):
+        raise IphoneBridgeError(f"{label} must be an integer between {minimum} and {maximum}")
+    return value
+
+
+def _validate_posture_settle(value: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise IphoneBridgeError(
+            f"settle_seconds must be a finite number between 0 and "
+            f"{_MAX_POSTURE_SETTLE_SECONDS:g}, got {value!r}"
+        )
+    try:
+        numeric = float(value)
+    except OverflowError as exc:
+        raise IphoneBridgeError(
+            f"settle_seconds must be a finite number between 0 and {_MAX_POSTURE_SETTLE_SECONDS:g}"
+        ) from exc
+    if not math.isfinite(numeric) or numeric < 0.0 or numeric > _MAX_POSTURE_SETTLE_SECONDS:
+        raise IphoneBridgeError(
+            f"settle_seconds must be a finite number between 0 and "
+            f"{_MAX_POSTURE_SETTLE_SECONDS:g}, got {value!r}"
+        )
+    return 0.0 if numeric == 0.0 else numeric
+
+
+def _build_unwedge_shell_script(
+    *,
+    min_age_seconds: int = _DEFAULT_UNWEDGE_MIN_AGE_SECONDS,
+    max_rss_kb: int = _DEFAULT_UNWEDGE_MAX_RSS_KB,
+    include_daemons: bool = False,
+    udid: str | None = None,
+) -> str:
+    """Build a Bash 3.2-safe script that reaps wedged xpcproxy_sim pre-exec launchers.
+
+    Only processes owned by the current UID, parented by a live `launchd_sim` (scoped to
+    `udid` when present in `launchd_sim` argv), named `xpcproxy_sim`, with RSS <= max_rss_kb
+    and elapsed age >= min_age_seconds are targeted. On XNU, `xpcproxy_sim` may be suspended
+    (`POSIX_SPAWN_START_SUSPENDED`), so each target receives `SIGKILL` followed by `SIGCONT`.
+    """
+    clean_age = _validate_unwedge_int(
+        min_age_seconds, "min_age_seconds", minimum=1, maximum=_MAX_UNWEDGE_AGE_SECONDS
+    )
+    clean_rss = _validate_unwedge_int(
+        max_rss_kb, "max_rss_kb", minimum=64, maximum=_MAX_UNWEDGE_RSS_KB
+    )
+    if not isinstance(include_daemons, bool):
+        raise IphoneBridgeError(f"include_daemons must be a boolean, got {include_daemons!r}")
+    udid_filter = ""
+    if udid is not None and udid != "booted":
+        udid_filter = validate_udid(udid).upper()
+    inc_flag = 1 if include_daemons else 0
+
+    awk_uuid_re = (
+        "[0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F]-"
+        "[0-9A-F][0-9A-F][0-9A-F][0-9A-F]-"
+        "[0-9A-F][0-9A-F][0-9A-F][0-9A-F]-"
+        "[0-9A-F][0-9A-F][0-9A-F][0-9A-F]-"
+        "[0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F]"
+        "[0-9A-F][0-9A-F][0-9A-F][0-9A-F]"
+    )
+    awk_prog = (
+        "function etime_secs(et, d_parts, hms, days, rest, n, has_dash, i) {"
+        "  if (et !~ /^[0-9:-]+$/) return -1;"
+        "  days = 0; rest = et; has_dash = 0;"
+        '  if (index(et, "-") > 0) {'
+        "    has_dash = 1;"
+        '    if (split(et, d_parts, "-") != 2) return -1;'
+        "    if (d_parts[1] !~ /^[0-9]+$/) return -1;"
+        "    days = d_parts[1] + 0; rest = d_parts[2];"
+        "  }"
+        '  n = split(rest, hms, ":");'
+        "  if (has_dash && n != 3) return -1;"
+        "  if (n != 2 && n != 3) return -1;"
+        "  for (i = 1; i <= n; i++) if (hms[i] !~ /^[0-9]+$/) return -1;"
+        "  if (n == 2) return days * 86400 + (hms[1] + 0) * 60 + (hms[2] + 0);"
+        "  return days * 86400 + (hms[1] + 0) * 3600 + (hms[2] + 0) * 60 + (hms[3] + 0);"
+        "}"
+        "function strip_cols(s, count, i) {"
+        '  sub(/^[[:space:]]*/, "", s);'
+        '  for (i = 1; i <= count; i++) sub(/^[^[:space:]]+[[:space:]]+/, "", s);'
+        '  sub(/[[:space:]]+$/, "", s);'
+        "  return s;"
+        "}"
+        'phase == 0 && $0 == "__SIMBOX_PS_SPLIT__" { phase = 1; next }'
+        "phase == 0 {"
+        "  if (NF < 6) next;"
+        "  pid = $1; ppid = $2; uid = $3; rss = $4; et = $5;"
+        "  if (pid !~ /^[1-9][0-9]*$/ || (pid + 0) <= 1) next;"
+        "  if (ppid !~ /^[1-9][0-9]*$/) next;"
+        "  if (uid != my_uid) next;"
+        "  if (rss !~ /^[0-9]+$/) next;"
+        "  comm = strip_cols($0, 5);"
+        '  if (comm == "launchd_sim" || comm ~ /\\/launchd_sim$/) {'
+        "    launchd_all[pid] = 1;"
+        '    launchd_key[pid] = pid ":" ppid ":" uid;'
+        "    launchd_count++;"
+        "    next;"
+        "  }"
+        '  if (comm == "xpcproxy_sim" || comm ~ /\\/xpcproxy_sim$/) {'
+        "    idx++;"
+        "    x_pid[idx] = pid; x_ppid[idx] = ppid; x_rss[idx] = rss + 0;"
+        "    x_et[idx] = et; x_comm[pid] = comm;"
+        '    x_key[pid] = pid ":" ppid ":" uid;'
+        "    x_idx_by_pid[pid] = idx;"
+        "  }"
+        "  next;"
+        "}"
+        "phase == 1 {"
+        "  if (NF < 4) next;"
+        "  pid = $1; ppid = $2; uid = $3;"
+        '  key = pid ":" ppid ":" uid;'
+        "  is_ld = (pid in launchd_key && launchd_key[pid] == key);"
+        "  is_xp = (pid in x_key && x_key[pid] == key);"
+        "  if (!is_ld && !is_xp) next;"
+        "  args = strip_cols($0, 3);"
+        "  if (is_ld) {"
+        "    upper_args = toupper(args);"
+        f"    if (upper_args ~ /{awk_uuid_re}/) {{"
+        "      saw_udid_arg = 1;"
+        "    }"
+        '    if (target_udid != "" && index(upper_args, target_udid) > 0) {'
+        "      launchd_udid[pid] = 1;"
+        "      has_udid_match = 1;"
+        "    }"
+        "    next;"
+        "  }"
+        "  c = x_comm[pid];"
+        '  lbl = "";'
+        "  if (length(args) > length(c) && substr(args, 1, length(c)) == c"
+        "      && substr(args, length(c) + 1, 1) ~ /[[:space:]]/) {"
+        "    lbl = substr(args, length(c) + 1);"
+        '    sub(/^[[:space:]]+/, "", lbl);'
+        "  } else if (args ~ /^xpcproxy_sim[[:space:]]+/) {"
+        "    lbl = args;"
+        '    sub(/^xpcproxy_sim[[:space:]]+/, "", lbl);'
+        "  } else if (args ~ /\\/xpcproxy_sim[[:space:]]+/) {"
+        "    lbl = args;"
+        '    sub(/^.*\\/xpcproxy_sim[[:space:]]+/, "", lbl);'
+        "  }"
+        "  k_idx = x_idx_by_pid[pid];"
+        "  x_lbl[k_idx] = lbl;"
+        "  x_has_args[k_idx] = 1;"
+        "}"
+        "END {"
+        "  scanned = 0;"
+        "  for (k = 1; k <= idx; k++) {"
+        "    if (!x_has_args[k]) continue;"
+        "    p = x_ppid[k];"
+        "    in_scope = 0;"
+        '    if (target_udid == "") {'
+        "      if (p in launchd_all) in_scope = 1;"
+        "    } else if (has_udid_match) {"
+        "      if (p in launchd_udid) in_scope = 1;"
+        "    } else if (launchd_count == 1 && !saw_udid_arg && (p in launchd_all)) {"
+        "      in_scope = 1;"
+        "    }"
+        "    if (!in_scope) continue;"
+        "    scanned++;"
+        "    if (x_rss[k] > max_rss) continue;"
+        "    age = etime_secs(x_et[k]);"
+        "    if (age < min_age) continue;"
+        "    if (inc_daemons == 1 || x_lbl[k] ~ /^UIKitApplication:/) {"
+        '      printf "TARGET\\t%s\\t%s\\n", x_pid[k], x_lbl[k];'
+        "    }"
+        "  }"
+        '  printf "SCANNED\\t%d\\n", scanned;'
+        "}"
+    )
+
+    return (
+        "set -o pipefail; "
+        '_sbx_uid="$(id -u 2>/dev/null || echo "")"; '
+        'case "$_sbx_uid" in ""|*[!0-9]*) '
+        "printf 'simbox: unable to determine guest uid\\n' >&2; exit 1 ;; esac; "
+        '_sbx_comm="$(LC_ALL=C ps -Aww -o pid=,ppid=,uid=,rss=,etime=,comm=)" || exit $?; '
+        '_sbx_args="$(LC_ALL=C ps -Aww -o pid=,ppid=,uid=,args=)" || exit $?; '
+        'printf "%s\\n__SIMBOX_PS_SPLIT__\\n%s\\n" "$_sbx_comm" "$_sbx_args" | '
+        f'LC_ALL=C awk -v phase=0 -v my_uid="$_sbx_uid" -v min_age={clean_age} '
+        f"-v max_rss={clean_rss} -v inc_daemons={inc_flag} "
+        f"-v target_udid={shlex.quote(udid_filter)} "
+        f"{shlex.quote(awk_prog)} | "
+        "while IFS=$'\\t' read -r _kind _a _b; do "
+        'if [ "$_kind" = "SCANNED" ]; then '
+        'printf "SCANNED\\t%s\\n" "$_a"; '
+        'elif [ "$_kind" = "TARGET" ]; then '
+        'case "$_a" in ""|0|1|*[!0-9]*) continue ;; esac; '
+        'if kill -KILL "$_a" 2>/dev/null; then '
+        'kill -CONT "$_a" 2>/dev/null || true; '
+        'printf "KILLED\\t%s\\t%s\\n" "$_a" "$_b"; '
+        "fi; "
+        "fi; "
+        "done"
+    )
+
+
+def parse_unwedge_output(output: str, target: str) -> UnwedgeResult:
+    """Parse structured `KILLED`/`SCANNED` output from `_build_unwedge_shell_script`."""
+    killed_pids: list[int] = []
+    killed_labels: list[str] = []
+    scanned = 0
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split("\t")
+        if parts[0] == "KILLED" and len(parts) >= 2 and parts[1].isascii() and parts[1].isdigit():
+            killed_pids.append(int(parts[1]))
+            killed_labels.append(parts[2] if len(parts) >= 3 else "")
+        elif (
+            parts[0] == "SCANNED" and len(parts) >= 2 and parts[1].isascii() and parts[1].isdigit()
+        ):
+            scanned = int(parts[1])
+    return UnwedgeResult(
+        target=target,
+        killed_pids=tuple(killed_pids),
+        killed_labels=tuple(killed_labels),
+        scanned=scanned,
+    )
+
+
+def _is_guest_timeout_error(message: str) -> bool:
+    lowered = message.lower()
+    if re.match(r"^ssh command failed \(exit 124\)(?::|\Z)", lowered):
+        return True
+    return lowered.startswith("simbox: guest command timed out")
+
+
 class IphoneBridge:
     """Control iOS Simulator devices inside a macOS VM over SSH (`xcrun simctl`)."""
 
     def __init__(self, ssh: GuestSshClient) -> None:
         self.ssh = ssh
 
-    def check_environment(self) -> GuestEnvironmentInfo:
+    def check_environment(self, *, timeout: float = _SIMCTL_LIST_TIMEOUT) -> GuestEnvironmentInfo:
         """Inspect macOS version, architecture, Xcode, and iOS Simulator runtimes."""
-        proc = self.ssh.run(_ENV_PROBE_CMD, timeout=_SIMCTL_LIST_TIMEOUT, retry_on_stale_mux=True)
+        clean_timeout = _validate_timeout_float(timeout, "timeout")
+        proc = self.ssh.run(
+            _wrap_guest_timeout(_ENV_PROBE_CMD, clean_timeout),
+            timeout=clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
+            retry_on_stale_mux=True,
+        )
         return parse_guest_environment(proc.stdout)
 
     def probe_environment_and_devices(
         self,
+        *,
+        timeout: float = _SIMCTL_LIST_TIMEOUT,
     ) -> tuple[GuestEnvironmentInfo, list[SimulatorDevice]]:
         """Collect guest macOS/Xcode environment and simulator device list in a single SSH call."""
+        clean_timeout = _validate_timeout_float(timeout, "timeout")
         proc = self.ssh.run(
-            _ENV_AND_DEVICES_PROBE_CMD, timeout=_SIMCTL_LIST_TIMEOUT, retry_on_stale_mux=True
+            _wrap_guest_timeout(_ENV_AND_DEVICES_PROBE_CMD, clean_timeout),
+            timeout=clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
+            retry_on_stale_mux=True,
         )
         return parse_guest_environment_and_devices(proc.stdout)
 
@@ -3181,8 +3768,8 @@ class IphoneBridge:
         """List iOS Simulator devices on the macOS guest."""
         clean_timeout = _validate_timeout_float(timeout, "timeout")
         proc = self.ssh.run(
-            "xcrun simctl list devices --json",
-            timeout=clean_timeout,
+            _wrap_guest_timeout(_simctl_cmd("list devices --json"), clean_timeout),
+            timeout=clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
             retry_on_stale_mux=True,
         )
         return parse_simctl_devices(proc.stdout)
@@ -3199,36 +3786,14 @@ class IphoneBridge:
             if clean_timeout == _SIMCTL_LIST_TIMEOUT
             else self.list_devices(timeout=clean_timeout)
         )
-        matches = [dev for dev in devices if dev.name == target and dev.is_available]
-        if not matches:
-            unavailable = [dev for dev in devices if dev.name == target]
-            if unavailable:
-                raise IphoneBridgeError(
-                    f"Simulator {target!r} exists but is marked unavailable",
-                    hint="Install the matching iOS Simulator runtime in Xcode.",
-                )
-            available_names = sorted({dev.name for dev in devices if dev.is_available})
-            preview = ", ".join(available_names[:6]) if available_names else "none"
-            raise IphoneBridgeError(
-                f"No available iOS Simulator named {target!r}",
-                hint=f"Available simulators: {preview}. Run 'simbox iphone list <VM>'.",
-            )
-        if len(matches) > 1:
-            booted = [dev for dev in matches if dev.state.lower() == "booted"]
-            if len(booted) == 1:
-                return validate_udid(booted[0].udid)
-            udids = ", ".join(dev.udid for dev in matches)
-            raise IphoneBridgeError(
-                f"Multiple available simulators match {target!r}: {udids}",
-                hint="Specify the simulator's exact UDID instead of its name.",
-            )
-        return validate_udid(matches[0].udid)
+        resolved = resolve_simulator_device(devices, target)
+        return validate_udid(resolved.udid)
 
     def boot(self, target: str, *, timeout: float = 180.0) -> str:
-        """Boot an iOS Simulator by UDID or exact device name."""
+        """Boot an iOS Simulator by UDID, exact name, or friendly device alias."""
         clean_timeout = _validate_timeout_float(timeout, "timeout")
         udid = self._resolve_target(target, timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout))
-        raw_cmd = f"xcrun simctl boot {shlex.quote(udid)}"
+        raw_cmd = _simctl_cmd(f"boot {shlex.quote(udid)}")
         try:
             proc = self.ssh.run(
                 _wrap_guest_timeout(raw_cmd, clean_timeout),
@@ -3244,7 +3809,7 @@ class IphoneBridge:
         """Wait until an iOS Simulator finishes booting (SpringBoard ready)."""
         clean_timeout = _validate_timeout_float(timeout, "timeout")
         udid = self._resolve_target(target, timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout))
-        raw_cmd = f"xcrun simctl bootstatus {shlex.quote(udid)} -b"
+        raw_cmd = _simctl_cmd(f"bootstatus {shlex.quote(udid)} -b")
         proc = self.ssh.run(
             _wrap_guest_timeout(raw_cmd, clean_timeout),
             timeout=clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
@@ -3252,10 +3817,10 @@ class IphoneBridge:
         return proc.stdout.strip() or f"Simulator {udid} boot completed"
 
     def shutdown(self, target: str, *, timeout: float = 60.0) -> str:
-        """Shut down an iOS Simulator by UDID, 'booted', or exact device name."""
+        """Shut down an iOS Simulator by UDID, 'booted', name, or friendly alias."""
         clean_timeout = _validate_timeout_float(timeout, "timeout")
         udid = self._resolve_target(target, timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout))
-        raw_cmd = f"xcrun simctl shutdown {shlex.quote(udid)}"
+        raw_cmd = _simctl_cmd(f"shutdown {shlex.quote(udid)}")
         try:
             proc = self.ssh.run(
                 _wrap_guest_timeout(raw_cmd, clean_timeout),
@@ -3266,6 +3831,38 @@ class IphoneBridge:
             if "current state: shutdown" in exc.message.lower():
                 return f"Simulator {udid} is already shut down"
             raise
+
+    def unwedge_launchers(
+        self,
+        target: str = "booted",
+        *,
+        min_age_seconds: int = _DEFAULT_UNWEDGE_MIN_AGE_SECONDS,
+        max_rss_kb: int = _DEFAULT_UNWEDGE_MAX_RSS_KB,
+        include_daemons: bool = False,
+        timeout: float = 30.0,
+    ) -> UnwedgeResult:
+        """Detect and reap wedged pre-exec `xpcproxy_sim` launchers blocking `runningboardd`."""
+        clean_timeout = _validate_timeout_float(timeout, "timeout")
+        clean_age = _validate_unwedge_int(
+            min_age_seconds, "min_age_seconds", minimum=1, maximum=_MAX_UNWEDGE_AGE_SECONDS
+        )
+        clean_rss = _validate_unwedge_int(
+            max_rss_kb, "max_rss_kb", minimum=64, maximum=_MAX_UNWEDGE_RSS_KB
+        )
+        if not isinstance(include_daemons, bool):
+            raise IphoneBridgeError(f"include_daemons must be a boolean, got {include_daemons!r}")
+        udid = self._resolve_target(target, timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout))
+        raw_cmd = _build_unwedge_shell_script(
+            min_age_seconds=clean_age,
+            max_rss_kb=clean_rss,
+            include_daemons=include_daemons,
+            udid=udid,
+        )
+        proc = self.ssh.run(
+            _wrap_guest_timeout(raw_cmd, clean_timeout),
+            timeout=clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
+        )
+        return parse_unwedge_output(proc.stdout, udid)
 
     def install_app(
         self,
@@ -3316,7 +3913,7 @@ class IphoneBridge:
         cleanup_cmd = f"chmod -R -- u+w {q_tmp} 2>/dev/null || true; rm -rf -- {q_tmp}"
         secs = min(_MAX_GUEST_TIMEOUT_SECS, max(1, math.ceil(clean_timeout)))
         wrapped_install = _wrap_guest_timeout(
-            f"xcrun simctl install {q_udid} {q_bundle}",
+            _simctl_cmd(f"install {q_udid} {q_bundle}"),
             clean_timeout,
             secs_arg='"$_sbx_rem"',
         )
@@ -3362,48 +3959,134 @@ class IphoneBridge:
         args: Sequence[str] = (),
         *,
         timeout: float = 60.0,
+        auto_unwedge: bool = True,
     ) -> str:
         """Launch an installed app by bundle ID inside the target simulator."""
         clean_timeout = _validate_timeout_float(timeout, "timeout")
+        if not isinstance(auto_unwedge, bool):
+            raise IphoneBridgeError(f"auto_unwedge must be a boolean, got {auto_unwedge!r}")
         udid = self._resolve_target(target, timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout))
         clean_bundle = validate_bundle_id(bundle_id)
         for arg in args:
             if not isinstance(arg, str) or "\x00" in arg:
                 raise IphoneBridgeError(f"Invalid launch argument: {arg!r}")
-        cmd_parts = [
-            "xcrun",
-            "simctl",
-            "launch",
-            shlex.quote(udid),
-            shlex.quote(clean_bundle),
-            *(shlex.quote(arg) for arg in args),
-        ]
-        raw_cmd = " ".join(cmd_parts)
-        proc = self.ssh.run(
-            _wrap_guest_timeout(raw_cmd, clean_timeout),
-            timeout=clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
+        simctl_args = " ".join(
+            [
+                "launch",
+                shlex.quote(udid),
+                shlex.quote(clean_bundle),
+                *(shlex.quote(arg) for arg in args),
+            ]
         )
-        return proc.stdout.strip()
+        launch_cmd = _simctl_cmd(simctl_args)
+        if auto_unwedge:
+            pre_unwedge = _build_unwedge_shell_script(
+                min_age_seconds=_DEFAULT_UNWEDGE_MIN_AGE_SECONDS,
+                max_rss_kb=_DEFAULT_UNWEDGE_MAX_RSS_KB,
+                include_daemons=False,
+                udid=udid,
+            )
+            raw_cmd = f"( {pre_unwedge} ) >/dev/null 2>&1 || true; {launch_cmd}"
+        else:
+            raw_cmd = launch_cmd
 
-    def open_url(self, target: str, url: str, *, timeout: float = 60.0) -> str:
+        try:
+            proc = self.ssh.run(
+                _wrap_guest_timeout(raw_cmd, clean_timeout),
+                timeout=clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
+            )
+            return proc.stdout.strip()
+        except SshError as exc:
+            if not (auto_unwedge and _is_guest_timeout_error(exc.message)):
+                raise
+            try:
+                recovered = self.unwedge_launchers(
+                    udid,
+                    min_age_seconds=10,
+                    include_daemons=True,
+                    timeout=min(30.0, clean_timeout),
+                )
+            except (SshError, IphoneBridgeError):
+                raise exc from None
+            if not recovered.killed_pids:
+                raise
+            logger.info(
+                "Cleared %d wedged xpcproxy_sim launcher(s) on %s; retrying launch of %s",
+                len(recovered.killed_pids),
+                udid,
+                clean_bundle,
+            )
+            proc = self.ssh.run(
+                _wrap_guest_timeout(launch_cmd, clean_timeout),
+                timeout=clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
+            )
+            return proc.stdout.strip()
+
+    def open_url(
+        self,
+        target: str,
+        url: str,
+        *,
+        timeout: float = 60.0,
+        auto_unwedge: bool = True,
+    ) -> str:
         """Open an HTTP/HTTPS/Expo/custom-scheme URL in the target simulator."""
         clean_timeout = _validate_timeout_float(timeout, "timeout")
+        if not isinstance(auto_unwedge, bool):
+            raise IphoneBridgeError(f"auto_unwedge must be a boolean, got {auto_unwedge!r}")
         udid = self._resolve_target(target, timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout))
         clean_url = validate_open_url(url)
-        raw_cmd = f"xcrun simctl openurl {shlex.quote(udid)} {shlex.quote(clean_url)}"
+        open_cmd = _simctl_cmd(f"openurl {shlex.quote(udid)} {shlex.quote(clean_url)}")
+        if auto_unwedge:
+            pre_unwedge = _build_unwedge_shell_script(
+                min_age_seconds=_DEFAULT_UNWEDGE_MIN_AGE_SECONDS,
+                max_rss_kb=_DEFAULT_UNWEDGE_MAX_RSS_KB,
+                include_daemons=False,
+                udid=udid,
+            )
+            raw_cmd = f"( {pre_unwedge} ) >/dev/null 2>&1 || true; {open_cmd}"
+        else:
+            raw_cmd = open_cmd
+
+        try:
+            proc = self.ssh.run(
+                _wrap_guest_timeout(raw_cmd, clean_timeout),
+                timeout=clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
+            )
+            return proc.stdout.strip() or f"Opened {clean_url} on {udid}"
+        except SshError as exc:
+            if not (auto_unwedge and _is_guest_timeout_error(exc.message)):
+                raise
+            try:
+                recovered = self.unwedge_launchers(
+                    udid,
+                    min_age_seconds=10,
+                    include_daemons=True,
+                    timeout=min(30.0, clean_timeout),
+                )
+            except (SshError, IphoneBridgeError):
+                raise exc from None
+            if not recovered.killed_pids:
+                raise
+            logger.info(
+                "Cleared %d wedged xpcproxy_sim launcher(s) on %s; retrying openurl",
+                len(recovered.killed_pids),
+                udid,
+            )
+            proc = self.ssh.run(
+                _wrap_guest_timeout(open_cmd, clean_timeout),
+                timeout=clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
+            )
+            return proc.stdout.strip() or f"Opened {clean_url} on {udid}"
+
+    def list_displays(self, target: str, *, timeout: float = 60.0) -> list[SimulatorDisplay]:
+        """Enumerate connected screens for a simulator via `simctl io <udid> enumerate`."""
+        clean_timeout = _validate_timeout_float(timeout, "timeout")
+        udid = self._resolve_target(target, timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout))
+        raw_cmd = _simctl_cmd(f"io {shlex.quote(udid)} enumerate")
         proc = self.ssh.run(
             _wrap_guest_timeout(raw_cmd, clean_timeout),
             timeout=clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
-        )
-        return proc.stdout.strip() or f"Opened {clean_url} on {udid}"
-
-    def list_displays(self, target: str, *, timeout: float = 60.0) -> list[SimulatorDisplay]:
-        """Enumerate connected screens for a simulator via `xcrun simctl io <udid> enumerate`."""
-        clean_timeout = _validate_timeout_float(timeout, "timeout")
-        udid = self._resolve_target(target, timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout))
-        proc = self.ssh.run(
-            f"xcrun simctl io {shlex.quote(udid)} enumerate",
-            timeout=clean_timeout,
             retry_on_stale_mux=True,
         )
         return parse_simctl_io_displays(proc.stdout)
@@ -3457,8 +4140,8 @@ class IphoneBridge:
         udid = self._resolve_target(target, timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout))
         resolved_display = self._resolve_display_selector(udid, display, timeout=clean_timeout)
         power_arg = "on" if power else "off"
-        raw_cmd = (
-            f"xcrun simctl io {shlex.quote(udid)} screenConfig "
+        raw_cmd = _simctl_cmd(
+            f"io {shlex.quote(udid)} screenConfig "
             f"--display={shlex.quote(resolved_display)} power {power_arg}"
         )
         proc = self.ssh.run(
@@ -3467,16 +4150,34 @@ class IphoneBridge:
         )
         return proc.stdout.strip() or f"Set display {resolved_display} power {power_arg} on {udid}"
 
-    def set_posture(self, target: str, posture: str, *, timeout: float = 60.0) -> str:
-        """Switch foldable simulator posture ('folded', 'unfolded', 'both'); timeout per step."""
+    def set_posture(
+        self,
+        target: str,
+        posture: str,
+        *,
+        wait_booted: bool = True,
+        settle_seconds: float = _DEFAULT_POSTURE_SETTLE_SECONDS,
+        timeout: float = 60.0,
+    ) -> str:
+        """Switch foldable simulator posture ('folded', 'unfolded', 'both'); timeout per step.
+
+        By default (`wait_booted=True`), confirms SpringBoard boot completion (`bootstatus -b`)
+        before turning off any display so mid-boot posture switches cannot trigger a SpringBoard
+        watchdog loop on foldable devices like iPhone Duo.
+        """
         if not isinstance(posture, str) or posture.lower() not in _VALID_POSTURES:
             raise IphoneBridgeError(
                 f"Invalid posture {posture!r}",
                 hint="Expected posture: 'folded', 'unfolded', or 'both'.",
             )
+        if not isinstance(wait_booted, bool):
+            raise IphoneBridgeError(f"wait_booted must be a boolean, got {wait_booted!r}")
+        clean_settle = _validate_posture_settle(settle_seconds)
         clean_timeout = _validate_timeout_float(timeout, "timeout")
         clean_posture = posture.lower()
         udid = self._resolve_target(target, timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout))
+        if wait_booted:
+            self.wait_booted(udid, timeout=clean_timeout)
         displays = (
             self.list_displays(udid)
             if clean_timeout == 60.0
@@ -3499,10 +4200,14 @@ class IphoneBridge:
         power_kwargs: dict[str, Any] = {} if clean_timeout == 60.0 else {"timeout": clean_timeout}
         if clean_posture == "folded":
             self.set_display_power(udid, cover_id, True, **power_kwargs)
+            if clean_settle > 0.0:
+                _sleep(clean_settle)
             self.set_display_power(udid, inner_id, False, **power_kwargs)
             return f"Set posture folded on {udid} (cover={cover_id}:on, inner={inner_id}:off)"
         if clean_posture == "unfolded":
             self.set_display_power(udid, inner_id, True, **power_kwargs)
+            if clean_settle > 0.0:
+                _sleep(clean_settle)
             self.set_display_power(udid, cover_id, False, **power_kwargs)
             return f"Set posture unfolded on {udid} (cover={cover_id}:off, inner={inner_id}:on)"
         self.set_display_power(udid, cover_id, True, **power_kwargs)
@@ -3527,9 +4232,8 @@ class IphoneBridge:
         display_flag = (
             f"--display={shlex.quote(resolved_display)} " if resolved_display is not None else ""
         )
-        inner_capture = (
-            f"xcrun simctl io {q_udid} screenshot {display_flag}{q_tmp} >&2 && cat -- {q_tmp}"
-        )
+        shot_cmd = _simctl_cmd(f"io {q_udid} screenshot {display_flag}{q_tmp}")
+        inner_capture = f"{{ {shot_cmd}; }} >&2 && cat -- {q_tmp}"
         cmd = (
             f"trap {shlex.quote(f'rm -f -- {q_tmp}')} EXIT; "
             "trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; "
@@ -4158,8 +4862,12 @@ def render_ssh_config_entry(vm_name: str, ssh: SshConfig) -> str:
         lines.append(f"    IdentityFile {_format_ssh_config_path(identity)}")
     lines.extend(
         [
-            "    # Expose host Metro bundler (8081) inside the macOS guest Simulator:",
-            "    # RemoteForward 8081 127.0.0.1:8081",
+            "    # Expose host Metro (8081) & API (8000) inside macOS guest "
+            "(dual-stack: macOS resolves localhost -> ::1 first):",
+            "    # RemoteForward 127.0.0.1:8081 127.0.0.1:8081",
+            "    # RemoteForward [::1]:8081 127.0.0.1:8081",
+            "    # RemoteForward 127.0.0.1:8000 127.0.0.1:8000",
+            "    # RemoteForward [::1]:8000 127.0.0.1:8000",
             "    # Or forward a guest service back to localhost on Linux:",
             "    # LocalForward 8081 127.0.0.1:8081",
         ]
