@@ -180,6 +180,7 @@ def test_freeze_and_thaw_cgroup_v2_and_sigstop_fallback(
     cg_leaf.mkdir(parents=True)
     cg_freeze = cg_leaf / "cgroup.freeze"
     cg_freeze.write_text("0\n", encoding="utf-8")
+    (cg_leaf / "cgroup.procs").write_text("42424\n", encoding="utf-8")
     (pid_dir / "cgroup").write_text("0::/user.slice/x86sim-iphone18.scope\n")
 
     ps_json = json.dumps({"processes": [{"linux_pid": 42424, "name": "SpringBoard"}]})
@@ -194,7 +195,11 @@ def test_freeze_and_thaw_cgroup_v2_and_sigstop_fallback(
     assert cg_freeze.read_text(encoding="utf-8").strip() == "1"
     assert len(client.list_frozen_devices()) == 1
 
-    wake = client.thaw_device("iphone18", proc_root=fake_proc)
+    # Double-freeze is refused cleanly without overwriting freeze state.
+    with pytest.raises(IphoneBridgeError, match="already recorded as frozen"):
+        client.freeze_device("iphone18", proc_root=fake_proc, cgroup_root=fake_cg)
+
+    wake = client.thaw_device("iphone18", proc_root=fake_proc, cgroup_root=fake_cg)
     assert wake["method"] == "cgroup_v2"
     assert cg_freeze.read_text(encoding="utf-8").strip() == "0"
     assert client.list_frozen_devices() == []
@@ -211,7 +216,7 @@ def test_freeze_and_thaw_cgroup_v2_and_sigstop_fallback(
     # If PID starttime changed (PID recycled), thaw must NOT signal the unrelated process!
     (pid_dir / "stat").write_text("42424 (other) S " + " ".join(["0"] * 18) + " 11111 0 0\n")
     signals_sent.clear()
-    wake_recycled = client.thaw_device("iphone18", proc_root=fake_proc)
+    wake_recycled = client.thaw_device("iphone18", proc_root=fake_proc, cgroup_root=fake_cg)
     assert wake_recycled["resumed_processes"] == 0
     assert signals_sent == []
 
@@ -421,8 +426,8 @@ def test_cli_host_turbo_and_dev_full_dispatch(
         def expect(self, *_a: Any, **_kw: Any) -> tuple[bool, str]:
             return True, "PASS"
 
-        def ax_audit(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
-            return {"issues": []}
+        def ax_audit(self, *_a: Any, **_kw: Any) -> tuple[bool, dict[str, Any]]:
+            return True, {"issues": []}
 
         def ps(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
             return {"processes": []}
@@ -538,7 +543,7 @@ def test_cli_host_turbo_and_dev_full_dispatch(
         def dev_ship(self, *_a: Any, **_kw: Any) -> str:
             return "shipped"
 
-    monkeypatch.setattr("simbox.turbo.NativeTurboClient", StubTurbo)
+    monkeypatch.setattr("simbox.cli.NativeTurboClient", StubTurbo)
     for argv in (
         ["turbo", "pool", "status", "--json"],
         ["turbo", "pool", "up", "2", "--model", "iPhone 18 Pro", "--preset", "lean", "--json"],
@@ -616,3 +621,202 @@ def test_cli_host_turbo_and_dev_full_dispatch(
         parsed = json.loads(capsys.readouterr().out)
         if isinstance(parsed, dict):
             assert parsed.get("ok") is True, f"Expected ok=True for {argv}, got {parsed}"
+
+
+def test_adversarial_security_and_correctness_regressions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from simbox.cli import main
+    from simbox.errors import SubprocessError
+    from simbox.turbo import _detect_reflink_fstype, apply_host_shader_cache
+    from simbox.x86sim import NativeSimulatorClient
+
+    paths = SimboxPaths(tmp_path / "simbox-home")
+    exe = _make_fake_exe(tmp_path)
+    client = NativeTurboClient(binary_path=exe, paths=paths)
+
+    # P0 #1: Tampered freeze state pointing at arbitrary file MUST be refused on thaw!
+    victim = tmp_path / "important.conf"
+    victim.write_text("KEEP_ME\n", encoding="utf-8")
+    paths.native_freeze_dir.mkdir(parents=True, exist_ok=True)
+    (paths.native_freeze_dir / "iphone18.json").write_text(
+        json.dumps(
+            {
+                "device": "iphone18",
+                "method": "cgroup_v2",
+                "frozen_at": "2026-12-10T00:00:00Z",
+                "cgroup_freeze_file": str(victim),
+                "pids": [{"pid": 1234, "starttime": 99}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(IphoneBridgeError):
+        client.thaw_device("iphone18", cgroup_root=tmp_path / "cg")
+    assert victim.read_text(encoding="utf-8") == "KEEP_ME\n"
+    (paths.native_freeze_dir / "iphone18.json").unlink()
+
+    # P0 #1: Symlinked cgroup dir & foreign PID in cgroup.procs refuse cgroup freeze.
+    uid = os.geteuid()
+    fake_proc = tmp_path / "proc2"
+    fake_cg = tmp_path / "cg2"
+    user_slice = fake_cg / "user.slice"
+    user_slice.mkdir(parents=True)
+    (user_slice / "cgroup.freeze").write_text("0\n", encoding="utf-8")
+    (user_slice / "x86sim-pool-1.scope").symlink_to(user_slice)
+
+    # P0 #2: pool-1 MUST NOT match pool-10, and vim editing device-a64-pool-1 MUST NOT match!
+    for pid, cmdline_bytes in (
+        (50001, b"/opt/x86sim/simhost /var/device-a64-pool-1/data\x00"),
+        (50002, b"/opt/x86sim/simhost /var/device-a64-pool-10/data\x00"),
+        (50003, b"/usr/bin/vim\x00/var/device-a64-pool-1/data/app.log\x00"),
+    ):
+        pdir = fake_proc / str(pid)
+        pdir.mkdir(parents=True)
+        (pdir / "status").write_text(f"Uid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
+        (pdir / "stat").write_text(f"{pid} (proc) S " + " ".join(["0"] * 18) + " 555 0 0\n")
+        (pdir / "cmdline").write_bytes(cmdline_bytes)
+        (pdir / "cgroup").write_text("0::/user.slice/x86sim-pool-1.scope\n")
+
+    monkeypatch.setattr(
+        "simbox.x86sim.subprocess.run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, '{"processes":[]}', ""),
+    )
+    killed: list[tuple[int, int]] = []
+    monkeypatch.setattr("simbox.turbo.os.kill", lambda p, s: killed.append((p, int(s))))
+    rec_pool1 = client.freeze_device("pool-1", proc_root=fake_proc, cgroup_root=fake_cg)
+    # Symlinked cgroup refused -> fell back to SIGSTOP on ONLY pid 50001 (never 50002 or 50003)!
+    assert rec_pool1.method == "sigstop"
+    assert rec_pool1.pids == ((50001, 555),)
+    assert killed == [(50001, int(signal.SIGSTOP))]
+    assert (user_slice / "cgroup.freeze").read_text(encoding="utf-8").strip() == "0"
+
+    # P0 #3: Leading-'-' path normalized to absolute path, timezone & negative coords safe.
+    seen_cmds: list[list[str]] = []
+    monkeypatch.setattr(
+        "simbox.x86sim.subprocess.run",
+        lambda cmd, **_kw: (
+            seen_cmds.append(list(cmd)),
+            subprocess.CompletedProcess(cmd, 0, '{"applied": true}\n', ""),
+        )[1],
+    )
+    client.dev_ship("--upload")
+    assert seen_cmds[-1][-1].startswith("/")
+    with pytest.raises(HostCheckError, match="Invalid timezone"):
+        client.apply_env("iphone18", timezone="--keychain-reset")
+    with pytest.raises(HostCheckError, match="out of range"):
+        client.apply_env("iphone18", location="999,999")
+    client.apply_env("iphone18", location="-33.8688,151.2093")
+    assert "--location=-33.8688,151.2093" in seen_cmds[-1]
+
+    # P0 #4: Symlinked shader_cache_dir rejected cleanly.
+    sym_paths = SimboxPaths(tmp_path / "sym-home")
+    sym_paths.home.mkdir(parents=True)
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    sym_paths.shader_cache_dir.symlink_to(outside_dir)
+    with pytest.raises(HostCheckError, match="symlinked"):
+        apply_host_shader_cache(sym_paths, "amd")
+
+    # P1 #6: Resource-only change (main.jsbundle) invalidates cache so --if-changed reinstalls!
+    app_dir = tmp_path / "RN.app"
+    app_dir.mkdir()
+    (app_dir / "RN").write_bytes(_make_macho64_bytes(uuid.uuid4()))
+    (app_dir / "main.jsbundle").write_text("console.log('v1');", encoding="utf-8")
+    r_first = client.install_app_smart("iphone18", app_dir, if_changed=True)
+    assert r_first["skipped"] is False
+    (app_dir / "main.jsbundle").write_text("console.log('v2');", encoding="utf-8")
+    r_res_changed = client.install_app_smart("iphone18", app_dir, if_changed=True)
+    assert r_res_changed["skipped"] is False
+
+    # Empty dir never triggers false identical=True skip.
+    empty_app = tmp_path / "Empty.app"
+    empty_app.mkdir()
+    fp_empty = inspect_app_bundle(empty_app)
+    record_app_bundle_cache(paths, "iphone18", fp_empty)
+    assert diff_app_bundle_cache(paths, "iphone18", fp_empty).identical is False
+
+    # Read-only app-cache diff does NOT create app-aot-cache directory when missing.
+    ro_paths = SimboxPaths(tmp_path / "fresh-home")
+    assert diff_app_bundle_cache(ro_paths, "iphone18", fp_empty).identical is False
+    assert not ro_paths.app_aot_cache_dir.exists()
+
+    # P1 #7: Java .class (0xCAFEBABE + nfat=0x00000003) is NOT misclassified as Mach-O!
+    java_cls = tmp_path / "Hello.class"
+    java_cls.write_bytes(struct.pack(">II", 0xCAFEBABE, 3) + b"\x00" * 64)
+    assert parse_macho_uuids(java_cls) == (False, ())
+
+    # Fat binary with 2nd slice starting past 256 KiB parses LC_UUID cleanly via pread!
+    u_big = uuid.UUID("99999999-8888-7777-6666-555555555555")
+    sl1 = _make_macho64_bytes(uuid.uuid4())
+    sl2 = _make_macho64_bytes(u_big)
+    sl2_off = 300 * 1024
+    fat_big = bytearray(sl2_off + len(sl2))
+    struct.pack_into(">II", fat_big, 0, 0xCAFEBABE, 2)
+    struct.pack_into(">IIIII", fat_big, 8, 0x01000007, 0, 4096, len(sl1), 12)
+    struct.pack_into(">IIIII", fat_big, 28, 0x0100000C, 0, sl2_off, len(sl2), 12)
+    fat_big[4096 : 4096 + len(sl1)] = sl1
+    fat_big[sl2_off : sl2_off + len(sl2)] = sl2
+    fat_big_path = tmp_path / "BigUniversal"
+    fat_big_path.write_bytes(bytes(fat_big))
+    is_m_big, uuids_big = parse_macho_uuids(fat_big_path)
+    assert is_m_big is True and str(u_big).upper() in uuids_big
+
+    # P1 #8: ax-audit exit 1 propagates failure (ok=False, CLI rc=1); empty stdout surfaces stderr.
+    monkeypatch.setattr(
+        "simbox.x86sim.subprocess.run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 1, '{"issues":["contrast"]}\n', ""),
+    )
+    monkeypatch.setattr("simbox.cli.NativeTurboClient", lambda **_kw: client)
+    assert main(["turbo", "ax-audit", "iphone18", "--json"]) == 1
+    ax_out = json.loads(capsys.readouterr().out)
+    assert ax_out["ok"] is False and ax_out["passed"] is False
+
+    monkeypatch.setattr(
+        "simbox.x86sim.subprocess.run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 1, "", "device not booted"),
+    )
+    with pytest.raises(SubprocessError, match="device not booted"):
+        client.ax_audit("iphone18")
+
+    # P1 #9: Unicode digit '²' and 5000-digit X raise IphoneBridgeError (never raw ValueError).
+    with pytest.raises(IphoneBridgeError):
+        client.tap("iphone18", "²", 10)
+    with pytest.raises(IphoneBridgeError):
+        client.tap("iphone18", "9" * 5000, 10)
+
+    # P1 #10: Conflicting CLI flags explicitly rejected.
+    with pytest.raises(HostCheckError, match="Conflicting"):
+        client.dev_build(device="iphone18", platform_name="tvos")
+    with pytest.raises(HostCheckError, match="Conflicting"):
+        client.dev_ship(mac=True, upload=True)
+    with pytest.raises(HostCheckError, match="only valid with --mac"):
+        client.dev_ship(notarize=True)
+    with pytest.raises(HostCheckError, match="Conflicting"):
+        client.snapshot("iphone18", compact=True, as_json=False)
+    with pytest.raises(HostCheckError, match="Conflicting"):
+        client.net_mock_add("iphone18", "https://example.com", status_code=200, fail_kind="timeout")
+
+    # P1 #11: start_device(home_timeout=86400.0) clamps wait-home timeout cleanly.
+    sim_client = NativeSimulatorClient(binary_path=exe)
+    monkeypatch.setattr(
+        "simbox.x86sim.subprocess.run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(
+            cmd, 0, '{"schema":1,"phones":[]}\n' if "list" in cmd else "ok\n", ""
+        ),
+    )
+    boot_max = sim_client.start_device("iphone18", home_timeout=86_400.0)
+    assert boot_max.reached_home is True
+
+    # P2 #12: Shadowed rootfs mount overridden by later btrfs mount; NVK uses Mesa shader cache.
+    shadow_mounts = tmp_path / "shadow_mounts"
+    shadow_mounts.write_text("rootfs / rootfs rw 0 0\n/dev/nvme0n1p2 / btrfs rw 0 0\n")
+    assert _detect_reflink_fstype(tmp_path, mounts_path=shadow_mounts) == "btrfs"
+    nvk_env = build_turbo_gpu_env(paths, "nvidia", driver_name="NVK (Mesa 25.0)")
+    assert "MESA_SHADER_CACHE_DIR" in nvk_env and "__GL_SHADER_DISK_CACHE_PATH" not in nvk_env
+
+    # P2 #13: limits_device rejects empty values and cpu_weight=0.
+    with pytest.raises(HostCheckError):
+        client.limits_device("iphone18", mem_max="")
+    with pytest.raises(HostCheckError):
+        client.limits_device("iphone18", cpu_weight=0)

@@ -505,7 +505,12 @@ def register_turbo_parsers(subparsers: argparse._SubParsersAction[argparse.Argum
     net_ma = net_sub.add_parser("mock-add", help="Add a proxy-free HTTP mock response.")
     net_ma.add_argument("device", help="Device name.")
     net_ma.add_argument("url", help="Target URL to mock.")
-    net_ma.add_argument("--status", type=int, default=200, help="HTTP status code (100..599).")
+    net_ma.add_argument(
+        "--status",
+        type=int,
+        default=None,
+        help="HTTP status code (100..599; default 200 unless --fail is set).",
+    )
     net_ma.add_argument("--body", default=None, help="Mock response body string.")
     net_ma.add_argument("--latency", type=int, default=None, help="Artificial latency in ms.")
     net_ma.add_argument(
@@ -661,12 +666,12 @@ def register_turbo_parsers(subparsers: argparse._SubParsersAction[argparse.Argum
 
 
 def handle_host_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
+    from simbox.cli import _resolve_attr
     from simbox.doctor import _check_vulkan
-    from simbox.turbo import audit_host_turbo
 
     if args.host_cmd == "tune":
         _, gpus = _check_vulkan()
-        report = audit_host_turbo(paths, gpus=gpus, apply_userspace=args.apply)
+        report = _resolve_attr("audit_host_turbo")(paths, gpus=gpus, apply_userspace=args.apply)
         if args.json:
             _print_json({**report.to_dict(), "ok": True})
         else:
@@ -676,14 +681,14 @@ def handle_host_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
 
 
 def handle_turbo_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
+    from simbox.cli import _resolve_attr
     from simbox.turbo import (
-        NativeTurboClient,
         clear_app_bundle_cache,
         diff_app_bundle_cache,
         inspect_app_bundle,
     )
 
-    client = NativeTurboClient(paths=paths)
+    client = _resolve_attr("NativeTurboClient")(paths=paths)
     cmd = args.turbo_cmd
 
     if cmd == "pool":
@@ -875,9 +880,11 @@ def handle_turbo_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
         return 0 if passed else 1
 
     if cmd == "ax-audit":
-        doc = client.ax_audit(args.device, dynamic_type=args.dynamic_type, all_rules=args.all)
-        _print_json({**doc, "ok": True} if args.json else doc)
-        return 0
+        passed, doc = client.ax_audit(
+            args.device, dynamic_type=args.dynamic_type, all_rules=args.all
+        )
+        _print_json({**doc, "passed": passed, "ok": passed} if args.json else doc)
+        return 0 if passed else 1
 
     if cmd == "ps":
         doc = client.ps(args.device, filter_text=args.filter, sort_by=args.sort)
@@ -1117,9 +1124,9 @@ def handle_turbo_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
 
 
 def handle_dev_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
-    from simbox.turbo import NativeTurboClient
+    from simbox.cli import _resolve_attr
 
-    client = NativeTurboClient(paths=paths)
+    client = _resolve_attr("NativeTurboClient")(paths=paths)
     cmd = args.dev_cmd
 
     if cmd == "status":

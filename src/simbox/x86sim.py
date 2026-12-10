@@ -2553,7 +2553,7 @@ class NativeSimulatorClient:
             wait_secs = max(1, math.ceil(clean_home_timeout))
             self._run(
                 ["--phone", clean_name, "wait", "home", str(wait_secs)],
-                timeout=clean_home_timeout + 30.0,
+                timeout=min(_MAX_TIMEOUT_SECONDS, clean_home_timeout + 30.0),
             )
             reached_home = True
 
@@ -2886,7 +2886,12 @@ class NativeSimulatorClient:
             )
 
         shot_samples: list[float] = []
-        tmp_dir = Path(tempfile.mkdtemp(prefix="simbox-native-bench-"))
+        try:
+            tmp_dir = Path(tempfile.mkdtemp(prefix="simbox-native-bench-"))
+        except OSError as exc:
+            raise IphoneBridgeError(
+                f"Failed to create temporary directory for benchmark screenshots: {exc}"
+            ) from exc
         try:
             for idx in range(clean_samples):
                 sample_path = tmp_dir / f"sample-{idx}.png"

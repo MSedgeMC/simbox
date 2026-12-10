@@ -21,10 +21,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from simbox.errors import HostCheckError, IphoneBridgeError, SimboxError
+from simbox.errors import HostCheckError, IphoneBridgeError, SimboxError, SubprocessError
 from simbox.paths import SimboxPaths, atomic_write_json, atomic_write_text
 from simbox.x86sim import (
     DEFAULT_X86SIM_TIMEOUT,
+    _has_control_chars,
     _run_x86sim,
     _strict_json_loads,
     _validate_bundle_id,
@@ -34,6 +35,7 @@ from simbox.x86sim import (
     _validate_path,
     _validate_timeout,
     _validate_url,
+    build_x86sim_argv,
     classify_gpu_vendor,
     has_usable_udmabuf,
     resolve_x86sim_binary,
@@ -77,21 +79,25 @@ _LC_UUID = 0x1B
 # Strict single-token validators (no overlapping quantifiers; O(N) guaranteed).
 _SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 _LIMIT_VALUE_RE = re.compile(r"^[A-Za-z0-9._%:/-]{0,64}\Z")
+_NON_EMPTY_LIMIT_VALUE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._%:/-]{0,63}\Z")
 _DURATION_RE = re.compile(r"^[1-9][0-9]{0,5}(?:[smhd])?\Z")
 _LISTEN_ADDR_RE = re.compile(r"^[A-Za-z0-9.:\[\]-]{1,128}\Z")
 _TRANSLATOR_KEY_RE = re.compile(r"^X86SIM_A64_[A-Z0-9_]{1,64}\Z")
 _TRANSLATOR_VAL_RE = re.compile(r"^[A-Za-z0-9._:/-]{0,128}\Z")
 _FEATURE_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}\Z")
 _FILTER_TOKEN_RE = re.compile(r"^[^\x00-\x1f\x7f]{1,256}\Z")
+_ASCII_COORD_RE = re.compile(r"^[0-9]{1,5}\Z")
 _LOCALE_RE = re.compile(
     r"^[A-Za-z]{2,8}(?:[_-][A-Za-z0-9]{1,8}){0,3}(?:,[A-Za-z0-9_-]{2,16}){0,6}\Z"
 )
-_TIMEZONE_RE = re.compile(r"^[A-Za-z0-9_./+-]{1,64}\Z")
+_TIMEZONE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_./+-]{0,63}\Z")
 _LAT_LON_RE = re.compile(r"^-?[0-9]{1,3}(?:\.[0-9]{1,8})?,-?[0-9]{1,3}(?:\.[0-9]{1,8})?\Z")
 _THRESHOLD_RE = re.compile(r"^[0-9]{1,7}(?:\.[0-9]{1,4})?%?\Z")
 _FEATURE_LINE_RE = re.compile(
-    r"^\[([ xX])\]\s+([a-z][a-z0-9_-]*)\s+~\s*([0-9]+)\s*MB\s+\(([^)]+)\)\s+(.+)$"
+    r"^\[([ xX])\]\s+([a-z][a-z0-9_-]*)\s+~\s*([0-9]{1,9})\s*MB\s+\(([^)]+)\)\s+(.+)$"
 )
+_MAX_LINUX_PID = (1 << 31) - 1
+_MAX_STARTTIME_TICKS = (1 << 64) - 1
 
 _VALID_POOL_PRESETS: frozenset[str] = frozenset({"full", "lean", "minimal"})
 _VALID_RESET_MODES: frozenset[str] = frozenset({"none", "apps", "restart", "erase"})
@@ -187,9 +193,28 @@ def _validate_filter_text(value: str, label: str) -> str:
 
 def _validate_non_flag_text(value: str, label: str) -> str:
     clean = _validate_filter_text(value, label)
-    if clean.startswith("-"):
+    if clean.lstrip().startswith("-"):
         raise IphoneBridgeError(f"Invalid {label} (cannot start with '-'): {value!r}")
     return clean
+
+
+def _validate_abs_path_arg(path: Path | str, label: str) -> str:
+    """Validate and normalize a path argument to an absolute path (guaranteed leading '/')."""
+    return str(_validate_path(path, label).absolute())
+
+
+def _parse_bounded_ascii_int(
+    token: str,
+    *,
+    min_val: int = 0,
+    max_val: int = (1 << 63) - 1,
+) -> int | None:
+    if not token or len(token) > 20 or not token.isascii() or not token.isdigit():
+        return None
+    val = int(token)
+    if val < min_val or val > max_val:
+        return None
+    return val
 
 
 def _validate_duration(value: str, label: str = "duration") -> str:
@@ -352,7 +377,15 @@ class FrozenDeviceRecord:
         ):
             return None
         raw_cg = doc.get("cgroup_freeze_file")
-        cg_file = raw_cg if isinstance(raw_cg, str) and raw_cg.startswith("/") else None
+        cg_file: str | None = None
+        if (
+            isinstance(raw_cg, str)
+            and raw_cg.startswith("/")
+            and raw_cg.endswith("/cgroup.freeze")
+            and ".." not in raw_cg
+            and not _has_control_chars(raw_cg)
+        ):
+            cg_file = raw_cg
         parsed_pids: list[tuple[int, int]] = []
         raw_pids = doc.get("pids")
         if isinstance(raw_pids, list):
@@ -364,10 +397,10 @@ class FrozenDeviceRecord:
                 if (
                     isinstance(p, int)
                     and not isinstance(p, bool)
-                    and p > 1
+                    and 1 < p <= _MAX_LINUX_PID
                     and isinstance(st, int)
                     and not isinstance(st, bool)
-                    and st >= 0
+                    and 0 <= st <= _MAX_STARTTIME_TICKS
                 ):
                     parsed_pids.append((p, st))
         return cls(
@@ -383,6 +416,8 @@ def _read_proc_uid_and_starttime(
     pid: int, *, proc_root: Path | None = None
 ) -> tuple[int, int] | None:
     """Return (real_uid, starttime_ticks) for a live Linux PID, or None if unavailable."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or not (1 < pid <= _MAX_LINUX_PID):
+        return None
     root = proc_root if proc_root is not None else _PROC_ROOT
     status_txt = _read_bounded_sysfs_text(root / str(pid) / "status", max_bytes=8192)
     stat_txt = _read_bounded_sysfs_text(root / str(pid) / "stat", max_bytes=4096)
@@ -392,8 +427,8 @@ def _read_proc_uid_and_starttime(
     for line in status_txt.splitlines():
         if line.startswith("Uid:"):
             parts = line.split()
-            if len(parts) >= 2 and parts[1].isdigit():
-                uid_val = int(parts[1])
+            if len(parts) >= 2:
+                uid_val = _parse_bounded_ascii_int(parts[1], min_val=0, max_val=(1 << 32) - 1)
             break
     if uid_val is None:
         return None
@@ -403,12 +438,17 @@ def _read_proc_uid_and_starttime(
         return None
     after = stat_txt[rparen + 1 :].split()
     # Field 3 is after[0] (state), so field 22 (starttime) is after[19].
-    if len(after) < 20 or not after[19].isdigit():
+    if len(after) < 20:
         return None
-    return uid_val, int(after[19])
+    start_ticks = _parse_bounded_ascii_int(after[19], min_val=0, max_val=_MAX_STARTTIME_TICKS)
+    if start_ticks is None:
+        return None
+    return uid_val, start_ticks
 
 
-def _read_proc_cmdline(pid: int, *, proc_root: Path | None = None) -> str:
+def _read_proc_cmdline_args(pid: int, *, proc_root: Path | None = None) -> list[str]:
+    if isinstance(pid, bool) or not isinstance(pid, int) or not (1 < pid <= _MAX_LINUX_PID):
+        return []
     root = proc_root if proc_root is not None else _PROC_ROOT
     open_flags = (
         os.O_RDONLY
@@ -420,9 +460,11 @@ def _read_proc_cmdline(pid: int, *, proc_root: Path | None = None) -> str:
     try:
         fd = os.open(root / str(pid) / "cmdline", open_flags)
         raw = os.read(fd, 16384)
-        return raw.replace(b"\x00", b" ").decode("utf-8", errors="replace").strip()
+        if not raw:
+            return []
+        return [part.decode("utf-8", errors="replace") for part in raw.split(b"\x00") if part]
     except OSError:
-        return ""
+        return []
     finally:
         if fd >= 0:
             with contextlib.suppress(OSError):
@@ -430,6 +472,8 @@ def _read_proc_cmdline(pid: int, *, proc_root: Path | None = None) -> str:
 
 
 def _read_proc_cgroup_v2_relpath(pid: int, *, proc_root: Path | None = None) -> str | None:
+    if isinstance(pid, bool) or not isinstance(pid, int) or not (1 < pid <= _MAX_LINUX_PID):
+        return None
     root = proc_root if proc_root is not None else _PROC_ROOT
     txt = _read_bounded_sysfs_text(root / str(pid) / "cgroup", max_bytes=4096)
     if not txt:
@@ -437,26 +481,54 @@ def _read_proc_cgroup_v2_relpath(pid: int, *, proc_root: Path | None = None) -> 
     for line in txt.splitlines():
         if line.startswith("0::"):
             rel = line[3:].strip()
-            if rel.startswith("/") and ".." not in rel and "\x00" not in rel:
+            if rel.startswith("/") and ".." not in rel and not _has_control_chars(rel):
                 return rel
     return None
 
 
-def _pid_belongs_to_x86sim_device(cmdline: str, device_name: str) -> bool:
-    if not cmdline:
+def _build_device_marker_re(device_name: str) -> re.Pattern[str]:
+    return re.compile(
+        rf"(?:^|[/\s=])(?:device|run)-a64-{re.escape(device_name)}(?=$|[/\s:])",
+        re.IGNORECASE,
+    )
+
+
+def _is_x86sim_runtime_executable(argv0: str, exe_target: str = "") -> bool:
+    for candidate in (exe_target, argv0):
+        if not candidate:
+            continue
+        low = candidate.lower()
+        base = Path(low).name
+        if (
+            base in {"x86sim", "x86sim.appimage", "mtlvk", "darling", "simhost", "launchd_sim"}
+            or base.startswith("x86sim-")
+            or "/x86sim/" in low
+            or "/runtimeroot/" in low
+            or "/darling-prefix/" in low
+        ):
+            return True
+    return False
+
+
+def _pid_belongs_to_x86sim_device(
+    args: Sequence[str],
+    device_name: str,
+    *,
+    exe_target: str = "",
+    from_device_ps: bool = False,
+) -> bool:
+    if not args:
         return False
-    low = cmdline.lower()
-    dev_low = device_name.lower()
-    markers = (
-        f"device-a64-{dev_low}",
-        f"run-a64-{dev_low}",
-        f"/{dev_low}/",
-    )
-    if any(m in low for m in markers):
-        return True
-    return "x86sim" in low and (
-        "runtimeroot" in low or "darling" in low or "simhost" in low or "mtlvk" in low
-    )
+    marker_re = _build_device_marker_re(device_name)
+    cmdline = " ".join(args)
+    if marker_re.search(cmdline):
+        return from_device_ps or _is_x86sim_runtime_executable(args[0], exe_target)
+    if from_device_ps:
+        return (
+            _is_x86sim_runtime_executable(args[0], exe_target)
+            and "/runtimeroot/" in cmdline.lower()
+        )
+    return False
 
 
 def _discover_device_pids(
@@ -473,37 +545,176 @@ def _discover_device_pids(
     excluded = {1, self_pid, parent_pid}
     found: dict[int, int] = {}
 
+    def _read_exe(p: int) -> str:
+        try:
+            return os.readlink(root / str(p) / "exe")
+        except OSError:
+            return ""
+
     # 1. Validate explicit PIDs reported by `x86sim --phone <name> ps --json`
     for pid in ps_pids:
-        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 1 or pid in excluded:
+        if (
+            isinstance(pid, bool)
+            or not isinstance(pid, int)
+            or not (1 < pid <= _MAX_LINUX_PID)
+            or pid in excluded
+        ):
             continue
         info = _read_proc_uid_and_starttime(pid, proc_root=root)
         if info is None or info[0] != my_uid:
             continue
-        cmdline = _read_proc_cmdline(pid, proc_root=root)
-        if _pid_belongs_to_x86sim_device(cmdline, device_name):
+        args = _read_proc_cmdline_args(pid, proc_root=root)
+        if _pid_belongs_to_x86sim_device(
+            args, device_name, exe_target=_read_exe(pid), from_device_ps=True
+        ):
             found[pid] = info[1]
 
-    # 2. Also scan proc_root for launcher/helper processes matching device-a64-<name>.
-    dev_markers = (f"device-a64-{device_name}", f"run-a64-{device_name}")
+    # 2. Scan proc_root for x86sim/darling/simhost executables strictly matching device-a64-<name>.
     try:
         entries = list(root.iterdir())
     except OSError:
         entries = []
     for entry in entries:
-        if not entry.name.isdigit():
+        pid = _parse_bounded_ascii_int(entry.name, min_val=2, max_val=_MAX_LINUX_PID)
+        if pid is None or pid in excluded or pid in found:
             continue
-        pid = int(entry.name)
-        if pid <= 1 or pid in excluded or pid in found:
-            continue
-        cmdline = _read_proc_cmdline(pid, proc_root=root)
-        if not any(marker in cmdline for marker in dev_markers):
+        args = _read_proc_cmdline_args(pid, proc_root=root)
+        if not _pid_belongs_to_x86sim_device(
+            args, device_name, exe_target=_read_exe(pid), from_device_ps=False
+        ):
             continue
         info = _read_proc_uid_and_starttime(pid, proc_root=root)
         if info is not None and info[0] == my_uid:
             found[pid] = info[1]
 
     return sorted(found.items())
+
+
+def _cgroup_leaf_matches_device(leaf_name: str, device_name: str) -> bool:
+    leaf = leaf_name.lower()
+    dev = device_name.lower()
+    for tok in (f"x86sim-{dev}", f"device-a64-{dev}"):
+        if leaf == tok or leaf.startswith(f"{tok}."):
+            return True
+    return False
+
+
+def _open_dedicated_cgroup_freeze_fd(
+    freeze_file: Path,
+    device_name: str,
+    *,
+    cgroup_root: Path | None = None,
+    open_mode: int = os.O_WRONLY,
+    allowed_pids: frozenset[int] | None = None,
+) -> int:
+    """Validate and open a dedicated device cgroup.freeze file via zero-symlink traversal.
+
+    Refuses any symlink along the path, any non-device leaf directory, non-regular files,
+    or (when ``allowed_pids`` is provided) any cgroup containing self/parent/unrelated PIDs.
+    """
+    raw = str(freeze_file)
+    if not raw.startswith("/") or ".." in freeze_file.parts or _has_control_chars(raw):
+        raise IphoneBridgeError(f"Refusing invalid cgroup.freeze path: {freeze_file}")
+    if freeze_file.name != "cgroup.freeze":
+        raise IphoneBridgeError(f"Refusing non-cgroup.freeze path: {freeze_file}")
+
+    cg_root = cgroup_root if cgroup_root is not None else _SYS_CGROUP_ROOT
+    try:
+        resolved_root = cg_root.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise IphoneBridgeError(f"cgroup root unavailable ({cg_root}): {exc}") from exc
+
+    try:
+        rel_parts = freeze_file.relative_to(resolved_root).parts
+    except ValueError:
+        try:
+            rel_parts = freeze_file.relative_to(cg_root).parts
+        except ValueError as exc:
+            raise IphoneBridgeError(
+                f"Refusing cgroup.freeze outside {cg_root}: {freeze_file}"
+            ) from exc
+
+    # Must have at least <device-leaf>/cgroup.freeze
+    if len(rel_parts) < 2 or rel_parts[-1] != "cgroup.freeze":
+        raise IphoneBridgeError(f"Refusing top-level cgroup.freeze path: {freeze_file}")
+    leaf_dir_name = rel_parts[-2]
+    if not _cgroup_leaf_matches_device(leaf_dir_name, device_name):
+        raise IphoneBridgeError(
+            f"Refusing shared/non-device cgroup leaf {leaf_dir_name!r} for device {device_name!r}"
+        )
+
+    dir_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    root_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+    cur_fd = -1
+    next_fd = -1
+    file_fd = -1
+    try:
+        cur_fd = os.open(resolved_root, root_flags)
+        for part in rel_parts[:-1]:
+            if not part or part in {".", ".."} or "/" in part:
+                raise IphoneBridgeError(f"Invalid cgroup path component: {part!r}")
+            next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+            prev_fd, cur_fd, next_fd = cur_fd, next_fd, -1
+            os.close(prev_fd)
+
+        if allowed_pids is not None:
+            procs_flags = (
+                os.O_RDONLY
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+            )
+            procs_fd = -1
+            try:
+                procs_fd = os.open("cgroup.procs", procs_flags, dir_fd=cur_fd)
+                procs_st = os.fstat(procs_fd)
+                if not stat.S_ISREG(procs_st.st_mode):
+                    raise IphoneBridgeError("cgroup.procs is not a regular file")
+                raw_procs = os.read(procs_fd, 65536).decode("utf-8", errors="replace")
+            finally:
+                if procs_fd >= 0:
+                    with contextlib.suppress(OSError):
+                        os.close(procs_fd)
+            forbidden = {1, os.getpid(), os.getppid()}
+            for line in raw_procs.splitlines():
+                tok = line.strip()
+                if not tok:
+                    continue
+                cg_pid = _parse_bounded_ascii_int(tok, min_val=1, max_val=_MAX_LINUX_PID)
+                if cg_pid is None or cg_pid in forbidden or cg_pid not in allowed_pids:
+                    raise IphoneBridgeError(
+                        f"Refusing to freeze cgroup {leaf_dir_name!r}: "
+                        f"contains non-device PID {tok!r}"
+                    )
+
+        freeze_flags = (
+            open_mode
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        file_fd = os.open("cgroup.freeze", freeze_flags, dir_fd=cur_fd)
+        st = os.fstat(file_fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise IphoneBridgeError(f"cgroup.freeze is not a regular file: {freeze_file}")
+        out_fd, file_fd = file_fd, -1
+        return out_fd
+    except IphoneBridgeError:
+        raise
+    except OSError as exc:
+        raise IphoneBridgeError(
+            f"Failed to open dedicated cgroup.freeze {freeze_file}: {exc}"
+        ) from exc
+    finally:
+        for fd_to_close in (file_fd, next_fd, cur_fd):
+            if fd_to_close >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(fd_to_close)
 
 
 def _find_dedicated_cgroup_freeze_file(
@@ -513,16 +724,11 @@ def _find_dedicated_cgroup_freeze_file(
     proc_root: Path | None = None,
     cgroup_root: Path | None = None,
 ) -> Path | None:
-    """Return a writable device-dedicated cgroup v2 `cgroup.freeze` file, or None.
-
-    Refuses any shared user/session cgroup (only accepts a leaf cgroup path that explicitly
-    names x86sim or the target device, so freezing can never stall the user's shell/desktop).
-    """
+    """Return a validated, writable device-dedicated cgroup v2 `cgroup.freeze` file, or None."""
     if not pids:
         return None
     p_root = proc_root if proc_root is not None else _PROC_ROOT
     cg_root = cgroup_root if cgroup_root is not None else _SYS_CGROUP_ROOT
-    dev_tokens = (f"x86sim-{device_name.lower()}", f"device-a64-{device_name.lower()}")
     rel_paths: set[str] = set()
     for pid, _ in pids:
         rel = _read_proc_cgroup_v2_relpath(pid, proc_root=p_root)
@@ -532,37 +738,54 @@ def _find_dedicated_cgroup_freeze_file(
     if len(rel_paths) != 1:
         return None
     rel = next(iter(rel_paths))
-    leaf = Path(rel).name.lower()
-    if not any(tok in leaf or tok in rel.lower() for tok in dev_tokens):
-        return None
-    candidate = cg_root / rel.lstrip("/") / "cgroup.freeze"
     try:
         resolved_root = cg_root.resolve(strict=True)
-        resolved_cg = candidate.resolve(strict=True)
-        if not resolved_cg.is_relative_to(resolved_root):
-            return None
-        st = resolved_cg.stat()
-        if stat.S_ISREG(st.st_mode) and os.access(resolved_cg, os.W_OK):
-            return resolved_cg
     except (OSError, RuntimeError):
         return None
-    return None
-
-
-def _write_cgroup_freeze_value(freeze_file: Path, value: str) -> None:
-    if value not in {"0", "1"}:
-        raise HostCheckError(f"Invalid cgroup.freeze value: {value!r}")
-    open_flags = os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    candidate = resolved_root / rel.lstrip("/") / "cgroup.freeze"
+    allowed = frozenset(p for p, _ in pids)
     fd = -1
     try:
-        fd = os.open(freeze_file, open_flags)
-        os.write(fd, f"{value}\n".encode("ascii"))
-    except OSError as exc:
-        raise IphoneBridgeError(f"Failed to write {value!r} to {freeze_file}: {exc}") from exc
+        fd = _open_dedicated_cgroup_freeze_fd(
+            candidate,
+            device_name,
+            cgroup_root=resolved_root,
+            open_mode=os.O_WRONLY,
+            allowed_pids=allowed,
+        )
+        return candidate
+    except IphoneBridgeError:
+        return None
     finally:
         if fd >= 0:
             with contextlib.suppress(OSError):
                 os.close(fd)
+
+
+def _write_cgroup_freeze_value(
+    freeze_file: Path,
+    value: str,
+    *,
+    device_name: str,
+    cgroup_root: Path | None = None,
+    allowed_pids: frozenset[int] | None = None,
+) -> None:
+    if value not in {"0", "1"}:
+        raise HostCheckError(f"Invalid cgroup.freeze value: {value!r}")
+    fd = _open_dedicated_cgroup_freeze_fd(
+        freeze_file,
+        device_name,
+        cgroup_root=cgroup_root,
+        open_mode=os.O_WRONLY,
+        allowed_pids=allowed_pids,
+    )
+    try:
+        os.write(fd, f"{value}\n".encode("ascii"))
+    except OSError as exc:
+        raise IphoneBridgeError(f"Failed to write {value!r} to {freeze_file}: {exc}") from exc
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
 
 
 # ---------------------------------------------------------------------------
@@ -592,20 +815,26 @@ class MachOBinarySlice:
 
 @dataclass(frozen=True)
 class AppBundleFingerprint:
-    """Deterministic fingerprint of an `.app` bundle's Mach-O code slices."""
+    """Deterministic fingerprint of an `.app` bundle's Mach-O slices and resources."""
 
     app_path: str
     bundle_name: str
     bundle_sha256: str
     total_macho_bytes: int
     slices: tuple[MachOBinarySlice, ...]
+    resources_sha256: str = ""
+    total_resource_bytes: int = 0
+    resource_file_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "app_path": self.app_path,
             "bundle_name": self.bundle_name,
             "bundle_sha256": self.bundle_sha256,
+            "resources_sha256": self.resources_sha256,
             "total_macho_bytes": self.total_macho_bytes,
+            "total_resource_bytes": self.total_resource_bytes,
+            "resource_file_count": self.resource_file_count,
             "slice_count": len(self.slices),
             "slices": [s.to_dict() for s in self.slices],
         }
@@ -649,9 +878,24 @@ class AppCacheDiff:
         }
 
 
-def _parse_single_macho_uuids(buf: bytes, offset: int) -> list[str]:
+def _pread_exact(fd: int, size: int, offset: int) -> bytes:
+    """Short-read-safe positional read from ``fd`` at ``offset``."""
+    out = bytearray()
+    pos = offset
+    remaining = size
+    while remaining > 0:
+        chunk = os.pread(fd, remaining, pos)
+        if not chunk:
+            break
+        out.extend(chunk)
+        pos += len(chunk)
+        remaining -= len(chunk)
+    return bytes(out)
+
+
+def _parse_single_macho_uuids(buf: bytes, offset: int) -> tuple[bool, list[str]]:
     if offset < 0 or offset + 28 > len(buf):
-        return []
+        return False, []
     (magic,) = struct.unpack_from(">I", buf, offset)
     if magic in {_MH_MAGIC_64, _MH_MAGIC}:
         endian = ">"
@@ -660,11 +904,11 @@ def _parse_single_macho_uuids(buf: bytes, offset: int) -> list[str]:
         endian = "<"
         is_64 = magic == _MH_CIGAM_64
     else:
-        return []
+        return False, []
 
     hdr_size = 32 if is_64 else 28
     if offset + hdr_size > len(buf):
-        return []
+        return False, []
     ncmds = struct.unpack_from(f"{endian}I", buf, offset + 16)[0]
     sizeofcmds = struct.unpack_from(f"{endian}I", buf, offset + 20)[0]
     cmd_off = offset + hdr_size
@@ -680,7 +924,7 @@ def _parse_single_macho_uuids(buf: bytes, offset: int) -> list[str]:
             raw_uuid = buf[cmd_off + 8 : cmd_off + 24]
             uuids.append(str(uuid.UUID(bytes=raw_uuid)).upper())
         cmd_off += cmdsize
-    return uuids
+    return True, uuids
 
 
 def parse_macho_uuids(file_path: Path) -> tuple[bool, tuple[str, ...]]:
@@ -697,12 +941,13 @@ def parse_macho_uuids(file_path: Path) -> tuple[bool, tuple[str, ...]]:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size < 28:
             return False, ()
-        hdr = os.read(fd, min(st.st_size, _MAX_MACHO_HEADER_BYTES))
+        hdr = _pread_exact(fd, min(st.st_size, _MAX_MACHO_HEADER_BYTES), 0)
         if len(hdr) < 28:
             return False, ()
         (magic_be,) = struct.unpack_from(">I", hdr, 0)
         if magic_be in {_MH_MAGIC, _MH_CIGAM, _MH_MAGIC_64, _MH_CIGAM_64}:
-            return True, tuple(dict.fromkeys(_parse_single_macho_uuids(hdr, 0)))
+            ok, found_uuids = _parse_single_macho_uuids(hdr, 0)
+            return ok, tuple(dict.fromkeys(found_uuids))
 
         if magic_be in {_FAT_MAGIC, _FAT_CIGAM, _FAT_MAGIC_64, _FAT_CIGAM_64}:
             is_fat64 = magic_be in {_FAT_MAGIC_64, _FAT_CIGAM_64}
@@ -710,21 +955,36 @@ def parse_macho_uuids(file_path: Path) -> tuple[bool, tuple[str, ...]]:
             nfat = struct.unpack_from(f"{endian}I", hdr, 4)[0]
             if nfat == 0 or nfat > _MAX_FAT_SLICES:
                 return False, ()
-            uuids: list[str] = []
             arch_entry_size = 32 if is_fat64 else 20
+            fat_header_end = 8 + nfat * arch_entry_size
+            if fat_header_end > len(hdr):
+                return False, ()
+            uuids: list[str] = []
+            any_valid_slice = False
             for idx in range(nfat):
                 ent_off = 8 + idx * arch_entry_size
-                if ent_off + arch_entry_size > len(hdr):
-                    break
                 if is_fat64:
-                    slice_off = struct.unpack_from(f"{endian}Q", hdr, ent_off + 8)[0]
+                    slice_off, slice_size = struct.unpack_from(f"{endian}QQ", hdr, ent_off + 8)
                 else:
-                    slice_off = struct.unpack_from(f"{endian}I", hdr, ent_off + 8)[0]
-                if slice_off + 32 <= len(hdr):
-                    uuids.extend(_parse_single_macho_uuids(hdr, slice_off))
-                elif slice_off < st.st_size:
-                    slice_buf = os.pread(fd, min(st.st_size - slice_off, 65536), slice_off)
-                    uuids.extend(_parse_single_macho_uuids(slice_buf, 0))
+                    slice_off, slice_size = struct.unpack_from(f"{endian}II", hdr, ent_off + 8)
+                if (
+                    slice_off < fat_header_end
+                    or slice_size < 28
+                    or slice_off > st.st_size
+                    or slice_size > st.st_size - slice_off
+                ):
+                    continue
+                want = min(slice_size, _MAX_MACHO_HEADER_BYTES)
+                if slice_off + want <= len(hdr):
+                    ok, slice_uuids = _parse_single_macho_uuids(hdr, slice_off)
+                else:
+                    slice_buf = _pread_exact(fd, want, slice_off)
+                    ok, slice_uuids = _parse_single_macho_uuids(slice_buf, 0)
+                if ok:
+                    any_valid_slice = True
+                    uuids.extend(slice_uuids)
+            if not any_valid_slice:
+                return False, ()
             return True, tuple(dict.fromkeys(uuids))
         return False, ()
     except OSError:
@@ -787,7 +1047,7 @@ def _classify_macho_slice(rel_path: str) -> str:
 
 
 def inspect_app_bundle(app_path: Path | str) -> AppBundleFingerprint:
-    """Fingerprint every Mach-O executable/framework/dylib inside an unpacked `.app` bundle."""
+    """Fingerprint every Mach-O slice and regular resource inside an unpacked `.app` bundle."""
     validated = _validate_path(app_path, "app bundle")
     try:
         resolved = validated.resolve(strict=True)
@@ -798,10 +1058,16 @@ def inspect_app_bundle(app_path: Path | str) -> AppBundleFingerprint:
             f"Incremental AOT fingerprinting requires an unpacked .app directory: {resolved}"
         )
 
+    def _on_walk_error(err: OSError) -> None:
+        raise IphoneBridgeError(f"Failed to scan app bundle directory: {err}") from err
+
     slices: list[MachOBinarySlice] = []
+    resource_records: list[tuple[str, str]] = []
     files_seen = 0
     total_macho_bytes = 0
-    for root, dirs, files in os.walk(resolved, followlinks=False):
+    total_resource_bytes = 0
+    total_scanned_bytes = 0
+    for root, dirs, files in os.walk(resolved, followlinks=False, onerror=_on_walk_error):
         dirs.sort()
         files.sort()
         root_path = Path(root)
@@ -816,37 +1082,57 @@ def inspect_app_bundle(app_path: Path | str) -> AppBundleFingerprint:
             fpath = root_path / fname
             if fpath.is_symlink():
                 continue
-            is_macho, uuids = parse_macho_uuids(fpath)
-            if not is_macho:
-                continue
-            remaining = _MAX_BUNDLE_HASH_BYTES - total_macho_bytes
+            remaining = _MAX_BUNDLE_HASH_BYTES - total_scanned_bytes
             if remaining <= 0:
                 raise IphoneBridgeError(
-                    f"App bundle {resolved.name} exceeded {_MAX_BUNDLE_HASH_BYTES} byte Mach-O cap"
+                    f"App bundle {resolved.name} exceeded {_MAX_BUNDLE_HASH_BYTES} byte scan cap"
                 )
+            is_macho, uuids = parse_macho_uuids(fpath)
             size_bytes, digest = _hash_regular_file_bounded(fpath, max_bytes=remaining)
-            total_macho_bytes += size_bytes
+            total_scanned_bytes += size_bytes
             rel_path = fpath.relative_to(resolved).as_posix()
-            slices.append(
-                MachOBinarySlice(
-                    rel_path=rel_path,
-                    kind=_classify_macho_slice(rel_path),
-                    size_bytes=size_bytes,
-                    sha256=digest,
-                    uuids=uuids,
+            if is_macho:
+                total_macho_bytes += size_bytes
+                slices.append(
+                    MachOBinarySlice(
+                        rel_path=rel_path,
+                        kind=_classify_macho_slice(rel_path),
+                        size_bytes=size_bytes,
+                        sha256=digest,
+                        uuids=uuids,
+                    )
                 )
-            )
+            else:
+                total_resource_bytes += size_bytes
+                resource_records.append((rel_path, digest))
 
     slices.sort(key=lambda item: item.rel_path)
+    resource_records.sort(key=lambda item: item[0])
+    res_hasher = hashlib.sha256()
+    for rel, dig in resource_records:
+        res_hasher.update(os.fsencode(rel) + b"\0" + dig.encode("ascii") + b"\n")
+    resources_sha256 = res_hasher.hexdigest()
+
     bundle_hasher = hashlib.sha256()
     for sl in slices:
-        bundle_hasher.update(f"{sl.rel_path}\0{sl.sha256}\0{','.join(sl.uuids)}\n".encode())
+        bundle_hasher.update(
+            os.fsencode(sl.rel_path)
+            + b"\0"
+            + sl.sha256.encode("ascii")
+            + b"\0"
+            + ",".join(sl.uuids).encode("ascii")
+            + b"\n"
+        )
+    bundle_hasher.update(b"RESOURCES\0" + resources_sha256.encode("ascii") + b"\n")
     return AppBundleFingerprint(
         app_path=str(resolved),
         bundle_name=resolved.name,
         bundle_sha256=bundle_hasher.hexdigest(),
         total_macho_bytes=total_macho_bytes,
         slices=tuple(slices),
+        resources_sha256=resources_sha256,
+        total_resource_bytes=total_resource_bytes,
+        resource_file_count=len(resource_records),
     )
 
 
@@ -859,8 +1145,11 @@ def diff_app_bundle_cache(
     clean_dev = _validate_device_name(device)
     cache_key = f"{clean_dev}:{fingerprint.bundle_name}"
     index_path = paths.app_aot_cache_dir / "index.json"
-    with _dir_advisory_lock(paths.app_aot_cache_dir, ".cache.lock"):
-        index = _read_bounded_json_file(index_path, max_bytes=_MAX_AOT_CACHE_INDEX_BYTES)
+    if not paths.app_aot_cache_dir.is_dir():
+        index: dict[str, Any] = {}
+    else:
+        with _dir_advisory_lock(paths.app_aot_cache_dir, ".cache.lock"):
+            index = _read_bounded_json_file(index_path, max_bytes=_MAX_AOT_CACHE_INDEX_BYTES)
     entries = index.get("entries")
     prev = entries.get(cache_key) if isinstance(entries, dict) else None
     if not isinstance(prev, dict):
@@ -903,8 +1192,11 @@ def diff_app_bundle_cache(
             changed.append(sl.rel_path)
             changed_bytes += sl.size_bytes
     removed = sorted(k for k in prev_map if k not in cur_keys)
+    has_content = bool(fingerprint.slices) or fingerprint.resource_file_count > 0
     identical = (
-        prev.get("bundle_sha256") == fingerprint.bundle_sha256
+        has_content
+        and prev.get("bundle_sha256") == fingerprint.bundle_sha256
+        and prev.get("resources_sha256") == fingerprint.resources_sha256
         and not changed
         and not added
         and not removed
@@ -929,10 +1221,11 @@ def record_app_bundle_cache(
     device: str,
     fingerprint: AppBundleFingerprint,
 ) -> None:
-    """Persist an installed `.app` bundle fingerprint with LRU eviction."""
+    """Persist an installed `.app` bundle fingerprint with true LRU eviction."""
     clean_dev = _validate_device_name(device)
     cache_key = f"{clean_dev}:{fingerprint.bundle_name}"
     index_path = paths.app_aot_cache_dir / "index.json"
+    now_iso = datetime.now(UTC).isoformat()
     with _dir_advisory_lock(paths.app_aot_cache_dir, ".cache.lock"):
         index = _read_bounded_json_file(index_path, max_bytes=_MAX_AOT_CACHE_INDEX_BYTES)
         entries = index.get("entries")
@@ -942,16 +1235,19 @@ def record_app_bundle_cache(
             "device": clean_dev,
             "bundle_name": fingerprint.bundle_name,
             "bundle_sha256": fingerprint.bundle_sha256,
+            "resources_sha256": fingerprint.resources_sha256,
             "total_macho_bytes": fingerprint.total_macho_bytes,
-            "installed_at": datetime.now(UTC).isoformat(),
+            "installed_at": now_iso,
+            "last_used_at": now_iso,
             "slices": {sl.rel_path: sl.sha256 for sl in fingerprint.slices},
         }
-        # LRU eviction by installed_at timestamp when exceeding max entry cap.
         if len(entries) > _MAX_AOT_CACHE_ENTRIES:
             ordered = sorted(
                 entries.items(),
                 key=lambda kv: str(
-                    kv[1].get("installed_at", "") if isinstance(kv[1], dict) else ""
+                    (kv[1].get("last_used_at") or kv[1].get("installed_at") or "")
+                    if isinstance(kv[1], dict)
+                    else ""
                 ),
                 reverse=True,
             )
@@ -962,9 +1258,25 @@ def record_app_bundle_cache(
             raise HostCheckError(f"Failed to save app AOT cache index: {exc}") from exc
 
 
+def _touch_app_bundle_cache_lru(paths: SimboxPaths, device: str, bundle_name: str) -> None:
+    cache_key = f"{device}:{bundle_name}"
+    index_path = paths.app_aot_cache_dir / "index.json"
+    if not paths.app_aot_cache_dir.is_dir():
+        return
+    with _dir_advisory_lock(paths.app_aot_cache_dir, ".cache.lock"):
+        index = _read_bounded_json_file(index_path, max_bytes=_MAX_AOT_CACHE_INDEX_BYTES)
+        entries = index.get("entries")
+        if isinstance(entries, dict) and isinstance(entries.get(cache_key), dict):
+            entries[cache_key]["last_used_at"] = datetime.now(UTC).isoformat()
+            with contextlib.suppress(OSError):
+                atomic_write_json(index_path, {"schema": 1, "entries": entries})
+
+
 def clear_app_bundle_cache(paths: SimboxPaths, *, device: str | None = None) -> int:
     """Remove cached app bundle fingerprints (all or for a single device)."""
     clean_dev = _validate_device_name(device) if device is not None else None
+    if not paths.app_aot_cache_dir.is_dir():
+        return 0
     index_path = paths.app_aot_cache_dir / "index.json"
     with _dir_advisory_lock(paths.app_aot_cache_dir, ".cache.lock"):
         index = _read_bounded_json_file(index_path, max_bytes=_MAX_AOT_CACHE_INDEX_BYTES)
@@ -1074,7 +1386,7 @@ def _detect_zram_and_disk_swap(swaps_path: Path | None = None) -> tuple[bool, bo
         if not parts:
             continue
         dev = parts[0]
-        if "/zram" in dev:
+        if dev.startswith("/dev/zram"):
             has_zram = True
         else:
             has_disk_swap = True
@@ -1097,22 +1409,32 @@ def _detect_reflink_fstype(target_dir: Path, mounts_path: Path | None = None) ->
             continue
         mp = parts[1].replace("\\040", " ")
         fs = parts[2].lower()
-        if (target_str == mp or target_str.startswith(mp.rstrip("/") + "/")) and len(mp) > best_len:
+        if (mp == "/" or target_str == mp or target_str.startswith(mp.rstrip("/") + "/")) and len(
+            mp
+        ) >= best_len:
             best_len = len(mp)
             best_fs = fs
     return best_fs
 
 
-def build_turbo_gpu_env(paths: SimboxPaths, gpu_vendor: str) -> dict[str, str]:
-    """Build persistent Vulkan shader pipeline cache env vars for AMD, Intel, or NVIDIA."""
+def build_turbo_gpu_env(
+    paths: SimboxPaths,
+    gpu_vendor: str,
+    *,
+    driver_name: str = "",
+) -> dict[str, str]:
+    """Build persistent Vulkan shader pipeline cache env vars for AMD, Intel, NVIDIA, or NVK."""
     mesa_dir = paths.shader_cache_dir / "mesa"
     nv_dir = paths.shader_cache_dir / "nvidia"
+    use_mesa = gpu_vendor in {"amd", "intel", "cpu", "other", "virtual"} or (
+        gpu_vendor == "nvidia" and "nvk" in driver_name.lower()
+    )
     env: dict[str, str] = {}
-    if gpu_vendor in {"amd", "intel", "cpu", "other", "virtual"}:
+    if use_mesa:
         env["MESA_SHADER_CACHE_DIR"] = str(mesa_dir)
         env["MESA_SHADER_CACHE_MAX_SIZE"] = "2G"
         env["MESA_SHADER_CACHE_DISABLE"] = "false"
-    if gpu_vendor == "nvidia":
+    if gpu_vendor == "nvidia" and not use_mesa:
         env["__GL_SHADER_DISK_CACHE"] = "1"
         env["__GL_SHADER_DISK_CACHE_PATH"] = str(nv_dir)
         env["__GL_SHADER_DISK_CACHE_SIZE"] = str(2 * 1024 * 1024 * 1024)
@@ -1120,21 +1442,52 @@ def build_turbo_gpu_env(paths: SimboxPaths, gpu_vendor: str) -> dict[str, str]:
     return env
 
 
+def _ensure_private_dir_no_follow(target: Path) -> None:
+    """Create or verify a non-symlink directory owned by current UID and chmod 0o700 via fd."""
+    if os.path.islink(target):
+        raise HostCheckError(f"Refusing symlinked shader cache directory: {target}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if os.path.islink(target.parent):
+        raise HostCheckError(f"Refusing symlinked shader cache parent: {target.parent}")
+    with contextlib.suppress(FileExistsError):
+        os.mkdir(target, 0o700)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = -1
+    try:
+        fd = os.open(target, flags)
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise HostCheckError(f"Shader cache path is not a directory: {target}")
+        if st.st_uid != os.geteuid():
+            raise HostCheckError(f"Shader cache directory not owned by current user: {target}")
+        os.fchmod(fd, 0o700)
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
 def apply_host_shader_cache(
-    paths: SimboxPaths, gpu_vendor: str
+    paths: SimboxPaths,
+    gpu_vendor: str,
+    *,
+    driver_name: str = "",
 ) -> tuple[dict[str, str], list[str]]:
     """Create persistent 0o700 GPU shader cache directories and write `env.sh` atomically."""
-    env = build_turbo_gpu_env(paths, gpu_vendor)
+    env = build_turbo_gpu_env(paths, gpu_vendor, driver_name=driver_name)
     applied: list[str] = []
     try:
-        paths.shader_cache_dir.mkdir(parents=True, exist_ok=True)
-        os.chmod(paths.shader_cache_dir, 0o700)
+        _ensure_private_dir_no_follow(paths.shader_cache_dir)
         for key in ("MESA_SHADER_CACHE_DIR", "__GL_SHADER_DISK_CACHE_PATH"):
             raw_dir = env.get(key)
             if raw_dir:
                 d = Path(raw_dir)
-                d.mkdir(parents=True, exist_ok=True)
-                os.chmod(d, 0o700)
+                _ensure_private_dir_no_follow(d)
                 applied.append(f"Prepared persistent shader cache directory: {d}")
         lines = [
             "# Generated by simbox host tune --apply (persistent Vulkan/Metal shader cache)",
@@ -1142,9 +1495,19 @@ def apply_host_shader_cache(
             "",
         ]
         env_script = paths.shader_cache_dir / "env.sh"
+        try:
+            st = os.lstat(env_script)
+        except FileNotFoundError:
+            st = None
+        if st is not None and not stat.S_ISREG(st.st_mode):
+            raise HostCheckError(
+                f"Refusing to overwrite symlink or non-regular file at {env_script}"
+            )
         atomic_write_text(env_script, "\n".join(lines), mode=0o600)
         applied.append(f"Wrote portable shader cache profile: {env_script}")
-    except OSError as exc:
+    except HostCheckError:
+        raise
+    except (OSError, UnicodeEncodeError) as exc:
         raise HostCheckError(f"Failed to configure persistent GPU shader cache: {exc}") from exc
     return env, applied
 
@@ -1156,36 +1519,53 @@ def audit_host_turbo(
     apply_userspace: bool = False,
 ) -> HostTurboReport:
     """Audit host performance across Intel, AMD, NVIDIA, x86_64, and ARM64 Linux."""
+    from simbox.doctor import _is_software_vulkan_gpu
+
     arch = platform.machine().lower()
     cpu_vendor = _detect_cpu_vendor()
-    hw_gpus = [g for g in gpus if "CPU" not in str(g.get("device_type", "")).upper()]
+    hw_gpus = [g for g in gpus if not _is_software_vulkan_gpu(dict(g))]
+    driver_name = ""
     if hw_gpus:
         primary = hw_gpus[0]
         raw_vid = str(primary.get("vendor_id", "")).strip().lower()
         if raw_vid.startswith("0x"):
             raw_vid = raw_vid[2:]
         vid = raw_vid.lstrip("0")
+        driver_name = str(primary.get("driver_name", ""))
+        gpu_type_arg = (
+            "virtual" if primary.get("device_type") == "PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU" else ""
+        )
         gpu_vendor = classify_gpu_vendor(
             pci=f"{vid}:0000" if vid else "",
             name=str(primary.get("device_name", "")),
-            driver=str(primary.get("driver_name", "")),
+            driver=driver_name,
+            gpu_type=gpu_type_arg,
         )
     else:
         gpu_vendor = "cpu"
 
     applied: list[str] = []
     if apply_userspace:
-        shader_env, applied = apply_host_shader_cache(paths, gpu_vendor)
+        shader_env, applied = apply_host_shader_cache(paths, gpu_vendor, driver_name=driver_name)
     else:
-        shader_env = build_turbo_gpu_env(paths, gpu_vendor)
+        shader_env = build_turbo_gpu_env(paths, gpu_vendor, driver_name=driver_name)
 
     items: list[HostTuneItem] = []
 
-    # 1. Persistent Vulkan / Metal shader pipeline cache
+    # 1. Persistent Vulkan / Metal shader pipeline cache (vendor-matched check)
     env_script = paths.shader_cache_dir / "env.sh"
-    cache_ready = env_script.is_file() or bool(
-        os.environ.get("MESA_SHADER_CACHE_DIR") or os.environ.get("__GL_SHADER_DISK_CACHE_PATH")
+    use_nv_cache = "__GL_SHADER_DISK_CACHE_PATH" in shader_env
+    vendor_cache_dir = paths.shader_cache_dir / ("nvidia" if use_nv_cache else "mesa")
+    vendor_env_key = "__GL_SHADER_DISK_CACHE_PATH" if use_nv_cache else "MESA_SHADER_CACHE_DIR"
+    simbox_cache_ready = (
+        not paths.shader_cache_dir.is_symlink()
+        and env_script.is_file()
+        and not env_script.is_symlink()
+        and vendor_cache_dir.is_dir()
+        and not vendor_cache_dir.is_symlink()
     )
+    host_env_cache_ready = bool(os.environ.get(vendor_env_key, "").strip())
+    cache_ready = simbox_cache_ready or host_env_cache_ready
     items.append(
         HostTuneItem(
             key="shader_cache",
@@ -1193,10 +1573,10 @@ def audit_host_turbo(
             status="optimal" if cache_ready else "tunable",
             summary=(
                 f"Persistent shader cache active ({env_script})"
-                if env_script.is_file()
+                if simbox_cache_ready
                 else (
-                    "Host shader cache env set"
-                    if cache_ready
+                    f"Host {vendor_env_key} configured"
+                    if host_env_cache_ready
                     else (
                         f"Default ephemeral cache ({gpu_vendor.upper()}); "
                         "first-launch Metal shaders recompile"
@@ -1245,6 +1625,17 @@ def audit_host_turbo(
                     else 'Add udev rule: KERNEL=="udmabuf", GROUP="kvm", MODE="0660" and re-login.'
                 ),
                 weight=20,
+            )
+        )
+    elif gpu_vendor in {"virtual", "other"}:
+        items.append(
+            HostTuneItem(
+                key="gpu_zero_copy",
+                title=f"GPU Rendering Mode ({gpu_vendor.upper()} Vulkan)",
+                status="info",
+                summary=f"Hardware/virtualized Vulkan GPU detected ({driver_name or gpu_vendor})",
+                impact="Vulkan Metal acceleration active via host driver",
+                weight=10,
             )
         )
     else:
@@ -1302,7 +1693,11 @@ def audit_host_turbo(
             )
         )
     elif arch in {"aarch64", "arm64"}:
-        kvm_ok = _DEV_KVM.exists() and os.access(_DEV_KVM, os.R_OK | os.W_OK)
+        try:
+            kvm_st = os.stat(_DEV_KVM)
+            kvm_ok = stat.S_ISCHR(kvm_st.st_mode) and os.access(_DEV_KVM, os.R_OK | os.W_OK)
+        except OSError:
+            kvm_ok = False
         page_sz = os.sysconf("SC_PAGESIZE") if hasattr(os, "sysconf") else 4096
         items.append(
             HostTuneItem(
@@ -1321,12 +1716,13 @@ def audit_host_turbo(
 
     # 4. KSM (Kernel Same-page Merging) for multi-device warm pools
     ksm_run = _read_bounded_sysfs_text(_SYS_KSM_DIR / "run")
-    ksm_sharing = _read_bounded_sysfs_text(_SYS_KSM_DIR / "pages_sharing")
+    ksm_sharing = _read_bounded_sysfs_text(_SYS_KSM_DIR / "pages_sharing") or ""
     ksm_on = ksm_run == "1"
     saved_mib = 0.0
-    if ksm_sharing and ksm_sharing.isdigit():
+    ksm_pages = _parse_bounded_ascii_int(ksm_sharing)
+    if ksm_pages is not None:
         page_sz = os.sysconf("SC_PAGESIZE") if hasattr(os, "sysconf") else 4096
-        saved_mib = (int(ksm_sharing) * page_sz) / (1024 * 1024)
+        saved_mib = (ksm_pages * page_sz) / (1024 * 1024)
     items.append(
         HostTuneItem(
             key="ksm",
@@ -1402,22 +1798,34 @@ def audit_host_turbo(
 
     # 7. Linux io_uring asynchronous disk I/O
     uring_raw = _read_bounded_sysfs_text(_PROC_IO_URING_DISABLED)
-    uring_ok = uring_raw in {None, "0"}
-    items.append(
-        HostTuneItem(
-            key="io_uring",
-            title="Linux io_uring Async Disk I/O",
-            status="optimal" if uring_ok else "tunable",
-            summary=(
-                "Enabled (kernel.io_uring_disabled=0)"
-                if uring_ok
-                else f"Restricted (kernel.io_uring_disabled={uring_raw})"
-            ),
-            impact="Accelerates QEMU macOS NVMe/virtio-blk disk queues",
-            remediation=("" if uring_ok else "sudo sysctl -w kernel.io_uring_disabled=0"),
-            weight=10,
+    if uring_raw is None:
+        items.append(
+            HostTuneItem(
+                key="io_uring",
+                title="Linux io_uring Async Disk I/O",
+                status="info",
+                summary="kernel.io_uring_disabled sysctl unavailable on this kernel",
+                impact="Accelerates QEMU macOS NVMe/virtio-blk disk queues when supported",
+                weight=10,
+            )
         )
-    )
+    else:
+        uring_ok = uring_raw == "0"
+        items.append(
+            HostTuneItem(
+                key="io_uring",
+                title="Linux io_uring Async Disk I/O",
+                status="optimal" if uring_ok else "tunable",
+                summary=(
+                    "Enabled (kernel.io_uring_disabled=0)"
+                    if uring_ok
+                    else f"Restricted (kernel.io_uring_disabled={uring_raw})"
+                ),
+                impact="Accelerates QEMU macOS NVMe/virtio-blk disk queues",
+                remediation=("" if uring_ok else "sudo sysctl -w kernel.io_uring_disabled=0"),
+                weight=10,
+            )
+        )
 
     # 8. Reflink / CoW filesystem for instant saved-state & pool device cloning
     fs_type = _detect_reflink_fstype(paths.home)
@@ -1525,14 +1933,18 @@ class NativeTurboClient:
     def _effective_env(self) -> dict[str, str] | None:
         merged: dict[str, str] = {}
         # Auto-wire persistent shader cache dirs when configured via `host tune --apply`.
-        mesa_dir = self._paths.shader_cache_dir / "mesa"
-        nv_dir = self._paths.shader_cache_dir / "nvidia"
-        if mesa_dir.is_dir() and "MESA_SHADER_CACHE_DIR" not in os.environ:
-            merged["MESA_SHADER_CACHE_DIR"] = str(mesa_dir)
-            merged["MESA_SHADER_CACHE_MAX_SIZE"] = "2G"
-        if nv_dir.is_dir() and "__GL_SHADER_DISK_CACHE_PATH" not in os.environ:
-            merged["__GL_SHADER_DISK_CACHE"] = "1"
-            merged["__GL_SHADER_DISK_CACHE_PATH"] = str(nv_dir)
+        cache_root = self._paths.shader_cache_dir
+        if not cache_root.is_symlink() and cache_root.is_dir():
+            mesa_dir = cache_root / "mesa"
+            nv_dir = cache_root / "nvidia"
+            if not mesa_dir.is_symlink() and mesa_dir.is_dir():
+                for k, v in build_turbo_gpu_env(self._paths, "amd").items():
+                    if k not in os.environ:
+                        merged[k] = v
+            if not nv_dir.is_symlink() and nv_dir.is_dir():
+                for k, v in build_turbo_gpu_env(self._paths, "nvidia").items():
+                    if k not in os.environ:
+                        merged[k] = v
         if self._env_overrides:
             merged.update(self._env_overrides)
         return merged or None
@@ -1745,37 +2157,57 @@ class NativeTurboClient:
     ) -> FrozenDeviceRecord:
         """Freeze a running Linux-native device at 0% CPU for instant <300ms wake."""
         clean_dev = _validate_device_name(device)
-        ps_pids: list[int] = []
-        try:
-            ps_doc = self.ps(clean_dev, timeout=timeout)
-            raw_procs = ps_doc.get("processes") or ps_doc.get("procs") or []
-            if isinstance(raw_procs, list):
-                for entry in raw_procs:
-                    if not isinstance(entry, dict):
-                        continue
-                    for key in ("linux_pid", "host_pid"):
-                        val = entry.get(key)
-                        if isinstance(val, int) and not isinstance(val, bool) and val > 1:
-                            ps_pids.append(val)
-        except SimboxError:
-            pass
-
-        pids = _discover_device_pids(clean_dev, ps_pids=ps_pids, proc_root=proc_root)
-        if not pids:
-            raise IphoneBridgeError(
-                f"No running Linux processes found for native device {clean_dev!r}",
-                hint=f"Boot it first with 'simbox native boot {clean_dev}'.",
-            )
-
-        cg_file = _find_dedicated_cgroup_freeze_file(
-            pids, clean_dev, proc_root=proc_root, cgroup_root=cgroup_root
-        )
-        now_iso = datetime.now(UTC).isoformat()
+        clean_timeout = _validate_timeout(timeout)
         state_file = self._paths.native_freeze_dir / f"{clean_dev}.json"
 
         with _dir_advisory_lock(self._paths.native_freeze_dir, ".freeze.lock"):
+            existing_doc = _read_bounded_json_file(state_file, max_bytes=_MAX_FREEZE_STATE_BYTES)
+            if FrozenDeviceRecord.from_dict(existing_doc) is not None:
+                raise IphoneBridgeError(
+                    f"Native device {clean_dev!r} is already recorded as frozen",
+                    hint=f"Wake it first with 'simbox turbo thaw {clean_dev}'.",
+                )
+
+            ps_pids: list[int] = []
+            try:
+                ps_doc = self.ps(clean_dev, timeout=clean_timeout)
+                raw_procs = ps_doc.get("processes") or ps_doc.get("procs") or []
+                if isinstance(raw_procs, list):
+                    for entry in raw_procs:
+                        if not isinstance(entry, dict):
+                            continue
+                        for key in ("linux_pid", "host_pid"):
+                            val = entry.get(key)
+                            if (
+                                isinstance(val, int)
+                                and not isinstance(val, bool)
+                                and 1 < val <= _MAX_LINUX_PID
+                            ):
+                                ps_pids.append(val)
+            except SimboxError:
+                pass
+
+            pids = _discover_device_pids(clean_dev, ps_pids=ps_pids, proc_root=proc_root)
+            if not pids:
+                raise IphoneBridgeError(
+                    f"No running Linux processes found for native device {clean_dev!r}",
+                    hint=f"Boot it first with 'simbox native boot {clean_dev}'.",
+                )
+
+            cg_file = _find_dedicated_cgroup_freeze_file(
+                pids, clean_dev, proc_root=proc_root, cgroup_root=cgroup_root
+            )
+            now_iso = datetime.now(UTC).isoformat()
+            allowed_pid_set = frozenset(p for p, _ in pids)
+
             if cg_file is not None:
-                _write_cgroup_freeze_value(cg_file, "1")
+                _write_cgroup_freeze_value(
+                    cg_file,
+                    "1",
+                    device_name=clean_dev,
+                    cgroup_root=cgroup_root,
+                    allowed_pids=allowed_pid_set,
+                )
                 record = FrozenDeviceRecord(
                     device=clean_dev,
                     method="cgroup_v2",
@@ -1795,16 +2227,17 @@ class NativeTurboClient:
                             stopped.append((pid, starttime))
                         except ProcessLookupError:
                             continue
-                except OSError as exc:
-                    # Roll back partial SIGSTOP on failure.
+                except BaseException as exc:
                     for spid, stime in stopped:
                         cur = _read_proc_uid_and_starttime(spid, proc_root=proc_root)
                         if cur is not None and cur[0] == os.geteuid() and cur[1] == stime:
                             with contextlib.suppress(OSError):
                                 os.kill(spid, signal.SIGCONT)
-                    raise IphoneBridgeError(
-                        f"Failed to freeze native device {clean_dev!r}: {exc}"
-                    ) from exc
+                    if isinstance(exc, OSError):
+                        raise IphoneBridgeError(
+                            f"Failed to freeze native device {clean_dev!r}: {exc}"
+                        ) from exc
+                    raise
                 if not stopped:
                     raise IphoneBridgeError(
                         f"All processes for native device {clean_dev!r} exited before freeze"
@@ -1818,21 +2251,31 @@ class NativeTurboClient:
                 )
             try:
                 atomic_write_json(state_file, record.to_dict())
-            except OSError as exc:
-                # Thaw on metadata persistence failure so device isn't stranded frozen.
-                self._thaw_record_best_effort(record, proc_root=proc_root)
-                raise IphoneBridgeError(
-                    f"Failed to save freeze metadata for {clean_dev!r}: {exc}"
-                ) from exc
+            except BaseException as exc:
+                self._thaw_record_best_effort(record, proc_root=proc_root, cgroup_root=cgroup_root)
+                if isinstance(exc, OSError):
+                    raise IphoneBridgeError(
+                        f"Failed to save freeze metadata for {clean_dev!r}: {exc}"
+                    ) from exc
+                raise
         return record
 
     def _thaw_record_best_effort(
-        self, record: FrozenDeviceRecord, *, proc_root: Path | None = None
+        self,
+        record: FrozenDeviceRecord,
+        *,
+        proc_root: Path | None = None,
+        cgroup_root: Path | None = None,
     ) -> int:
         resumed = 0
         if record.method == "cgroup_v2" and record.cgroup_freeze_file:
             with contextlib.suppress(IphoneBridgeError, OSError):
-                _write_cgroup_freeze_value(Path(record.cgroup_freeze_file), "0")
+                _write_cgroup_freeze_value(
+                    Path(record.cgroup_freeze_file),
+                    "0",
+                    device_name=record.device,
+                    cgroup_root=cgroup_root,
+                )
                 resumed = max(1, len(record.pids))
             return resumed
         my_uid = os.geteuid()
@@ -1850,6 +2293,7 @@ class NativeTurboClient:
         device: str,
         *,
         proc_root: Path | None = None,
+        cgroup_root: Path | None = None,
     ) -> dict[str, Any]:
         """Instantaneously wake a frozen native device (<300ms)."""
         clean_dev = _validate_device_name(device)
@@ -1858,13 +2302,22 @@ class NativeTurboClient:
         with _dir_advisory_lock(self._paths.native_freeze_dir, ".freeze.lock"):
             doc = _read_bounded_json_file(state_file, max_bytes=_MAX_FREEZE_STATE_BYTES)
             record = FrozenDeviceRecord.from_dict(doc)
-            if record is None:
+            if record is None or record.device != clean_dev:
                 raise IphoneBridgeError(
                     f"Native device {clean_dev!r} is not recorded as frozen",
-                    hint="Run 'simbox native frozen' to list currently frozen devices.",
+                    hint="Run 'simbox turbo frozen' to list currently frozen devices.",
                 )
-            if record.method == "cgroup_v2" and record.cgroup_freeze_file:
-                _write_cgroup_freeze_value(Path(record.cgroup_freeze_file), "0")
+            if record.method == "cgroup_v2":
+                if not record.cgroup_freeze_file:
+                    raise IphoneBridgeError(
+                        f"Corrupted cgroup freeze state for {clean_dev!r}: missing cgroup path"
+                    )
+                _write_cgroup_freeze_value(
+                    Path(record.cgroup_freeze_file),
+                    "0",
+                    device_name=clean_dev,
+                    cgroup_root=cgroup_root,
+                )
                 resumed = max(1, len(record.pids))
             else:
                 resumed = 0
@@ -1882,8 +2335,10 @@ class NativeTurboClient:
                         raise IphoneBridgeError(
                             f"Failed to resume PID {pid} for {clean_dev!r}: {exc}"
                         ) from exc
-            with contextlib.suppress(OSError):
+            try:
                 state_file.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning("Failed to remove freeze state file %s: %s", state_file, exc)
         elapsed_ms = (time.monotonic() - t0) * 1000.0
         return {
             "device": clean_dev,
@@ -1988,21 +2443,23 @@ class NativeTurboClient:
         args = ["limits", "device", clean_dev]
         added = False
         if mem_max is not None:
-            if not _LIMIT_VALUE_RE.match(mem_max):
+            if not isinstance(mem_max, str) or not _NON_EMPTY_LIMIT_VALUE_RE.match(mem_max):
                 raise HostCheckError(f"Invalid mem_max value: {mem_max!r}")
             args.append(f"mem_max={mem_max}")
             added = True
         if cpu_quota is not None:
-            if not _LIMIT_VALUE_RE.match(cpu_quota):
+            if not isinstance(cpu_quota, str) or not _NON_EMPTY_LIMIT_VALUE_RE.match(cpu_quota):
                 raise HostCheckError(f"Invalid cpu_quota value: {cpu_quota!r}")
             args.append(f"cpu_quota={cpu_quota}")
             added = True
         if cpu_weight is not None:
             clean_w = _validate_non_neg_int(cpu_weight, label="cpu_weight", max_value=10_000)
+            if clean_w < 1:
+                raise HostCheckError("cpu_weight must be between 1 and 10000")
             args.append(f"cpu_weight={clean_w}")
             added = True
         if io_max is not None:
-            if not _LIMIT_VALUE_RE.match(io_max):
+            if not isinstance(io_max, str) or not _NON_EMPTY_LIMIT_VALUE_RE.match(io_max):
                 raise HostCheckError(f"Invalid io_max value: {io_max!r}")
             args.append(f"io_max={io_max}")
             added = True
@@ -2031,6 +2488,11 @@ class NativeTurboClient:
         timeout: float = 30.0,
     ) -> dict[str, Any] | str:
         clean_dev = _validate_device_name(device)
+        if compact and not as_json:
+            raise HostCheckError(
+                "Conflicting snapshot options: --compact outputs JSON "
+                "and cannot be combined with --text"
+            )
         args = ["--phone", clean_dev, "snapshot"]
         if diff:
             args.append("--diff")
@@ -2056,8 +2518,8 @@ class NativeTurboClient:
     ) -> str:
         clean_dev = _validate_device_name(device)
         if y is not None:
-            if not isinstance(target, str) or not target.strip().isdigit():
-                raise IphoneBridgeError(f"Expected integer X coordinate, got {target!r}")
+            if not isinstance(target, str) or not _ASCII_COORD_RE.match(target.strip()):
+                raise IphoneBridgeError(f"Expected integer X coordinate (0..16384), got {target!r}")
             clean_x = _validate_non_neg_int(int(target.strip()), label="x", max_value=16_384)
             clean_y = _validate_non_neg_int(y, label="y", max_value=16_384)
             args = ["--phone", clean_dev, "tap", str(clean_x), str(clean_y)]
@@ -2114,7 +2576,7 @@ class NativeTurboClient:
         if gone:
             args.append("--gone")
         if value is not None:
-            args.extend(["--value", _validate_filter_text(value, "expected value")])
+            args.append(f"--value={_validate_filter_text(value, 'expected value')}")
         return self._run(args, timeout=clean_wait + 15.0).strip()
 
     def expect(
@@ -2141,9 +2603,9 @@ class NativeTurboClient:
         if gone:
             args.append("--gone")
         if contains is not None:
-            args.extend(["--contains", _validate_filter_text(contains, "contains")])
+            args.append(f"--contains={_validate_filter_text(contains, 'contains')}")
         if value is not None:
-            args.extend(["--value", _validate_filter_text(value, "value")])
+            args.append(f"--value={_validate_filter_text(value, 'value')}")
         proc = _run_x86sim(
             self.binary,
             args,
@@ -2160,7 +2622,7 @@ class NativeTurboClient:
         dynamic_type: bool = False,
         all_rules: bool = False,
         timeout: float = 60.0,
-    ) -> dict[str, Any]:
+    ) -> tuple[bool, dict[str, Any]]:
         clean_dev = _validate_device_name(device)
         args = ["ax-audit", clean_dev]
         if dynamic_type:
@@ -2168,9 +2630,31 @@ class NativeTurboClient:
         if all_rules:
             args.append("--all")
         args.append("--json")
-        return self._run_json(
-            args, label="ax-audit", timeout=timeout, allowed_returncodes=frozenset({0, 1})
+        resolved = self.binary
+        proc = _run_x86sim(
+            resolved,
+            args,
+            timeout=timeout,
+            env_overrides=self._effective_env(),
+            allowed_returncodes=frozenset({0, 1}),
         )
+        if not proc.stdout.strip():
+            stderr_snippet = proc.stderr.strip()[:500]
+            raise SubprocessError(
+                f"x86sim ax-audit failed (exit code {proc.returncode})"
+                + (f": {stderr_snippet}" if stderr_snippet else ""),
+                cmd=build_x86sim_argv(resolved, args),
+                returncode=proc.returncode,
+                stdout=proc.stdout,
+                stderr=proc.stderr,
+            )
+        try:
+            doc = _strict_json_loads(proc.stdout)
+            if not isinstance(doc, dict):
+                raise ValueError("expected JSON object")
+        except (json.JSONDecodeError, ValueError) as exc:
+            raise HostCheckError(f"Failed to parse x86sim ax-audit JSON: {exc}") from exc
+        return proc.returncode == 0, doc
 
     def ps(
         self,
@@ -2239,28 +2723,38 @@ class NativeTurboClient:
         timeout: float = 45.0,
     ) -> tuple[bool, dict[str, Any]]:
         clean_dev = _validate_device_name(device)
-        baseline = _validate_path(baseline_path, "baseline PNG")
-        args = ["compare", clean_dev, str(baseline)]
+        baseline_arg = _validate_abs_path_arg(baseline_path, "baseline PNG")
+        args = ["compare", clean_dev, baseline_arg]
         if tolerance is not None:
             clean_tol = _validate_non_neg_int(tolerance, label="tolerance", max_value=255)
             args.extend(["--tolerance", str(clean_tol)])
         if threshold is not None:
-            if not _THRESHOLD_RE.match(threshold.strip()):
+            if not isinstance(threshold, str) or not _THRESHOLD_RE.match(threshold.strip()):
                 raise HostCheckError(f"Invalid compare threshold: {threshold!r}")
             args.extend(["--threshold", threshold.strip()])
         if diff_out is not None:
-            diff_p = _validate_path(diff_out, "diff PNG")
-            args.extend(["--diff", str(diff_p)])
+            args.extend(["--diff", _validate_abs_path_arg(diff_out, "diff PNG")])
         if record_missing:
             args.append("--record-missing")
         args.append("--json")
+        resolved = self.binary
         proc = _run_x86sim(
-            self.binary,
+            resolved,
             args,
             timeout=timeout,
             env_overrides=self._effective_env(),
             allowed_returncodes=frozenset({0, 1}),
         )
+        if not proc.stdout.strip():
+            stderr_snippet = proc.stderr.strip()[:500]
+            raise SubprocessError(
+                f"x86sim compare failed (exit code {proc.returncode})"
+                + (f": {stderr_snippet}" if stderr_snippet else ""),
+                cmd=build_x86sim_argv(resolved, args),
+                returncode=proc.returncode,
+                stdout=proc.stdout,
+                stderr=proc.stderr,
+            )
         try:
             doc = _strict_json_loads(proc.stdout)
             if not isinstance(doc, dict):
@@ -2278,12 +2772,12 @@ class NativeTurboClient:
         timeout: float = 30.0,
     ) -> dict[str, Any]:
         clean_dev = _validate_device_name(device)
-        out_p = _validate_path(out_path, "recording output")
+        out_arg = _validate_abs_path_arg(out_path, "recording output")
         clean_max = _validate_non_neg_int(max_seconds, label="max_seconds", max_value=300)
         if clean_max < 1:
             raise HostCheckError("max_seconds must be between 1 and 300")
         return self._run_json(
-            ["record", clean_dev, "start", str(out_p), "--max", str(clean_max)],
+            ["record", clean_dev, "start", out_arg, "--max", str(clean_max)],
             label="record start",
             timeout=timeout,
         )
@@ -2318,7 +2812,11 @@ class NativeTurboClient:
         if background:
             args.append("--bg")
         if listen is not None:
-            if not _LISTEN_ADDR_RE.match(listen.strip()) or listen.strip().startswith("-"):
+            if (
+                not isinstance(listen, str)
+                or not _LISTEN_ADDR_RE.match(listen.strip())
+                or listen.strip().startswith("-")
+            ):
                 raise HostCheckError(f"Invalid --listen address: {listen!r}")
             args.extend(["--listen", listen.strip()])
         if tailscale:
@@ -2467,7 +2965,7 @@ class NativeTurboClient:
             fmt,
         ]
         if out_path is not None:
-            args.extend(["--out", str(_validate_path(out_path, "profile output"))])
+            args.extend(["--out", _validate_abs_path_arg(out_path, "profile output")])
         clean_timeout = _validate_timeout(timeout)
         return self._run(args, timeout=max(clean_timeout, float(clean_secs) + 30.0)).strip()
 
@@ -2495,6 +2993,7 @@ class NativeTurboClient:
             fp = inspect_app_bundle(resolved_app)
             diff = diff_app_bundle_cache(self._paths, clean_dev, fp)
             if if_changed and diff.identical:
+                _touch_app_bundle_cache_lru(self._paths, clean_dev, fp.bundle_name)
                 return {
                     "device": clean_dev,
                     "app_path": str(resolved_app),
@@ -2544,8 +3043,7 @@ class NativeTurboClient:
                 raise HostCheckError(f"Invalid dev setup mode {mode!r}; expected one of: {valid}")
             args.extend(["--mode", mode])
         if xip_path is not None:
-            resolved_xip = _validate_path(xip_path, "Xcode.xip")
-            args.extend(["--xip", str(resolved_xip)])
+            args.extend(["--xip", _validate_abs_path_arg(xip_path, "Xcode.xip")])
         if background:
             args.append("--bg")
         return self._run(args, timeout=timeout).strip()
@@ -2560,7 +3058,7 @@ class NativeTurboClient:
         clean_name = _validate_safe_name(name, "project name")
         args = ["dev", "new", clean_name]
         if parent_dir is not None:
-            args.append(str(_validate_path(parent_dir, "parent directory")))
+            args.append(_validate_abs_path_arg(parent_dir, "parent directory"))
         return self._run(args, timeout=timeout).strip()
 
     def dev_build(
@@ -2572,9 +3070,13 @@ class NativeTurboClient:
         release: bool = False,
         timeout: float = 1800.0,
     ) -> str:
+        if device is not None and platform_name is not None:
+            raise HostCheckError(
+                "Conflicting dev build options: specify either --device or --platform, not both"
+            )
         args = ["dev", "build"]
         if project_dir is not None:
-            args.append(str(_validate_path(project_dir, "project directory")))
+            args.append(_validate_abs_path_arg(project_dir, "project directory"))
         if device is not None:
             args.extend(["--phone", _validate_device_name(device)])
         elif platform_name is not None:
@@ -2601,7 +3103,7 @@ class NativeTurboClient:
     ) -> str:
         args = ["dev", "run"]
         if project_dir is not None:
-            args.append(str(_validate_path(project_dir, "project directory")))
+            args.append(_validate_abs_path_arg(project_dir, "project directory"))
         if device is not None:
             args.extend(["--phone", _validate_device_name(device)])
         if start:
@@ -2625,7 +3127,7 @@ class NativeTurboClient:
         if xctest:
             args.append("--xctest")
         if project_dir is not None:
-            args.append(str(_validate_path(project_dir, "project directory")))
+            args.append(_validate_abs_path_arg(project_dir, "project directory"))
         if device is not None:
             args.extend(["--phone", _validate_device_name(device)])
         if start:
@@ -2637,7 +3139,12 @@ class NativeTurboClient:
             env_overrides=self._effective_env(),
             allowed_returncodes=frozenset({0, 1}),
         )
-        return proc.returncode == 0, (proc.stdout.strip() or proc.stderr.strip())
+        out = proc.stdout.strip()
+        err = proc.stderr.strip()
+        combined = (
+            f"{out}\n{err}".strip() if (proc.returncode != 0 and out and err) else (out or err)
+        )
+        return proc.returncode == 0, combined
 
     def dev_convert(
         self,
@@ -2648,12 +3155,11 @@ class NativeTurboClient:
         bundle_id: str | None = None,
         timeout: float = 120.0,
     ) -> str:
-        proj_path = _validate_path(xcodeproj, "xcodeproj")
-        args = ["dev", "convert", str(proj_path)]
+        args = ["dev", "convert", _validate_abs_path_arg(xcodeproj, "xcodeproj")]
         if target is not None:
             args.extend(["--target", _validate_safe_name(target, "target")])
         if out_dir is not None:
-            args.extend(["--out", str(_validate_path(out_dir, "output directory"))])
+            args.extend(["--out", _validate_abs_path_arg(out_dir, "output directory")])
         if bundle_id is not None:
             args.extend(["--bundle-id", _validate_bundle_id(bundle_id)])
         return self._run(args, timeout=timeout).strip()
@@ -2667,7 +3173,7 @@ class NativeTurboClient:
     ) -> str:
         args = ["dev", "metro"]
         if project_dir is not None:
-            args.append(str(_validate_path(project_dir, "project directory")))
+            args.append(_validate_abs_path_arg(project_dir, "project directory"))
         if stop:
             args.append("--stop")
         return self._run(args, timeout=timeout).strip()
@@ -2685,9 +3191,20 @@ class NativeTurboClient:
         notarize: bool = False,
         timeout: float = 1800.0,
     ) -> str:
+        if mac and (upload or simulator):
+            raise HostCheckError(
+                "Conflicting dev ship options: --mac cannot be combined "
+                "with --upload or --simulator"
+            )
+        if notarize and not mac:
+            raise HostCheckError("--notarize is only valid with --mac (macOS ship-mac)")
+        if upload and simulator:
+            raise HostCheckError(
+                "Conflicting dev ship options: --upload cannot be combined with --simulator"
+            )
         args = ["dev", "ship-mac" if mac else "ship"]
         if project_dir is not None:
-            args.append(str(_validate_path(project_dir, "project directory")))
+            args.append(_validate_abs_path_arg(project_dir, "project directory"))
         if mac:
             if notarize:
                 args.append("--notarize")
@@ -2718,19 +3235,19 @@ class NativeTurboClient:
             )
         args = ["test", clean_dev]
         if spm_dir is not None:
-            args.extend(["--spm", str(_validate_path(spm_dir, "SwiftPM directory"))])
+            args.extend(["--spm", _validate_abs_path_arg(spm_dir, "SwiftPM directory")])
         if xctestrun is not None:
-            args.extend(["--xctestrun", str(_validate_path(xctestrun, "xctestrun file"))])
+            args.extend(["--xctestrun", _validate_abs_path_arg(xctestrun, "xctestrun file")])
         if app_path is not None:
-            args.extend(["--app", str(_validate_path(app_path, "app bundle"))])
+            args.extend(["--app", _validate_abs_path_arg(app_path, "app bundle")])
         if test_bundle is not None:
-            args.extend(["--test-bundle", str(_validate_path(test_bundle, "xctest bundle"))])
+            args.extend(["--test-bundle", _validate_abs_path_arg(test_bundle, "xctest bundle")])
         if only_testing is not None:
             args.extend(["--only-testing", _validate_non_flag_text(only_testing, "only_testing")])
         if json_out is not None:
-            args.extend(["--json", str(_validate_path(json_out, "results JSON"))])
+            args.extend(["--json", _validate_abs_path_arg(json_out, "results JSON")])
         if junit_out is not None:
-            args.extend(["--junit", str(_validate_path(junit_out, "junit XML"))])
+            args.extend(["--junit", _validate_abs_path_arg(junit_out, "junit XML")])
         proc = _run_x86sim(
             self.binary,
             args,
@@ -2738,7 +3255,12 @@ class NativeTurboClient:
             env_overrides=self._effective_env(),
             allowed_returncodes=frozenset({0, 1}),
         )
-        return proc.returncode == 0, (proc.stdout.strip() or proc.stderr.strip())
+        out = proc.stdout.strip()
+        err = proc.stderr.strip()
+        combined = (
+            f"{out}\n{err}".strip() if (proc.returncode != 0 and out and err) else (out or err)
+        )
+        return proc.returncode == 0, combined
 
     def net_capture(
         self,
@@ -2777,7 +3299,7 @@ class NativeTurboClient:
         device: str,
         url: str,
         *,
-        status_code: int = 200,
+        status_code: int | None = None,
         body: str | None = None,
         latency_ms: int | None = None,
         fail_kind: str | None = None,
@@ -2785,22 +3307,30 @@ class NativeTurboClient:
     ) -> str:
         clean_dev = _validate_device_name(device)
         clean_url = _validate_url(url)
-        clean_status = _validate_non_neg_int(status_code, label="status_code", max_value=599)
-        if clean_status < 100:
-            raise HostCheckError("HTTP status_code must be between 100 and 599")
-        args = ["net", clean_dev, "mock", "add", clean_url, "--status", str(clean_status)]
-        if body is not None:
-            if "\x00" in body:
-                raise HostCheckError("Mock response body cannot contain NUL bytes")
-            args.extend(["--body", body])
+        if fail_kind is not None:
+            if status_code is not None or body is not None:
+                raise HostCheckError(
+                    "Conflicting mock options: --fail cannot be combined with --status or --body"
+                )
+            if not isinstance(fail_kind, str) or fail_kind not in _VALID_NET_FAIL_KINDS:
+                valid = ", ".join(sorted(_VALID_NET_FAIL_KINDS))
+                raise HostCheckError(f"Invalid mock fail kind {fail_kind!r}; expected: {valid}")
+            args = ["net", clean_dev, "mock", "add", clean_url, "--fail", fail_kind]
+        else:
+            effective_status = 200 if status_code is None else status_code
+            clean_status = _validate_non_neg_int(
+                effective_status, label="status_code", max_value=599
+            )
+            if clean_status < 100:
+                raise HostCheckError("HTTP status_code must be between 100 and 599")
+            args = ["net", clean_dev, "mock", "add", clean_url, "--status", str(clean_status)]
+            if body is not None:
+                if not isinstance(body, str) or "\x00" in body:
+                    raise HostCheckError("Mock response body must be a string without NUL bytes")
+                args.append(f"--body={body}")
         if latency_ms is not None:
             clean_lat = _validate_non_neg_int(latency_ms, label="latency_ms", max_value=60_000)
             args.extend(["--latency", str(clean_lat)])
-        if fail_kind is not None:
-            if fail_kind not in _VALID_NET_FAIL_KINDS:
-                valid = ", ".join(sorted(_VALID_NET_FAIL_KINDS))
-                raise HostCheckError(f"Invalid mock fail kind {fail_kind!r}; expected: {valid}")
-            args.extend(["--fail", fail_kind])
         return self._run(args, timeout=timeout).strip()
 
     def net_mock_list(self, device: str, *, timeout: float = 30.0) -> str:
@@ -2828,27 +3358,39 @@ class NativeTurboClient:
         clean_dev = _validate_device_name(device)
         args = ["env", clean_dev]
         if appearance is not None:
-            if appearance not in _VALID_APPEARANCES:
+            if not isinstance(appearance, str) or appearance not in _VALID_APPEARANCES:
                 raise HostCheckError(f"Invalid appearance {appearance!r}; expected light or dark")
             args.extend(["--appearance", appearance])
         if language is not None:
-            if not _LOCALE_RE.match(language.strip()):
+            if not isinstance(language, str) or not _LOCALE_RE.match(language.strip()):
                 raise HostCheckError(f"Invalid language specification: {language!r}")
             args.extend(["--language", language.strip()])
         if locale is not None:
-            if not _LOCALE_RE.match(locale.strip()):
+            if not isinstance(locale, str) or not _LOCALE_RE.match(locale.strip()):
                 raise HostCheckError(f"Invalid locale specification: {locale!r}")
             args.extend(["--locale", locale.strip()])
         if timezone is not None:
-            if not _TIMEZONE_RE.match(timezone.strip()) or ".." in timezone:
+            if (
+                not isinstance(timezone, str)
+                or not _TIMEZONE_RE.match(timezone.strip())
+                or ".." in timezone
+                or "//" in timezone
+            ):
                 raise HostCheckError(f"Invalid timezone: {timezone!r}")
             args.extend(["--timezone", timezone.strip()])
         if location is not None:
-            if not _LAT_LON_RE.match(location.strip()):
+            if not isinstance(location, str) or not _LAT_LON_RE.match(location.strip()):
                 raise HostCheckError(f"Invalid location (expected LAT,LON): {location!r}")
-            args.extend(["--location", location.strip()])
+            clean_loc = location.strip()
+            lat_s, lon_s = clean_loc.split(",", 1)
+            lat_v, lon_v = float(lat_s), float(lon_s)
+            if not (-90.0 <= lat_v <= 90.0 and -180.0 <= lon_v <= 180.0):
+                raise HostCheckError(
+                    f"GPS coordinates out of range (lat -90..90, lon -180..180): {location!r}"
+                )
+            args.append(f"--location={clean_loc}")
         for grant in grants:
-            if "=" not in grant:
+            if not isinstance(grant, str) or "=" not in grant:
                 raise HostCheckError(f"Invalid --grant {grant!r}; expected SERVICE=BUNDLEID")
             svc, bid = grant.split("=", 1)
             if svc not in _VALID_PRIVACY_SERVICES:
