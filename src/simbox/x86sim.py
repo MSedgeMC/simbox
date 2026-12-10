@@ -12,6 +12,7 @@ import re
 import secrets
 import shlex
 import shutil
+import signal
 import stat
 import statistics
 import struct
@@ -52,6 +53,39 @@ DEFAULT_X86SIM_TIMEOUT = 30.0
 DEFAULT_X86SIM_FETCH_TIMEOUT = 3600.0
 DEFAULT_X86SIM_BOOT_TIMEOUT = 180.0
 DEFAULT_X86SIM_MIN_RUNTIME_FREE_GB = 45.0
+RUNTIME_PEAK_FREE_GB_BY_PLATFORM: dict[str, float] = {
+    "watchos": 13.0,
+    "tvos": 13.0,
+    "xros": 34.0,
+    "visionos": 34.0,
+    "ios": 38.0,
+    "ipados": 38.0,
+}
+RUNTIME_CONSERVATIVE_FREE_GB_BY_PLATFORM: dict[str, float] = {
+    "watchos": 18.0,
+    "tvos": 18.0,
+    "xros": 40.0,
+    "visionos": 40.0,
+    "ios": 45.0,
+    "ipados": 45.0,
+}
+_BUILD_LETTER_TO_PLATFORM: dict[str, str] = {
+    "A": "ios",
+    "B": "ios",
+    "C": "ios",
+    "J": "tvos",
+    "K": "tvos",
+    "M": "xros",
+    "N": "xros",
+    "R": "watchos",
+    "S": "watchos",
+}
+_BUILD_PREFIX_LETTER_RE = re.compile(r"^[0-9]{2}([A-Za-z])")
+DUO_RUNTIME_BUILD = "24B91016s"
+DEFAULT_IOS_RUNTIME_BUILD = "24B8117"
+DEFAULT_WATCHOS_RUNTIME_BUILD = "24S118"
+DEFAULT_TVOS_RUNTIME_BUILD = "24K150"
+DEFAULT_VISIONOS_RUNTIME_BUILD = "24N120"
 MIN_X86SIM_INSTALL_FREE_BYTES = 1 * 1024 * 1024 * 1024  # 1 GiB
 MAX_X86SIM_APPIMAGE_BYTES = 1024 * 1024 * 1024  # 1 GiB
 MAX_XCODE_PKG_BYTES = 512 * 1024 * 1024  # 512 MiB
@@ -104,11 +138,60 @@ _VALID_SIZE_UNITS: frozenset[str] = frozenset({"GB", "MB", "GiB", "MiB"})
 _POSTURE_TO_DEGREES: dict[str, float] = {
     "folded": 0.0,
     "closed": 0.0,
+    "half": 90.0,
     "half-portrait": 90.0,
     "half-landscape": 90.0,
     "unfolded": 180.0,
     "open": 180.0,
 }
+VALID_BUTTONS: frozenset[str] = frozenset(
+    {
+        "select",
+        "menu",
+        "tv",
+        "playpause",
+        "siri",
+        "home",
+        "lock",
+        "side",
+        "volup",
+        "voldown",
+        "action",
+        "wallet",
+        "back",
+        "mute",
+    }
+)
+VALID_ROTATE_DIRECTIONS: frozenset[str] = frozenset({"left", "right"})
+VALID_ORIENTATIONS: frozenset[str] = frozenset(
+    {
+        "portrait",
+        "portraitUpsideDown",
+        "landscapeLeft",
+        "landscapeRight",
+        "faceUp",
+        "faceDown",
+    }
+)
+VALID_GESTURES: frozenset[str] = frozenset({"doubletap", "wristflick"})
+VALID_BIOMETRIC_ACTIONS: frozenset[str] = frozenset({"enroll", "unenroll", "match", "nomatch"})
+VALID_BIOMETRIC_KINDS: frozenset[str] = frozenset({"face", "touch", "optic"})
+VALID_FIDELITY_MODES: frozenset[str] = frozenset({"fast", "high"})
+VALID_SWIPE_DIRECTIONS: frozenset[str] = frozenset({"up", "down", "left", "right", "home", "back"})
+VALID_POINTER_ACTIONS: frozenset[str] = frozenset(
+    {"move", "at", "click", "down", "up", "scroll", "remove"}
+)
+VALID_OPEN_PAGES: frozenset[str] = frozenset(
+    {"devices", "versions", "aot", "settings", "setup", "develop"}
+)
+VALID_SERVE_ACTIONS: frozenset[str] = frozenset({"status", "start", "stop", "link"})
+VALID_SERVE_TUNNELS: frozenset[str] = frozenset({"tailscale", "funnel", "cloudflared"})
+VALID_PRESET_PLATFORMS: frozenset[str] = frozenset(
+    {"ios", "ipados", "watchos", "tvos", "visionos", "xros", "all"}
+)
+_PAIR_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,127}\Z")
+_LISTEN_ADDR_RE = re.compile(r"^[A-Za-z0-9.:\[\]-]{1,128}\Z")
+_TTL_RE = re.compile(r"^[1-9][0-9]{0,5}[smhd]\Z")
 
 # Strictly bounded single-token validators (no overlapping quantifiers; O(N) guaranteed).
 _ASCII_UINT_RE = re.compile(r"^[0-9]{1,9}\Z")
@@ -165,12 +248,95 @@ def _validate_timeout(
     return numeric
 
 
+def _safe_num_repr(value: object) -> str:
+    if isinstance(value, int) and not isinstance(value, bool) and value.bit_length() > 1024:
+        return f"<int({value.bit_length()} bits)>"
+    return repr(value)
+
+
 def _validate_non_neg_int(value: int, *, label: str, max_value: int | None = None) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        raise HostCheckError(f"{label} must be a non-negative integer, got {_safe_int_repr(value)}")
+        raise HostCheckError(f"{label} must be a non-negative integer, got {_safe_num_repr(value)}")
     if max_value is not None and value > max_value:
-        raise HostCheckError(f"{label} must be <= {max_value}, got {_safe_int_repr(value)}")
+        raise HostCheckError(f"{label} must be <= {max_value}, got {_safe_num_repr(value)}")
     return value
+
+
+def _validate_int_range(
+    value: int,
+    *,
+    label: str,
+    minimum: int | None = None,
+    maximum: int | None = None,
+) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise IphoneBridgeError(f"{label} must be an integer, got {type(value).__name__}")
+    if minimum is not None and value < minimum:
+        raise IphoneBridgeError(f"{label} must be >= {minimum}, got {_safe_num_repr(value)}")
+    if maximum is not None and value > maximum:
+        raise IphoneBridgeError(f"{label} must be <= {maximum}, got {_safe_num_repr(value)}")
+    return value
+
+
+def _validate_finite_float(
+    value: float,
+    *,
+    label: str,
+    minimum: float | None = None,
+    maximum: float | None = None,
+) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise IphoneBridgeError(f"{label} must be a finite number, got {type(value).__name__}")
+    try:
+        numeric = float(value)
+    except OverflowError as exc:
+        raise IphoneBridgeError(f"{label} is too large to represent as a finite float") from exc
+    if not math.isfinite(numeric):
+        raise IphoneBridgeError(f"{label} must be a finite number, got {numeric!r}")
+    if minimum is not None and numeric < minimum:
+        raise IphoneBridgeError(f"{label} must be >= {minimum:g}, got {numeric!r}")
+    if maximum is not None and numeric > maximum:
+        raise IphoneBridgeError(f"{label} must be <= {maximum:g}, got {numeric!r}")
+    return numeric
+
+
+def _validate_pair_id(pair_id: str) -> str:
+    if not isinstance(pair_id, str) or not _PAIR_ID_RE.match(pair_id):
+        raise IphoneBridgeError(
+            f"Invalid watch-phone pair identifier: {pair_id!r}",
+            hint="Run 'simbox native pairs' to list active pair UUIDs.",
+        )
+    return pair_id
+
+
+def _validate_target_selector(target: str, *, label: str = "target") -> str:
+    if (
+        not isinstance(target, str)
+        or not target.strip()
+        or target.strip().startswith("-")
+        or _has_control_chars(target)
+        or len(target) > 512
+    ):
+        raise IphoneBridgeError(
+            f"Invalid accessibility {label}: {target!r}",
+            hint="Use an @ref (e.g. @e3), id:IDENTIFIER, ROLE:label, or visible label text.",
+        )
+    return target.strip()
+
+
+def _validate_input_text(text: str, *, label: str = "text", max_len: int = 4096) -> str:
+    if not isinstance(text, str) or not text:
+        raise IphoneBridgeError(f"{label} must be a non-empty string")
+    if len(text) > max_len:
+        raise IphoneBridgeError(f"{label} exceeds maximum length of {max_len} characters")
+    if any((ord(ch) < 0x20 and ch not in ("\n", "\t")) or ord(ch) == 0x7F for ch in text):
+        raise IphoneBridgeError(f"{label} contains disallowed ASCII control characters")
+    if text.startswith("-"):
+        raise IphoneBridgeError(
+            f"{label} must not start with '-' (option ambiguity)",
+            hint="Pass text that does not begin with a leading hyphen.",
+        )
+    return text
 
 
 def _validate_path(path: Path | str, label: str) -> Path:
@@ -398,6 +564,450 @@ def check_x86sim_host_supported() -> tuple[bool, str, str]:
             "x86sim supports 64-bit Intel and AMD (x86_64) Linux systems.",
         )
     return (True, f"Linux {arch}", "")
+
+
+@dataclass(frozen=True)
+class NativeDevicePreset:
+    """First-class cross-platform Apple device preset for `simbox native`."""
+
+    alias: str
+    model: str
+    identifier: str
+    platform: str
+    recommended_runtime: str
+    resolution: str
+    scale: int
+    notes: str = ""
+    dual_display: bool = False
+    requires_3d_model: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "alias": self.alias,
+            "model": self.model,
+            "identifier": self.identifier,
+            "platform": self.platform,
+            "recommended_runtime": self.recommended_runtime,
+            "resolution": self.resolution,
+            "scale": self.scale,
+            "dual_display": self.dual_display,
+            "requires_3d_model": self.requires_3d_model,
+            "notes": self.notes,
+        }
+
+
+NATIVE_DEVICE_PRESETS: tuple[NativeDevicePreset, ...] = (
+    NativeDevicePreset(
+        alias="iphone-18-pro",
+        model="iPhone 18 Pro",
+        identifier="iPhone19,2",
+        platform="ios",
+        recommended_runtime=DEFAULT_IOS_RUNTIME_BUILD,
+        resolution="1206x2622",
+        scale=3,
+        notes="Flagship 6.3-inch iPhone (iOS 27.2, shared 24B8117 AOT image).",
+    ),
+    NativeDevicePreset(
+        alias="iphone-18-pro-max",
+        model="iPhone 18 Pro Max",
+        identifier="iPhone19,3",
+        platform="ios",
+        recommended_runtime=DEFAULT_IOS_RUNTIME_BUILD,
+        resolution="1320x2868",
+        scale=3,
+        notes="Large 6.9-inch flagship iPhone (iOS 27.2, shared 24B8117 AOT image).",
+    ),
+    NativeDevicePreset(
+        alias="iphone-duo",
+        model="iPhone Duo",
+        identifier="iPhone19,4",
+        platform="ios",
+        recommended_runtime=DUO_RUNTIME_BUILD,
+        resolution="1398x2034",
+        scale=3,
+        dual_display=True,
+        requires_3d_model="V68.usdz",
+        notes="Dual-display foldable iPhone (0-180 deg hinge + V68.usdz 3D model, 24B91016s).",
+    ),
+    NativeDevicePreset(
+        alias="ipad-pro-13",
+        model="iPad Pro 13-inch (M5)",
+        identifier="iPad17,4",
+        platform="ipados",
+        recommended_runtime=DEFAULT_IOS_RUNTIME_BUILD,
+        resolution="2064x2752",
+        scale=2,
+        notes="Flagship M5 iPadOS 27.2 tablet (shares 24B8117 runtime; pointer & trackpad ready).",
+    ),
+    NativeDevicePreset(
+        alias="ipad-pro-11",
+        model="iPad Pro 11-inch (M5)",
+        identifier="iPad17,2",
+        platform="ipados",
+        recommended_runtime=DEFAULT_IOS_RUNTIME_BUILD,
+        resolution="1668x2420",
+        scale=2,
+        notes="Compact M5 iPadOS 27.2 tablet (shares 24B8117 runtime; pointer & trackpad ready).",
+    ),
+    NativeDevicePreset(
+        alias="ipad-air",
+        model="iPad Air 13-inch (M4)",
+        identifier="iPad16,11",
+        platform="ipados",
+        recommended_runtime=DEFAULT_IOS_RUNTIME_BUILD,
+        resolution="2048x2732",
+        scale=2,
+        notes="13-inch M4 iPad Air (shares 24B8117 runtime).",
+    ),
+    NativeDevicePreset(
+        alias="ipad-air-11",
+        model="iPad Air 11-inch (M4)",
+        identifier="iPad16,9",
+        platform="ipados",
+        recommended_runtime=DEFAULT_IOS_RUNTIME_BUILD,
+        resolution="1640x2360",
+        scale=2,
+        notes="11-inch M4 iPad Air (shares 24B8117 runtime).",
+    ),
+    NativeDevicePreset(
+        alias="ipad-mini",
+        model="iPad mini (A20 Pro)",
+        identifier="iPad19,2",
+        platform="ipados",
+        recommended_runtime=DEFAULT_IOS_RUNTIME_BUILD,
+        resolution="1512x2316",
+        scale=2,
+        notes="Compact A20 Pro iPad mini (shares 24B8117 runtime).",
+    ),
+    NativeDevicePreset(
+        alias="watch-ultra-4",
+        model="Apple Watch Ultra 4 (49mm)",
+        identifier="Watch8,1",
+        platform="watchos",
+        recommended_runtime=DEFAULT_WATCHOS_RUNTIME_BUILD,
+        resolution="422x514",
+        scale=2,
+        notes="49mm watchOS 27.2 flagship (Digital Crown, Action button, iPhone pairing).",
+    ),
+    NativeDevicePreset(
+        alias="watch-12-46",
+        model="Apple Watch Series 12 (46mm)",
+        identifier="Watch8,3",
+        platform="watchos",
+        recommended_runtime=DEFAULT_WATCHOS_RUNTIME_BUILD,
+        resolution="416x496",
+        scale=2,
+        notes="46mm Apple Watch Series 12 (watchOS 27.2, 24S118).",
+    ),
+    NativeDevicePreset(
+        alias="watch-12-42",
+        model="Apple Watch Series 12 (42mm)",
+        identifier="Watch8,4",
+        platform="watchos",
+        recommended_runtime=DEFAULT_WATCHOS_RUNTIME_BUILD,
+        resolution="374x446",
+        scale=2,
+        notes="42mm Apple Watch Series 12 (watchOS 27.2, 24S118).",
+    ),
+    NativeDevicePreset(
+        alias="apple-tv-4k",
+        model="Apple TV 4K (4th generation)",
+        identifier="AppleTV18,1",
+        platform="tvos",
+        recommended_runtime=DEFAULT_TVOS_RUNTIME_BUILD,
+        resolution="3840x2160",
+        scale=2,
+        notes="4K tvOS 27.2 flagship (Siri Remote buttons, 24K150).",
+    ),
+    NativeDevicePreset(
+        alias="apple-tv-4k-1080p",
+        model="Apple TV 4K (4th generation) (at 1080p)",
+        identifier="AppleTV18,1",
+        platform="tvos",
+        recommended_runtime=DEFAULT_TVOS_RUNTIME_BUILD,
+        resolution="1920x1080",
+        scale=1,
+        notes="1080p low-VRAM tvOS 27.2 preset (Siri Remote buttons, 24K150).",
+    ),
+    NativeDevicePreset(
+        alias="apple-tv-4k-3rd",
+        model="Apple TV 4K (3rd generation)",
+        identifier="AppleTV14,1",
+        platform="tvos",
+        recommended_runtime=DEFAULT_TVOS_RUNTIME_BUILD,
+        resolution="3840x2160",
+        scale=2,
+        notes="3rd-gen 4K Apple TV (tvOS 27.2, 24K150).",
+    ),
+    NativeDevicePreset(
+        alias="vision-pro",
+        model="Apple Vision Pro",
+        identifier="RealityDevice14,1",
+        platform="visionos",
+        recommended_runtime=DEFAULT_VISIONOS_RUNTIME_BUILD,
+        resolution="3840x2160",
+        scale=2,
+        notes="Full 4K visionOS 27.2 spatial simulator (pointer, Digital Crown, Optic ID, 24N120).",
+    ),
+    NativeDevicePreset(
+        alias="vision-pro-1080p",
+        model="Apple Vision Pro (at 1080p)",
+        identifier="RealityDevice14,1",
+        platform="visionos",
+        recommended_runtime=DEFAULT_VISIONOS_RUNTIME_BUILD,
+        resolution="1920x1080",
+        scale=1,
+        notes="1080p fast visionOS 27.2 spatial simulator (lower VRAM/GPU load, 24N120).",
+    ),
+)
+
+_PRESETS_BY_KEY: dict[str, NativeDevicePreset] = {p.alias: p for p in NATIVE_DEVICE_PRESETS}
+NATIVE_PRESET_ALIASES: dict[str, str] = {
+    "iphone": "iphone-18-pro",
+    "iphone18": "iphone-18-pro",
+    "iphone18pro": "iphone-18-pro",
+    "iphone18promax": "iphone-18-pro-max",
+    "iphone-max": "iphone-18-pro-max",
+    "promax": "iphone-18-pro-max",
+    "duo": "iphone-duo",
+    "fold": "iphone-duo",
+    "iphone19,4": "iphone-duo",
+    "ipad": "ipad-pro-13",
+    "ipadpro": "ipad-pro-13",
+    "ipadpro13": "ipad-pro-13",
+    "ipadpro13m5": "ipad-pro-13",
+    "ipadpro11": "ipad-pro-11",
+    "ipadpro11m5": "ipad-pro-11",
+    "ipadair": "ipad-air",
+    "ipadmini": "ipad-mini",
+    "watch": "watch-ultra-4",
+    "watchultra": "watch-ultra-4",
+    "watchultra4": "watch-ultra-4",
+    "applewatchultra4": "watch-ultra-4",
+    "watch12": "watch-12-46",
+    "watch12-46": "watch-12-46",
+    "watch12-42": "watch-12-42",
+    "tv": "apple-tv-4k",
+    "appletv": "apple-tv-4k",
+    "appletv4k": "apple-tv-4k",
+    "tv4k": "apple-tv-4k",
+    "tv1080p": "apple-tv-4k-1080p",
+    "vision": "vision-pro",
+    "visionpro": "vision-pro",
+    "applevisionpro": "vision-pro",
+    "xros": "vision-pro",
+    "vision1080p": "vision-pro-1080p",
+}
+
+
+def list_native_device_presets(platform_filter: str | None = None) -> list[NativeDevicePreset]:
+    """Return built-in cross-platform native simulator presets, optionally filtered by platform."""
+    if platform_filter is None:
+        return list(NATIVE_DEVICE_PRESETS)
+    if not isinstance(platform_filter, str):
+        valid = ", ".join(sorted(VALID_PRESET_PLATFORMS))
+        raise HostCheckError(
+            f"Invalid preset platform filter {platform_filter!r}; expected one of: {valid}"
+        )
+    key = platform_filter.strip().lower()
+    if key == "all":
+        return list(NATIVE_DEVICE_PRESETS)
+    if key not in VALID_PRESET_PLATFORMS:
+        valid = ", ".join(sorted(VALID_PRESET_PLATFORMS))
+        raise HostCheckError(
+            f"Invalid preset platform filter {platform_filter!r}; expected one of: {valid}"
+        )
+    if key == "xros":
+        key = "visionos"
+    return [p for p in NATIVE_DEVICE_PRESETS if p.platform == key]
+
+
+def resolve_native_device_preset(name_or_alias: str) -> NativeDevicePreset | None:
+    """Resolve a preset alias (e.g. 'iphone-18-pro-max', 'duo', 'ipad', 'watch', 'tv')."""
+    if not isinstance(name_or_alias, str):
+        return None
+    norm = name_or_alias.strip().lower().replace("_", "-")
+    if not norm:
+        return None
+    direct = _PRESETS_BY_KEY.get(norm)
+    if direct is not None:
+        return direct
+    mapped = NATIVE_PRESET_ALIASES.get(norm)
+    if mapped is not None:
+        return _PRESETS_BY_KEY.get(mapped)
+    compact = norm.replace("-", "").replace(" ", "")
+    mapped_compact = NATIVE_PRESET_ALIASES.get(compact)
+    if mapped_compact is not None:
+        return _PRESETS_BY_KEY.get(mapped_compact)
+    return None
+
+
+def resolve_model_or_preset(value: str) -> tuple[str, NativeDevicePreset | None]:
+    """Resolve a preset alias into an x86sim model name, or return the validated model string."""
+    preset = resolve_native_device_preset(value)
+    if preset is not None:
+        return preset.model, preset
+    return _validate_model_name(value), None
+
+
+def infer_runtime_platform(build: str) -> str | None:
+    """Infer Apple simulator runtime platform ('ios', 'watchos', 'tvos', 'xros') from build ID."""
+    if not isinstance(build, str):
+        return None
+    match = _BUILD_PREFIX_LETTER_RE.match(build.strip())
+    if not match:
+        return None
+    return _BUILD_LETTER_TO_PLATFORM.get(match.group(1).upper())
+
+
+def estimate_runtime_min_free_gb(
+    build: str,
+    *,
+    platform_name: str | None = None,
+    size_gb: float | None = None,
+    conservative: bool = False,
+) -> float:
+    """Compute an accurate per-platform peak free disk guard (GiB) before runtime fetch."""
+    if platform_name is not None and not isinstance(platform_name, str):
+        raise HostCheckError(f"Invalid platform name {platform_name!r}")
+    plat = (platform_name or "").strip().lower() or infer_runtime_platform(build) or ""
+    floor = RUNTIME_PEAK_FREE_GB_BY_PLATFORM.get(plat, DEFAULT_X86SIM_MIN_RUNTIME_FREE_GB)
+    if size_gb is not None:
+        clean_sz = _coerce_finite_float(size_gb)
+        if clean_sz is not None and clean_sz > 0.0:
+            # Empirically calibrated: iOS 8.3 GB unpacks to ~26.2 GB (~34.5 GB peak);
+            # watchOS/tvOS 3.8-3.9 GB unpacks to ~10-11 GB (~14 GB peak).
+            mult = 3.4 if clean_sz <= 4.5 else 4.2
+            estimated = round(clean_sz * mult + 1.0, 1)
+            return max(floor, estimated)
+    if conservative:
+        return RUNTIME_CONSERVATIVE_FREE_GB_BY_PLATFORM.get(
+            plat, DEFAULT_X86SIM_MIN_RUNTIME_FREE_GB
+        )
+    return floor
+
+
+@dataclass(frozen=True)
+class X86SimPair:
+    """Watch-to-iPhone pairing record returned by `x86sim list pairs --json`."""
+
+    pair_id: str
+    watch_name: str
+    watch_udid: str
+    phone_name: str
+    phone_udid: str
+    active: bool = False
+    together: bool = True
+    watch_state: str = ""
+    phone_state: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "pair_id": self.pair_id,
+            "watch_name": self.watch_name,
+            "watch_udid": self.watch_udid,
+            "phone_name": self.phone_name,
+            "phone_udid": self.phone_udid,
+            "active": self.active,
+            "together": self.together,
+            "watch_state": self.watch_state,
+            "phone_state": self.phone_state,
+        }
+
+
+@dataclass(frozen=True)
+class X86SimRuntimeDeleteResult:
+    """Structured result from `x86sim runtime delete <BUILD> --json`."""
+
+    build: str
+    label: str
+    dir_name: str
+    dry_run: bool
+    deleted: bool
+    runtime_bytes: int
+    caches_bytes: int
+    freed_bytes: int | None = None
+    devices: tuple[dict[str, Any], ...] = ()
+    blocker: str | None = None
+
+    @property
+    def effective_bytes(self) -> int:
+        if self.freed_bytes is not None:
+            return self.freed_bytes
+        return self.runtime_bytes + self.caches_bytes
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "build": self.build,
+            "label": self.label,
+            "dir": self.dir_name,
+            "dry_run": self.dry_run,
+            "deleted": self.deleted,
+            "runtime_bytes": self.runtime_bytes,
+            "caches_bytes": self.caches_bytes,
+            "freed_bytes": self.freed_bytes,
+            "total_reclaimable_gb": round(self.effective_bytes / (1024**3), 2),
+            "devices": list(self.devices),
+            "blocker": self.blocker,
+        }
+
+
+@dataclass(frozen=True)
+class NativeDuoReadiness:
+    """Preflight readiness summary for dual-display iPhone Duo (`iPhone19,4` / `24B91016s`)."""
+
+    v68_usdz_present: bool
+    v68_usdz_path: Path
+    runtime_build: str
+    runtime_installed: bool
+    runtime_url: str | None
+    free_disk_gb: float | None
+    required_peak_gb: float
+    has_disk_headroom: bool
+    ready_to_create: bool
+    notes: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "v68_usdz_present": self.v68_usdz_present,
+            "v68_usdz_path": str(self.v68_usdz_path),
+            "runtime_build": self.runtime_build,
+            "runtime_installed": self.runtime_installed,
+            "runtime_url": self.runtime_url,
+            "free_disk_gb": round(self.free_disk_gb, 2) if self.free_disk_gb is not None else None,
+            "required_peak_gb": self.required_peak_gb,
+            "has_disk_headroom": self.has_disk_headroom,
+            "ready_to_create": self.ready_to_create,
+            "notes": list(self.notes),
+        }
+
+
+@dataclass(frozen=True)
+class DarlingCliSummary:
+    """Probe summary for Linux-native Darling macOS userland & `x86sim dev` toolchain."""
+
+    available: bool
+    darling_bin: Path | None
+    darling_usr_bin: Path | None
+    sample_tools: tuple[str, ...]
+    swift_ready: bool
+    xtool_ready: bool
+    sdk_ready: bool
+    xcresulttool_ready: bool
+    dev_status_output: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "available": self.available,
+            "darling_bin": str(self.darling_bin) if self.darling_bin else None,
+            "darling_usr_bin": str(self.darling_usr_bin) if self.darling_usr_bin else None,
+            "sample_tools": list(self.sample_tools),
+            "swift_ready": self.swift_ready,
+            "xtool_ready": self.xtool_ready,
+            "sdk_ready": self.sdk_ready,
+            "xcresulttool_ready": self.xcresulttool_ready,
+            "dev_status_output": self.dev_status_output,
+        }
 
 
 @dataclass(frozen=True)
@@ -793,16 +1403,10 @@ def _is_appimage_fuse_error(stderr: str, stdout: str) -> bool:
     )
 
 
-def _run_x86sim(
+def _build_x86sim_env(
     binary_path: Path,
-    args: Sequence[str],
-    *,
-    timeout: float = DEFAULT_X86SIM_TIMEOUT,
     env_overrides: Mapping[str, str] | None = None,
-    allowed_returncodes: frozenset[int] = frozenset({0}),
-) -> subprocess.CompletedProcess[str]:
-    clean_timeout = _validate_timeout(timeout)
-    argv = build_x86sim_argv(binary_path, args)
+) -> dict[str, str]:
     env = dict(os.environ)
     env["LC_ALL"] = "C"
     is_appimage = binary_path.name.lower().endswith(".appimage")
@@ -824,6 +1428,24 @@ def _run_x86sim(
             ):
                 raise HostCheckError(f"Invalid environment override for x86sim: {key!r}")
             env[key] = value
+    return env
+
+
+def _run_x86sim(
+    binary_path: Path,
+    args: Sequence[str],
+    *,
+    timeout: float = DEFAULT_X86SIM_TIMEOUT,
+    env_overrides: Mapping[str, str] | None = None,
+    allowed_returncodes: frozenset[int] = frozenset({0}),
+) -> subprocess.CompletedProcess[str]:
+    clean_timeout = _validate_timeout(timeout)
+    argv = build_x86sim_argv(binary_path, args)
+    is_appimage = binary_path.name.lower().endswith(".appimage")
+    explicit_extract_env = "APPIMAGE_EXTRACT_AND_RUN" in os.environ or (
+        env_overrides is not None and "APPIMAGE_EXTRACT_AND_RUN" in env_overrides
+    )
+    env = _build_x86sim_env(binary_path, env_overrides)
 
     def _exec_once(run_env: dict[str, str]) -> subprocess.CompletedProcess[str]:
         try:
@@ -2166,6 +2788,175 @@ def parse_x86sim_devices_json(raw_json: str) -> list[X86SimDevice]:
     return devices
 
 
+def parse_x86sim_pairs_json(raw_json: str) -> list[X86SimPair]:
+    """Parse `x86sim list pairs --json` (schema v1) into structured `X86SimPair` entries."""
+    try:
+        doc = json.loads(raw_json)
+    except (json.JSONDecodeError, TypeError, ValueError) as exc:
+        raise HostCheckError(f"Failed to parse x86sim pairs JSON: {exc}") from exc
+    if not isinstance(doc, dict) or _coerce_non_neg_int(doc.get("schema")) != 1:
+        raise HostCheckError("Unsupported x86sim pairs JSON schema")
+    rows = doc.get("pairs")
+    if not isinstance(rows, list):
+        raise HostCheckError("x86sim pairs JSON is missing 'pairs' array")
+
+    pairs: list[X86SimPair] = []
+    for entry in rows:
+        if not isinstance(entry, dict):
+            continue
+        pair_id = str(entry.get("id") or entry.get("uuid") or entry.get("pair") or "").strip()
+        if not pair_id:
+            continue
+        watch_obj = entry.get("watch")
+        phone_obj = entry.get("phone")
+        watch_name = (
+            str(watch_obj.get("name") or "")
+            if isinstance(watch_obj, dict)
+            else str(entry.get("watch_name") or watch_obj or "")
+        )
+        watch_udid = (
+            str(watch_obj.get("udid") or watch_obj.get("id") or "")
+            if isinstance(watch_obj, dict)
+            else str(entry.get("watch_udid") or "")
+        )
+        watch_state = str(watch_obj.get("state") or "") if isinstance(watch_obj, dict) else ""
+        phone_name = (
+            str(phone_obj.get("name") or "")
+            if isinstance(phone_obj, dict)
+            else str(entry.get("phone_name") or phone_obj or "")
+        )
+        phone_udid = (
+            str(phone_obj.get("udid") or phone_obj.get("id") or "")
+            if isinstance(phone_obj, dict)
+            else str(entry.get("phone_udid") or "")
+        )
+        phone_state = str(phone_obj.get("state") or "") if isinstance(phone_obj, dict) else ""
+        active = bool(entry.get("active")) if isinstance(entry.get("active"), bool) else False
+        together = bool(entry.get("together")) if isinstance(entry.get("together"), bool) else True
+        pairs.append(
+            X86SimPair(
+                pair_id=pair_id,
+                watch_name=watch_name,
+                watch_udid=watch_udid,
+                phone_name=phone_name,
+                phone_udid=phone_udid,
+                active=active,
+                together=together,
+                watch_state=watch_state,
+                phone_state=phone_state,
+            )
+        )
+    return pairs
+
+
+def parse_x86sim_runtime_delete_json(
+    raw_json: str,
+    *,
+    build_fallback: str = "",
+    dry_run: bool = False,
+) -> X86SimRuntimeDeleteResult:
+    """Parse `x86sim runtime delete <BUILD> --json` output into a structured result."""
+    try:
+        doc = json.loads(raw_json)
+    except (json.JSONDecodeError, TypeError, ValueError) as exc:
+        raise HostCheckError(f"Failed to parse x86sim runtime delete JSON: {exc}") from exc
+    if not isinstance(doc, dict) or _coerce_non_neg_int(doc.get("schema")) != 1:
+        raise HostCheckError("Unsupported x86sim runtime delete JSON schema")
+
+    raw_devices = doc.get("devices")
+    devices = (
+        tuple(d for d in raw_devices if isinstance(d, dict))
+        if isinstance(raw_devices, list)
+        else ()
+    )
+    blocker_raw = doc.get("blocker")
+    blocker = str(blocker_raw) if isinstance(blocker_raw, str) and blocker_raw.strip() else None
+    freed_bytes = _coerce_non_neg_int(doc.get("freed_bytes"))
+    deleted_raw = doc.get("deleted")
+    deleted = deleted_raw if isinstance(deleted_raw, bool) else (not dry_run and blocker is None)
+
+    return X86SimRuntimeDeleteResult(
+        build=str(doc.get("build") or build_fallback),
+        label=str(doc.get("label") or ""),
+        dir_name=str(doc.get("dir") or ""),
+        dry_run=dry_run,
+        deleted=deleted,
+        runtime_bytes=_coerce_non_neg_int(doc.get("runtime_bytes"), default=0) or 0,
+        caches_bytes=_coerce_non_neg_int(doc.get("caches_bytes"), default=0) or 0,
+        freed_bytes=freed_bytes,
+        devices=devices,
+        blocker=blocker,
+    )
+
+
+_DEV_STATUS_PATTERNS: dict[str, re.Pattern[str]] = {
+    "swift": re.compile(r"^ok\s+Swift(?:\s{2,}|\s+[0-9]|\Z)"),
+    "xtool": re.compile(r"^ok\s+xtool(?:\s{2,}|\s+[0-9]|\Z)", re.IGNORECASE),
+    "sdk": re.compile(r"^ok\s+iOS\s+SDK(?:\s{2,}|\s+|\Z)", re.IGNORECASE),
+    "xcresulttool": re.compile(
+        r"^ok\s+(?:Apple's\s+)?xcresulttool(?:\s{2,}|\s+|\Z)", re.IGNORECASE
+    ),
+}
+
+
+def probe_darling_cli_tools(
+    *,
+    env_overrides: Mapping[str, str] | None = None,
+    dev_status_output: str = "",
+) -> DarlingCliSummary:
+    """Inspect x86sim's rootless Darling macOS userland and dev toolchain readiness."""
+    data_dir = _x86sim_data_dir(env_overrides)
+    darling_prefix = data_dir / "darling-prefix"
+    darling_bin = darling_prefix / "bin" / "darling"
+    darling_usr_bin = darling_prefix / "libexec" / "darling" / "usr" / "bin"
+
+    has_bin = False
+    try:
+        st = darling_bin.stat()
+        has_bin = stat.S_ISREG(st.st_mode) and os.access(darling_bin, os.X_OK)
+    except OSError:
+        has_bin = False
+
+    notable_tools = (
+        "afconvert",
+        "agvtool",
+        "bsdtar",
+        "clang",
+        "plutil",
+        "otool",
+        "codesign",
+        "xcodebuild",
+        "xcrun",
+        "swift",
+    )
+    found_tools: list[str] = []
+    has_usr_bin = False
+    try:
+        if darling_usr_bin.is_dir():
+            has_usr_bin = True
+            for tool in notable_tools:
+                if (darling_usr_bin / tool).exists():
+                    found_tools.append(tool)
+    except OSError:
+        has_usr_bin = False
+
+    def _status_line_ok(key: str) -> bool:
+        pat = _DEV_STATUS_PATTERNS[key]
+        return any(pat.match(line.strip()) is not None for line in dev_status_output.splitlines())
+
+    return DarlingCliSummary(
+        available=has_bin,
+        darling_bin=darling_bin if has_bin else None,
+        darling_usr_bin=darling_usr_bin if has_usr_bin else None,
+        sample_tools=tuple(found_tools),
+        swift_ready=_status_line_ok("swift"),
+        xtool_ready=_status_line_ok("xtool"),
+        sdk_ready=_status_line_ok("sdk"),
+        xcresulttool_ready=_status_line_ok("xcresulttool"),
+        dev_status_output=dev_status_output.strip(),
+    )
+
+
 def probe_x86sim_readiness(
     *,
     binary_path: Path | str | None = None,
@@ -2287,6 +3078,22 @@ def _merged_x86sim_env(env_overrides: Mapping[str, str] | None = None) -> dict[s
     return merged
 
 
+def _open_dir_fd_no_follow(directory: Path) -> int:
+    """Open directory step-by-step from '/' using O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC."""
+    abs_dir = directory.absolute()
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open("/", flags)
+    try:
+        for part in abs_dir.parts[1:]:
+            next_fd = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
 def _x86sim_data_dir(env_overrides: Mapping[str, str] | None = None) -> Path:
     """Resolve x86sim data dir using the merged child env and AppRun precedence rules."""
     merged = _merged_x86sim_env(env_overrides)
@@ -2301,7 +3108,7 @@ def _x86sim_data_dir(env_overrides: Mapping[str, str] | None = None) -> Path:
         return _validate_path(env_home, "HOME") / ".local" / "share" / "x86sim"
     try:
         return xdg_data_home() / "x86sim"
-    except (RuntimeError, OSError) as exc:
+    except (RuntimeError, ValueError, OSError) as exc:
         raise HostCheckError(f"Failed to resolve x86sim data directory: {exc}") from exc
 
 
@@ -2319,7 +3126,7 @@ def _x86sim_devicemodels_dir(env_overrides: Mapping[str, str] | None = None) -> 
         return _validate_path(env_home, "HOME") / ".local" / "share" / "x86sim" / "devicemodels"
     try:
         return xdg_data_home() / "x86sim" / "devicemodels"
-    except (RuntimeError, OSError) as exc:
+    except (RuntimeError, ValueError, OSError) as exc:
         raise HostCheckError(f"Failed to resolve x86sim devicemodels directory: {exc}") from exc
 
 
@@ -2623,9 +3430,17 @@ class NativeSimulatorClient:
             timeout=timeout,
             env_overrides=self._env_overrides,
         )
-        if platform_filter is None or platform_filter.strip().lower() == "all":
+        if platform_filter is None:
             return models
+        if not isinstance(platform_filter, str):
+            raise HostCheckError(f"Invalid platform filter {platform_filter!r}; expected a string")
         wanted = platform_filter.strip().lower()
+        if not wanted or wanted == "all":
+            return models
+        if wanted in {"ipados", "ipad"}:
+            return [m for m in models if m.identifier.lower().startswith("ipad")]
+        if wanted == "iphone":
+            return [m for m in models if m.identifier.lower().startswith("iphone")]
         aliases = {"xros": "visionos"}
         wanted = aliases.get(wanted, wanted)
         return [m for m in models if m.platform.lower() == wanted]
@@ -2648,18 +3463,61 @@ class NativeSimulatorClient:
         )
         return parse_x86sim_runtimes_json(proc.stdout)
 
+    def runtime_url(
+        self,
+        build: str,
+        *,
+        timeout: float = 60.0,
+    ) -> str:
+        """Resolve Apple's direct CDN download URL for a simulator runtime build."""
+        clean_build = _validate_build_id(build)
+        proc = self._run(["runtime", "url", clean_build], timeout=timeout)
+        url = next(
+            (
+                line.strip()
+                for line in proc.stdout.splitlines()
+                if line.strip().startswith(("https://", "http://"))
+            ),
+            "",
+        )
+        if not url:
+            raise IphoneBridgeError(
+                f"x86sim did not return a download URL for runtime build {clean_build!r}"
+            )
+        return url
+
     def fetch_runtime(
         self,
         build: str,
         *,
-        min_free_gb: float = DEFAULT_X86SIM_MIN_RUNTIME_FREE_GB,
+        min_free_gb: float | None = None,
+        platform_hint: str | None = None,
         timeout: float = DEFAULT_X86SIM_FETCH_TIMEOUT,
     ) -> Path:
         clean_build = _validate_build_id(build)
         clean_timeout = _validate_timeout(timeout)
-        clean_min_gb = _validate_timeout(
-            min_free_gb, label="min_free_gb", max_value=_MAX_MIN_FREE_GB
-        )
+        if min_free_gb is not None:
+            clean_min_gb = _validate_timeout(
+                min_free_gb, label="min_free_gb", max_value=_MAX_MIN_FREE_GB
+            )
+        else:
+            inferred_platform = platform_hint
+            catalog_size_gb: float | None = None
+            try:
+                catalog = self.list_runtimes("all", timeout=min(clean_timeout, 30.0))
+                matched = next((rt for rt in catalog if rt.build == clean_build), None)
+                if matched is not None:
+                    inferred_platform = inferred_platform or matched.platform
+                    catalog_size_gb = matched.size_gb
+            except (HostCheckError, SubprocessError, IphoneBridgeError):
+                pass
+            clean_min_gb = estimate_runtime_min_free_gb(
+                clean_build,
+                platform_name=inferred_platform,
+                size_gb=catalog_size_gb,
+                conservative=(catalog_size_gb is None),
+            )
+
         data_dir = _x86sim_data_dir(self._env_overrides)
         probe_dir = _nearest_existing_ancestor(data_dir)
         try:
@@ -2674,7 +3532,10 @@ class NativeSimulatorClient:
                 path=data_dir,
                 required_bytes=required_bytes,
                 available_bytes=usage.free,
-                hint="Free space in XDG_DATA_HOME/x86sim or remove an unused runtime first.",
+                hint=(
+                    "Free space in XDG_DATA_HOME/x86sim or remove an unused runtime with "
+                    "'simbox native runtime delete <BUILD> --all --yes'."
+                ),
             )
         try:
             data_dir.mkdir(parents=True, exist_ok=True)
@@ -2693,6 +3554,160 @@ class NativeSimulatorClient:
                 return candidate
         return data_dir / "runtimes"
 
+    def delete_runtime(
+        self,
+        build: str,
+        *,
+        delete_all: bool = False,
+        stop: bool = False,
+        yes: bool = False,
+        dry_run: bool = False,
+        timeout: float = 300.0,
+    ) -> X86SimRuntimeDeleteResult:
+        """Delete an installed Apple simulator runtime (and optionally its AOT/JIT caches)."""
+        clean_build = _validate_build_id(build)
+        if dry_run and yes:
+            raise IphoneBridgeError(
+                "Cannot combine --dry-run with --yes",
+                hint="Use either --dry-run to preview or --yes to delete.",
+            )
+        if not dry_run and not yes:
+            raise IphoneBridgeError(
+                f"Refusing non-interactive deletion of runtime {clean_build!r} without --yes",
+                hint=(
+                    f"Preview with 'simbox native runtime delete {clean_build} --dry-run' or "
+                    f"confirm with '--yes'."
+                ),
+            )
+        args = ["runtime", "delete", clean_build]
+        if delete_all:
+            args.append("--all")
+        if stop:
+            args.append("--stop")
+        if dry_run:
+            args.append("--dry-run")
+        elif yes:
+            args.append("--yes")
+        args.append("--json")
+        proc = self._run(
+            args,
+            timeout=timeout,
+            allowed_returncodes=frozenset({0, 1}),
+        )
+        if proc.returncode == 0:
+            return parse_x86sim_runtime_delete_json(
+                proc.stdout,
+                build_fallback=clean_build,
+                dry_run=dry_run,
+            )
+        # Exit code 1 is structured only when x86sim emits valid schema-1 JSON with a blocker.
+        if proc.stdout.strip():
+            try:
+                parsed = parse_x86sim_runtime_delete_json(
+                    proc.stdout,
+                    build_fallback=clean_build,
+                    dry_run=dry_run,
+                )
+            except HostCheckError:
+                parsed = None
+            if parsed is not None and parsed.blocker:
+                return parsed
+        detail = (proc.stderr or proc.stdout).strip()
+        raise SubprocessError(
+            f"x86sim {' '.join(args)} failed with exit code {proc.returncode}"
+            + (f": {detail[:400]}" if detail else ""),
+            cmd=build_x86sim_argv(self.binary, args),
+            returncode=proc.returncode,
+            stderr=proc.stderr,
+        )
+
+    def duo_readiness(
+        self,
+        *,
+        resolve_url: bool = True,
+        timeout: float = 30.0,
+    ) -> NativeDuoReadiness:
+        """Inspect host readiness for dual-display iPhone Duo (`iPhone19,4` / `24B91016s`)."""
+        dm_dir = _x86sim_devicemodels_dir(self._env_overrides)
+        v68_path = dm_dir / "V68.usdz"
+        v68_present = False
+        try:
+            st = v68_path.stat()
+            v68_present = stat.S_ISREG(st.st_mode) and st.st_size > 0
+        except OSError:
+            v68_present = False
+
+        data_dir = _x86sim_data_dir(self._env_overrides)
+        free_gb: float | None = None
+        try:
+            probe_dir = data_dir if data_dir.exists() else data_dir.parent
+            while not probe_dir.exists() and probe_dir != probe_dir.parent:
+                probe_dir = probe_dir.parent
+            free_gb = shutil.disk_usage(probe_dir).free / (1024**3)
+        except OSError:
+            free_gb = None
+
+        runtime_installed = False
+        runtime_size_gb: float | None = None
+        notes: list[str] = []
+        try:
+            ios_runtimes = self.list_runtimes("ios", timeout=timeout)
+            duo_rt = next((rt for rt in ios_runtimes if rt.build == DUO_RUNTIME_BUILD), None)
+            if duo_rt is not None:
+                runtime_installed = duo_rt.downloaded
+                runtime_size_gb = duo_rt.size_gb
+        except (HostCheckError, SubprocessError, IphoneBridgeError) as exc:
+            notes.append(f"Catalog lookup skipped: {exc}")
+
+        required_peak_gb = estimate_runtime_min_free_gb(
+            DUO_RUNTIME_BUILD,
+            platform_name="ios",
+            size_gb=runtime_size_gb,
+        )
+
+        cdn_url: str | None = None
+        if resolve_url:
+            try:
+                cdn_url = self.runtime_url(DUO_RUNTIME_BUILD, timeout=timeout)
+            except (HostCheckError, SubprocessError, IphoneBridgeError) as exc:
+                notes.append(f"Runtime URL check unavailable: {exc}")
+
+        has_disk_headroom = runtime_installed or (
+            free_gb is not None and free_gb >= required_peak_gb
+        )
+        if not v68_present:
+            notes.append(
+                "3D hinge model V68.usdz not staged yet; run "
+                "'simbox native setup-xcode --xip <Xcode_27.2.xip>' or '--from-vm <vm>'."
+            )
+        if not runtime_installed:
+            if free_gb is not None and free_gb < required_peak_gb:
+                deficit = required_peak_gb - free_gb
+                notes.append(
+                    f"Runtime {DUO_RUNTIME_BUILD} (~8.3 GB download, ~26 GB unpacked) needs "
+                    f">= {required_peak_gb:.1f} GiB peak free space ({free_gb:.1f} GiB free; "
+                    f"free ~{deficit:.1f} GiB before running "
+                    f"'simbox native runtime fetch {DUO_RUNTIME_BUILD}')."
+                )
+            else:
+                notes.append(
+                    f"Fetch the iPhone Duo runtime with "
+                    f"'simbox native runtime fetch {DUO_RUNTIME_BUILD}'."
+                )
+
+        return NativeDuoReadiness(
+            v68_usdz_present=v68_present,
+            v68_usdz_path=v68_path,
+            runtime_build=DUO_RUNTIME_BUILD,
+            runtime_installed=runtime_installed,
+            runtime_url=cdn_url,
+            free_disk_gb=free_gb,
+            required_peak_gb=required_peak_gb,
+            has_disk_headroom=has_disk_headroom,
+            ready_to_create=runtime_installed,
+            notes=tuple(notes),
+        )
+
     def list_devices(self, *, timeout: float = DEFAULT_X86SIM_TIMEOUT) -> list[X86SimDevice]:
         proc = self._run(["device", "list", "--json"], timeout=timeout)
         return parse_x86sim_devices_json(proc.stdout)
@@ -2703,10 +3718,21 @@ class NativeSimulatorClient:
         model: str,
         *,
         gpu: str | None = None,
+        strict_preset: bool = False,
         timeout: float = 60.0,
     ) -> dict[str, Any]:
         clean_name = _validate_device_name(name)
-        clean_model = _validate_model_name(model)
+        if strict_preset:
+            matched_preset = resolve_native_device_preset(model)
+            if matched_preset is None:
+                valid = ", ".join(p.alias for p in NATIVE_DEVICE_PRESETS)
+                raise IphoneBridgeError(
+                    f"Unknown native simulator preset {model!r}",
+                    hint=(f"Use one of: {valid} (or pass --model for any raw x86sim model name)."),
+                )
+            clean_model = matched_preset.model
+        else:
+            clean_model, matched_preset = resolve_model_or_preset(model)
         clean_gpu = _validate_gpu_selector(gpu) if gpu is not None else None
         proc = self._run(
             ["device", "create", "--model", clean_model, clean_name],
@@ -2715,12 +3741,17 @@ class NativeSimulatorClient:
         gpu_report: X86SimGpuReport | None = None
         if clean_gpu is not None:
             gpu_report = self.set_gpu(clean_name, clean_gpu, timeout=DEFAULT_X86SIM_TIMEOUT)
-        return {
+        out: dict[str, Any] = {
             "name": clean_name,
             "model": clean_model,
             "path": proc.stdout.strip(),
             "gpu": gpu_report.to_dict() if gpu_report is not None else None,
         }
+        if matched_preset is not None:
+            out["preset"] = matched_preset.alias
+            out["platform"] = matched_preset.platform
+            out["recommended_runtime"] = matched_preset.recommended_runtime
+        return out
 
     def delete_device(
         self,
@@ -3036,6 +4067,11 @@ class NativeSimulatorClient:
         clean_ms = _validate_non_neg_int(ms, label="ms", max_value=10_000)
 
         if posture is not None:
+            if not isinstance(posture, str):
+                valid = ", ".join(sorted(_POSTURE_TO_DEGREES))
+                raise IphoneBridgeError(
+                    f"Unsupported foldable posture {posture!r}; expected one of: {valid}"
+                )
             key = posture.strip().lower()
             if key not in _POSTURE_TO_DEGREES:
                 valid = ", ".join(sorted(_POSTURE_TO_DEGREES))
@@ -3069,6 +4105,1085 @@ class NativeSimulatorClient:
             "ms": clean_ms,
             "output": proc.stdout.strip(),
         }
+
+    def screenshot_dual(
+        self,
+        name: str,
+        out_path: Path | str,
+        *,
+        settle_seconds: float = 2.5,
+        ms: int = 600,
+        scale: int | None = None,
+        wake_inner: bool = True,
+        timeout: float = 30.0,
+    ) -> dict[str, Any]:
+        """Capture both folded (cover) and unfolded (inner) screenshots atomically on iPhone Duo."""
+        clean_name = _validate_device_name(name)
+        clean_settle = _validate_finite_float(
+            settle_seconds, label="settle_seconds", minimum=0.0, maximum=30.0
+        )
+        clean_ms = _validate_non_neg_int(ms, label="ms", max_value=10_000)
+        clean_timeout = _validate_timeout(timeout)
+        if scale is not None:
+            clean_scale = _validate_non_neg_int(scale, label="scale", max_value=8)
+            if clean_scale < 1:
+                raise IphoneBridgeError("Screenshot --scale must be between 1 and 8")
+        else:
+            clean_scale = None
+
+        base = _validate_path(out_path, "screenshot output")
+        suffix = base.suffix or ".png"
+        stem = base.stem if base.suffix else base.name
+        if not stem or stem in {".", ".."}:
+            raise IphoneBridgeError(f"Invalid dual screenshot base path: {out_path!r}")
+
+        folded_name = f"{stem}-folded{suffix}"
+        unfolded_name = f"{stem}-unfolded{suffix}"
+        for dest_name in (folded_name, unfolded_name):
+            try:
+                encoded_name = os.fsencode(dest_name)
+            except (UnicodeEncodeError, ValueError) as exc:
+                raise IphoneBridgeError(
+                    f"Invalid dual screenshot filename {dest_name!r}: {exc}"
+                ) from exc
+            if (
+                not dest_name
+                or dest_name in {".", ".."}
+                or "/" in dest_name
+                or len(encoded_name) > 255
+            ):
+                raise IphoneBridgeError(f"Invalid dual screenshot filename: {dest_name!r}")
+
+        dir_fd = -1
+        try:
+            base.parent.mkdir(parents=True, exist_ok=True)
+            resolved_parent = base.parent.resolve(strict=True)
+            dir_fd = _open_dir_fd_no_follow(resolved_parent)
+            private_capture_dir = Path(tempfile.mkdtemp(prefix="simbox-dual-cap-"))
+        except OSError as exc:
+            if dir_fd != -1:
+                with contextlib.suppress(OSError):
+                    os.close(dir_fd)
+            raise IphoneBridgeError(f"Failed to prepare screenshot directory: {exc}") from exc
+
+        tmp_folded = f".simbox-dual-{secrets.token_hex(6)}.png"
+        tmp_unfolded = f".simbox-dual-{secrets.token_hex(6)}.png"
+        staged_names: list[str] = []
+        created_backups: list[str] = []
+        preserved_backups: set[str] = set()
+        commit_log: list[tuple[str, str | None, tuple[int, int] | None, tuple[int, int]]] = []
+        all_published = False
+
+        def _capture_stage(
+            posture: str, tmp_name: str, *, wake: bool = False
+        ) -> tuple[int, int, int, int, int]:
+            self.fold(clean_name, posture=posture, ms=clean_ms, timeout=clean_timeout)
+            if clean_settle > 0.0:
+                time.sleep(clean_settle)
+            if wake:
+                with contextlib.suppress(SubprocessError):
+                    self.button(clean_name, "home", timeout=clean_timeout)
+                if clean_settle > 0.0:
+                    time.sleep(min(1.5, clean_settle))
+            capture_path = private_capture_dir / tmp_name
+            args = ["--phone", clean_name, "screenshot", str(capture_path)]
+            if clean_scale is not None:
+                args.extend(["--scale", str(clean_scale)])
+            self._run(args, timeout=clean_timeout)
+            # Copy from private capture dir into a sibling file anchored to dir_fd
+            # so staging, validation, publication, rollback, and cleanup stay bound to dir_fd.
+            read_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0) | os.O_CLOEXEC
+            try:
+                cap_fd = os.open(capture_path, read_flags)
+            except OSError as exc:
+                raise IphoneBridgeError(
+                    f"Captured {posture} screenshot missing or unreadable: {exc}"
+                ) from exc
+            try:
+                cap_st = os.fstat(cap_fd)
+                if not stat.S_ISREG(cap_st.st_mode):
+                    raise IphoneBridgeError(f"Captured {posture} screenshot is not a regular file")
+                staged_names.append(tmp_name)
+                write_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+                stage_fd = os.open(tmp_name, write_flags, 0o600, dir_fd=dir_fd)
+                try:
+                    with os.fdopen(stage_fd, "wb") as stage_f:
+                        stage_fd = -1
+                        while True:
+                            chunk = os.read(cap_fd, 65536)
+                            if not chunk:
+                                break
+                            stage_f.write(chunk)
+                        stage_f.flush()
+                except BaseException:
+                    if stage_fd != -1:
+                        os.close(stage_fd)
+                    raise
+            finally:
+                os.close(cap_fd)
+            is_valid, png_meta, identity = validate_png_file_with_identity(tmp_name, dir_fd=dir_fd)
+            if not is_valid or identity is None:
+                reason = (
+                    png_meta.get("reason") or png_meta.get("error") or "invalid PNG"
+                    if isinstance(png_meta, dict)
+                    else "invalid PNG"
+                )
+                raise IphoneBridgeError(
+                    f"Captured {posture} screenshot failed RFC 2083 PNG validation: {reason}"
+                )
+            return identity
+
+        def _backup_regular_target(
+            dest_name: str,
+        ) -> tuple[str | None, tuple[int, int] | None]:
+            open_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0) | os.O_CLOEXEC
+            try:
+                src_fd = os.open(dest_name, open_flags, dir_fd=dir_fd)
+            except FileNotFoundError:
+                return None, None
+            except OSError as exc:
+                if exc.errno in {errno.ELOOP, errno.EISDIR}:
+                    raise IphoneBridgeError(
+                        f"Refusing to overwrite symlink or directory at screenshot target: "
+                        f"{resolved_parent / dest_name}"
+                    ) from exc
+                raise IphoneBridgeError(
+                    f"Failed to inspect existing screenshot target {dest_name!r}: {exc}"
+                ) from exc
+            try:
+                st = os.fstat(src_fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise IphoneBridgeError(
+                        f"Refusing to overwrite non-regular screenshot target: "
+                        f"{resolved_parent / dest_name}"
+                    )
+                orig_id = (int(st.st_dev), int(st.st_ino))
+                orig_mode = stat.S_IMODE(st.st_mode)
+                bak_name = f".simbox-bak-{secrets.token_hex(6)}.png"
+                dst_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+                dst_fd = os.open(bak_name, dst_flags, orig_mode, dir_fd=dir_fd)
+                try:
+                    with os.fdopen(dst_fd, "wb") as dst_f:
+                        dst_fd = -1
+                        while True:
+                            chunk = os.read(src_fd, 65536)
+                            if not chunk:
+                                break
+                            dst_f.write(chunk)
+                        dst_f.flush()
+                        os.fchmod(dst_f.fileno(), orig_mode)
+                except BaseException:
+                    if dst_fd != -1:
+                        os.close(dst_fd)
+                    with contextlib.suppress(OSError):
+                        os.unlink(bak_name, dir_fd=dir_fd)
+                    raise
+                return bak_name, orig_id
+            finally:
+                os.close(src_fd)
+
+        try:
+            # Upfront check both target slots before mutating device posture.
+            for dest_name in (folded_name, unfolded_name):
+                try:
+                    existing = os.lstat(dest_name, dir_fd=dir_fd)
+                except FileNotFoundError:
+                    existing = None
+                if existing is not None:
+                    if stat.S_ISLNK(existing.st_mode) or stat.S_ISDIR(existing.st_mode):
+                        raise IphoneBridgeError(
+                            f"Refusing to overwrite symlink or directory at screenshot target: "
+                            f"{resolved_parent / dest_name}"
+                        )
+                    if not stat.S_ISREG(existing.st_mode):
+                        raise IphoneBridgeError(
+                            f"Refusing to overwrite non-regular screenshot target: "
+                            f"{resolved_parent / dest_name}"
+                        )
+
+            folded_sig = _capture_stage("folded", tmp_folded, wake=False)
+            unfolded_sig = _capture_stage("unfolded", tmp_unfolded, wake=wake_inner)
+
+            # Back up existing regular targets without moving targets out of place.
+            plan = [
+                (folded_name, tmp_folded, folded_sig),
+                (unfolded_name, tmp_unfolded, unfolded_sig),
+            ]
+            target_backups: list[tuple[str | None, tuple[int, int] | None]] = []
+            for dest_name, _tmp_name, _sig in plan:
+                bak_name, orig_id = _backup_regular_target(dest_name)
+                if bak_name is not None:
+                    created_backups.append(bak_name)
+                target_backups.append((bak_name, orig_id))
+
+            # Commit atomically with pre-rename intent tracking and fail-closed backups.
+            rollback_failures: list[str] = []
+            try:
+                for (dest_name, tmp_name, validated_sig), (bak_name, orig_id) in zip(
+                    plan, target_backups, strict=True
+                ):
+                    st_staged = os.lstat(tmp_name, dir_fd=dir_fd)
+                    staged_sig = (
+                        int(st_staged.st_dev),
+                        int(st_staged.st_ino),
+                        int(st_staged.st_size),
+                        int(st_staged.st_mtime_ns),
+                        int(st_staged.st_ctime_ns),
+                    )
+                    if not stat.S_ISREG(st_staged.st_mode) or staged_sig != validated_sig:
+                        raise IphoneBridgeError(
+                            f"Staged screenshot {tmp_name!r} changed before publication"
+                        )
+                    tmp_id = (int(st_staged.st_dev), int(st_staged.st_ino))
+                    if bak_name is not None:
+                        preserved_backups.add(bak_name)
+                    commit_log.append((dest_name, bak_name, orig_id, tmp_id))
+                    os.replace(tmp_name, dest_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                all_published = True
+                preserved_backups.clear()
+            except BaseException as commit_exc:
+                for dest_name, bak_name, orig_id, tmp_id in reversed(commit_log):
+                    try:
+                        cur_st = os.lstat(dest_name, dir_fd=dir_fd)
+                    except FileNotFoundError:
+                        cur_st = None
+                    except OSError as stat_exc:
+                        if bak_name is not None:
+                            rollback_failures.append(
+                                f"could not inspect {resolved_parent / dest_name} ({stat_exc}); "
+                                f"backup preserved at {resolved_parent / bak_name}"
+                            )
+                        else:
+                            rollback_failures.append(
+                                f"could not inspect newly created "
+                                f"{resolved_parent / dest_name} ({stat_exc})"
+                            )
+                        continue
+
+                    cur_id = (
+                        (int(cur_st.st_dev), int(cur_st.st_ino))
+                        if cur_st is not None and stat.S_ISREG(cur_st.st_mode)
+                        else None
+                    )
+                    if orig_id is not None and cur_id == orig_id:
+                        if bak_name is not None:
+                            preserved_backups.discard(bak_name)
+                        continue
+                    if cur_id == tmp_id:
+                        if bak_name is not None:
+                            try:
+                                os.replace(
+                                    bak_name, dest_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd
+                                )
+                            except OSError as restore_exc:
+                                rollback_failures.append(
+                                    f"failed to restore {resolved_parent / dest_name} "
+                                    f"({restore_exc}); backup preserved at "
+                                    f"{resolved_parent / bak_name}"
+                                )
+                            else:
+                                preserved_backups.discard(bak_name)
+                        else:
+                            try:
+                                os.unlink(dest_name, dir_fd=dir_fd)
+                            except FileNotFoundError:
+                                pass
+                            except OSError as unlink_exc:
+                                rollback_failures.append(
+                                    f"failed to remove newly created "
+                                    f"{resolved_parent / dest_name} ({unlink_exc})"
+                                )
+                    elif bak_name is not None:
+                        rollback_failures.append(
+                            f"destination {resolved_parent / dest_name} in unexpected state; "
+                            f"backup preserved at {resolved_parent / bak_name}"
+                        )
+                if rollback_failures:
+                    detail = "; ".join(rollback_failures)
+                    logger.error("Dual screenshot rollback incomplete: %s", detail)
+                    if isinstance(commit_exc, Exception):
+                        raise IphoneBridgeError(
+                            f"Failed to save dual screenshots ({commit_exc}); {detail}"
+                        ) from commit_exc
+                raise
+
+            with contextlib.suppress(OSError):
+                os.fsync(dir_fd)
+
+            return {
+                "device": clean_name,
+                "captures": [
+                    {
+                        "posture": "folded",
+                        "angle": 0.0,
+                        "path": str(resolved_parent / folded_name),
+                    },
+                    {
+                        "posture": "unfolded",
+                        "angle": 180.0,
+                        "path": str(resolved_parent / unfolded_name),
+                    },
+                ],
+            }
+        except OSError as exc:
+            if exc.errno == errno.EISDIR:
+                raise IphoneBridgeError(
+                    f"Screenshot destination is a directory under {resolved_parent}"
+                ) from exc
+            raise IphoneBridgeError(f"Failed to save dual screenshots: {exc}") from exc
+        finally:
+            if not all_published:
+                for tmp_name in staged_names:
+                    with contextlib.suppress(OSError):
+                        os.unlink(tmp_name, dir_fd=dir_fd)
+            for bak_name in created_backups:
+                if bak_name in preserved_backups:
+                    continue
+                with contextlib.suppress(OSError):
+                    os.unlink(bak_name, dir_fd=dir_fd)
+            with contextlib.suppress(OSError):
+                os.close(dir_fd)
+            shutil.rmtree(private_capture_dir, ignore_errors=True)
+
+    def pointer(
+        self,
+        name: str,
+        action: str,
+        *,
+        dx: float | None = None,
+        dy: float | None = None,
+        nx: float | None = None,
+        ny: float | None = None,
+        timeout: float = DEFAULT_X86SIM_TIMEOUT,
+    ) -> dict[str, Any]:
+        """Drive iPadOS / visionOS pointer (`move`, `at`, `click`, `scroll`, `remove`)."""
+        clean_name = _validate_device_name(name)
+        act = action.strip().lower() if isinstance(action, str) else ""
+        if act not in VALID_POINTER_ACTIONS:
+            valid = ", ".join(sorted(VALID_POINTER_ACTIONS))
+            raise IphoneBridgeError(f"Invalid pointer action {action!r}; expected one of: {valid}")
+
+        args = ["--phone", clean_name, "pointer"]
+        payload: dict[str, Any] = {"device": clean_name, "action": act}
+        if act in {"move", "scroll"}:
+            if nx is not None or ny is not None:
+                raise IphoneBridgeError(f"pointer {act!r} does not accept --nx/--ny coordinates")
+            if dx is None or dy is None:
+                raise IphoneBridgeError(f"pointer {act!r} requires both dx and dy")
+            clean_dx = _validate_finite_float(dx, label="dx", minimum=-10_000.0, maximum=10_000.0)
+            clean_dy = _validate_finite_float(dy, label="dy", minimum=-10_000.0, maximum=10_000.0)
+            args.extend([act, f"{clean_dx:g}", f"{clean_dy:g}"])
+            payload["dx"] = clean_dx
+            payload["dy"] = clean_dy
+        elif act == "at":
+            if dx is not None or dy is not None:
+                raise IphoneBridgeError("pointer 'at' does not accept --dx/--dy deltas")
+            if nx is None or ny is None:
+                raise IphoneBridgeError("pointer 'at' requires normalized nx and ny in 0..1")
+            clean_nx = _validate_finite_float(nx, label="nx", minimum=0.0, maximum=1.0)
+            clean_ny = _validate_finite_float(ny, label="ny", minimum=0.0, maximum=1.0)
+            args.extend(["at", f"{clean_nx:g}", f"{clean_ny:g}"])
+            payload["nx"] = clean_nx
+            payload["ny"] = clean_ny
+        else:
+            if any(v is not None for v in (dx, dy, nx, ny)):
+                raise IphoneBridgeError(
+                    f"pointer {act!r} does not accept --dx/--dy/--nx/--ny coordinates"
+                )
+            if act in {"down", "up"}:
+                args.extend(["button", act])
+            else:
+                args.append(act)
+
+        proc = self._run(args, timeout=timeout)
+        payload["output"] = proc.stdout.strip()
+        return payload
+
+    def trackpad(
+        self,
+        name: str,
+        enabled: bool,
+        *,
+        timeout: float = DEFAULT_X86SIM_TIMEOUT,
+    ) -> dict[str, Any]:
+        """Enable or disable simulated iPadOS trackpad (`x86sim trackpad on|off`)."""
+        clean_name = _validate_device_name(name)
+        if not isinstance(enabled, bool):
+            raise IphoneBridgeError(f"enabled must be a bool, got {type(enabled).__name__}")
+        state = "on" if enabled else "off"
+        proc = self._run(["--phone", clean_name, "trackpad", state], timeout=timeout)
+        return {
+            "device": clean_name,
+            "trackpad": state,
+            "output": proc.stdout.strip(),
+        }
+
+    def rotate(
+        self,
+        name: str,
+        direction: str,
+        *,
+        timeout: float = DEFAULT_X86SIM_TIMEOUT,
+    ) -> dict[str, Any]:
+        """Rotate an iOS/iPadOS simulator left or right (`x86sim rotate left|right`)."""
+        clean_name = _validate_device_name(name)
+        clean_dir = direction.strip().lower() if isinstance(direction, str) else ""
+        if clean_dir not in VALID_ROTATE_DIRECTIONS:
+            valid = ", ".join(sorted(VALID_ROTATE_DIRECTIONS))
+            raise IphoneBridgeError(
+                f"Invalid rotate direction {direction!r}; expected one of: {valid}"
+            )
+        proc = self._run(["--phone", clean_name, "rotate", clean_dir], timeout=timeout)
+        return {
+            "device": clean_name,
+            "direction": clean_dir,
+            "output": proc.stdout.strip(),
+        }
+
+    def orientation(
+        self,
+        name: str,
+        value: str | None = None,
+        *,
+        timeout: float = DEFAULT_X86SIM_TIMEOUT,
+    ) -> dict[str, Any]:
+        """Query or set device orientation (`portrait`, `landscapeLeft`, `landscapeRight`, ...)."""
+        clean_name = _validate_device_name(name)
+        args = ["--phone", clean_name, "orientation"]
+        if value is not None:
+            if not isinstance(value, str) or value.strip() not in VALID_ORIENTATIONS:
+                valid = ", ".join(sorted(VALID_ORIENTATIONS))
+                raise IphoneBridgeError(f"Invalid orientation {value!r}; expected one of: {valid}")
+            args.append(value.strip())
+        proc = self._run(args, timeout=timeout)
+        out_str = proc.stdout.strip()
+        return {
+            "device": clean_name,
+            "orientation": value.strip() if value is not None else out_str,
+            "output": out_str,
+        }
+
+    def pair_devices(
+        self,
+        watch: str,
+        phone: str,
+        *,
+        timeout: float = DEFAULT_X86SIM_TIMEOUT,
+    ) -> dict[str, Any]:
+        """Pair an Apple Watch simulator with an iPhone simulator (`x86sim pair WATCH PHONE`)."""
+        clean_watch = _validate_device_name(watch)
+        clean_phone = _validate_device_name(phone)
+        proc = self._run(["pair", clean_watch, clean_phone], timeout=timeout)
+        lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+        pair_id = lines[-1] if lines else ""
+        return {
+            "watch": clean_watch,
+            "phone": clean_phone,
+            "pair_id": pair_id,
+            "output": proc.stdout.strip(),
+        }
+
+    def unpair_devices(
+        self,
+        pair_id: str,
+        *,
+        timeout: float = DEFAULT_X86SIM_TIMEOUT,
+    ) -> dict[str, Any]:
+        """Remove a watch-phone pair (`x86sim unpair PAIR`)."""
+        clean_pair = _validate_pair_id(pair_id)
+        proc = self._run(["unpair", clean_pair], timeout=timeout)
+        return {"pair_id": clean_pair, "unpaired": True, "output": proc.stdout.strip()}
+
+    def activate_pair(
+        self,
+        pair_id: str,
+        *,
+        timeout: float = DEFAULT_X86SIM_TIMEOUT,
+    ) -> dict[str, Any]:
+        """Set a watch-phone pair as active (`x86sim pair_activate PAIR`)."""
+        clean_pair = _validate_pair_id(pair_id)
+        proc = self._run(["pair_activate", clean_pair], timeout=timeout)
+        return {"pair_id": clean_pair, "active": True, "output": proc.stdout.strip()}
+
+    def set_pair_together(
+        self,
+        pair_id: str,
+        together: bool,
+        *,
+        timeout: float = DEFAULT_X86SIM_TIMEOUT,
+    ) -> dict[str, Any]:
+        """Configure whether a watch and its paired iPhone start/stop together."""
+        clean_pair = _validate_pair_id(pair_id)
+        if not isinstance(together, bool):
+            raise IphoneBridgeError(f"together must be a bool, got {type(together).__name__}")
+        mode = "on" if together else "off"
+        proc = self._run(["pair_set", clean_pair, "--together", mode], timeout=timeout)
+        return {
+            "pair_id": clean_pair,
+            "together": together,
+            "output": proc.stdout.strip(),
+        }
+
+    def list_pairs(self, *, timeout: float = DEFAULT_X86SIM_TIMEOUT) -> list[X86SimPair]:
+        """List configured watch-to-iPhone pairs (`x86sim list pairs --json`)."""
+        proc = self._run(["list", "pairs", "--json"], timeout=timeout)
+        return parse_x86sim_pairs_json(proc.stdout)
+
+    def crown(
+        self,
+        name: str,
+        delta: float,
+        *,
+        steps: int | None = None,
+        timeout: float = DEFAULT_X86SIM_TIMEOUT,
+    ) -> dict[str, Any]:
+        """Turn the Digital Crown on Apple Watch or Apple Vision Pro."""
+        clean_name = _validate_device_name(name)
+        clean_delta = _validate_finite_float(delta, label="delta", minimum=-1000.0, maximum=1000.0)
+        args = ["--phone", clean_name, "crown", f"{clean_delta:g}"]
+        clean_steps: int | None = None
+        if steps is not None:
+            clean_steps = _validate_int_range(steps, label="steps", minimum=1, maximum=1000)
+            args.append(str(clean_steps))
+        proc = self._run(args, timeout=timeout)
+        return {
+            "device": clean_name,
+            "delta": clean_delta,
+            "steps": clean_steps,
+            "output": proc.stdout.strip(),
+        }
+
+    def gesture(
+        self,
+        name: str,
+        gesture_name: str,
+        *,
+        timeout: float = DEFAULT_X86SIM_TIMEOUT,
+    ) -> dict[str, Any]:
+        """Trigger an Apple Watch hand gesture (`doubletap` or `wristflick`)."""
+        clean_name = _validate_device_name(name)
+        clean_gesture = gesture_name.strip().lower() if isinstance(gesture_name, str) else ""
+        if clean_gesture not in VALID_GESTURES:
+            valid = ", ".join(sorted(VALID_GESTURES))
+            raise IphoneBridgeError(
+                f"Invalid watch gesture {gesture_name!r}; expected one of: {valid}"
+            )
+        proc = self._run(["--phone", clean_name, "gesture", clean_gesture], timeout=timeout)
+        return {
+            "device": clean_name,
+            "gesture": clean_gesture,
+            "output": proc.stdout.strip(),
+        }
+
+    def button(
+        self,
+        name: str,
+        button_name: str,
+        *,
+        ms: int | None = None,
+        timeout: float = DEFAULT_X86SIM_TIMEOUT,
+    ) -> dict[str, Any]:
+        """Press a hardware or Siri Remote button (`select`, `menu`, `tv`, `playpause`, ...)."""
+        clean_name = _validate_device_name(name)
+        clean_btn = button_name.strip().lower() if isinstance(button_name, str) else ""
+        if clean_btn not in VALID_BUTTONS:
+            valid = ", ".join(sorted(VALID_BUTTONS))
+            raise IphoneBridgeError(
+                f"Invalid hardware button {button_name!r}; expected one of: {valid}"
+            )
+        args = ["--phone", clean_name, "button", clean_btn]
+        clean_ms: int | None = None
+        if ms is not None:
+            clean_ms = _validate_int_range(ms, label="ms", minimum=1, maximum=10_000)
+            args.append(str(clean_ms))
+        proc = self._run(args, timeout=timeout)
+        return {
+            "device": clean_name,
+            "button": clean_btn,
+            "ms": clean_ms,
+            "output": proc.stdout.strip(),
+        }
+
+    def snapshot(
+        self,
+        name: str,
+        *,
+        diff: bool = False,
+        all_elements: bool = False,
+        as_json: bool = True,
+        compact: bool = False,
+        ocr: bool = False,
+        timeout: float = DEFAULT_X86SIM_TIMEOUT,
+    ) -> dict[str, Any]:
+        """Capture fast (10-35 ms) accessibility snapshot of the front screen."""
+        clean_name = _validate_device_name(name)
+        if compact and not as_json:
+            raise IphoneBridgeError(
+                "Cannot combine --compact with --text",
+                hint="--compact emits compact JSON; omit --text or omit --compact.",
+            )
+        args = ["--phone", clean_name, "snapshot"]
+        if diff:
+            args.append("--diff")
+        if all_elements:
+            args.append("--all")
+        if compact:
+            args.append("--compact")
+        elif as_json:
+            args.append("--json")
+        if ocr:
+            args.append("--ocr")
+        t0 = time.monotonic()
+        proc = self._run(args, timeout=timeout)
+        elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
+        raw = proc.stdout.strip()
+        if as_json or compact:
+            try:
+                parsed = json.loads(raw)
+                return {
+                    "device": clean_name,
+                    "elapsed_ms": elapsed_ms,
+                    "snapshot": parsed,
+                }
+            except (json.JSONDecodeError, ValueError):
+                pass
+        return {
+            "device": clean_name,
+            "elapsed_ms": elapsed_ms,
+            "text": raw,
+        }
+
+    def tap(
+        self,
+        name: str,
+        target: str | None = None,
+        *,
+        x: int | None = None,
+        y: int | None = None,
+        long_press_ms: int | None = None,
+        timeout: float = DEFAULT_X86SIM_TIMEOUT,
+    ) -> dict[str, Any]:
+        """Tap an accessibility element target or device pixel coordinates (x, y)."""
+        clean_name = _validate_device_name(name)
+        has_target = target is not None
+        has_xy = x is not None or y is not None
+        if has_target == has_xy:
+            raise IphoneBridgeError(
+                "Specify either an accessibility target OR pixel coordinates (x and y)",
+                hint="Examples: tap(dev, '@e3') or tap(dev, x=200, y=400).",
+            )
+        if has_xy:
+            if x is None or y is None:
+                raise IphoneBridgeError("Coordinate tap requires both x and y")
+            if long_press_ms is not None:
+                raise IphoneBridgeError(
+                    "--long-press-ms requires an accessibility target, not raw pixel coordinates"
+                )
+            clean_x = _validate_int_range(x, label="x", minimum=0, maximum=16_384)
+            clean_y = _validate_int_range(y, label="y", minimum=0, maximum=16_384)
+            proc = self._run(
+                ["--phone", clean_name, "tap", str(clean_x), str(clean_y)],
+                timeout=timeout,
+            )
+            return {
+                "device": clean_name,
+                "x": clean_x,
+                "y": clean_y,
+                "output": proc.stdout.strip(),
+            }
+
+        assert target is not None
+        clean_target = _validate_target_selector(target)
+        if long_press_ms is not None:
+            clean_ms = _validate_int_range(
+                long_press_ms, label="long_press_ms", minimum=50, maximum=10_000
+            )
+            args = [
+                "--phone",
+                clean_name,
+                "long-press",
+                clean_target,
+                "--ms",
+                str(clean_ms),
+            ]
+        else:
+            clean_ms = None
+            args = ["--phone", clean_name, "tap", clean_target]
+        proc = self._run(args, timeout=timeout)
+        return {
+            "device": clean_name,
+            "target": clean_target,
+            "long_press_ms": clean_ms,
+            "output": proc.stdout.strip(),
+        }
+
+    def type_text(
+        self,
+        name: str,
+        text: str,
+        *,
+        into: str | None = None,
+        clear: bool = False,
+        submit: bool = False,
+        keys: bool = False,
+        timeout: float = DEFAULT_X86SIM_TIMEOUT,
+    ) -> dict[str, Any]:
+        """Type text into the focused field or an accessibility target (`--into`)."""
+        clean_name = _validate_device_name(name)
+        clean_text = _validate_input_text(text)
+        args = ["--phone", clean_name, "type", clean_text]
+        clean_into: str | None = None
+        if into is not None:
+            clean_into = _validate_target_selector(into, label="into target")
+            args.extend(["--into", clean_into])
+        if clear:
+            args.append("--clear")
+        if submit:
+            args.append("--submit")
+        if keys:
+            args.append("--keys")
+        try:
+            proc = self._run(args, timeout=timeout)
+        except SubprocessError as exc:
+            redacted_args = ["--phone", clean_name, "type", "<redacted>", *args[4:]]
+            raise SubprocessError(
+                f"x86sim type command failed for device {clean_name!r} "
+                f"(exit code {exc.returncode}); typed text redacted",
+                cmd=build_x86sim_argv(self.binary, redacted_args),
+                returncode=exc.returncode,
+                stderr="",
+            ) from None
+        return {
+            "device": clean_name,
+            "into": clean_into,
+            "length": len(clean_text),
+            "output": proc.stdout.strip(),
+        }
+
+    def swipe(
+        self,
+        name: str,
+        *,
+        direction: str | None = None,
+        x1: int | None = None,
+        y1: int | None = None,
+        x2: int | None = None,
+        y2: int | None = None,
+        ms: int | None = None,
+        timeout: float = DEFAULT_X86SIM_TIMEOUT,
+    ) -> dict[str, Any]:
+        """Perform a directional swipe (`up|down|left|right|home|back`) or coordinate swipe."""
+        clean_name = _validate_device_name(name)
+        coords = (x1, y1, x2, y2)
+        has_dir = direction is not None
+        has_any_coord = any(c is not None for c in coords)
+        if has_dir == has_any_coord:
+            raise IphoneBridgeError(
+                "Specify either direction (up/down/left/right/home/back) OR x1, y1, x2, y2"
+            )
+        if has_dir:
+            if not isinstance(direction, str):
+                raise IphoneBridgeError(f"Invalid swipe direction {direction!r}")
+            if ms is not None:
+                raise IphoneBridgeError(
+                    "--ms is only supported for coordinate swipes, not directional swipes"
+                )
+            clean_dir = direction.strip().lower()
+            if clean_dir not in VALID_SWIPE_DIRECTIONS:
+                valid = ", ".join(sorted(VALID_SWIPE_DIRECTIONS))
+                raise IphoneBridgeError(
+                    f"Invalid swipe direction {direction!r}; expected one of: {valid}"
+                )
+            proc = self._run(["--phone", clean_name, "swipe", clean_dir], timeout=timeout)
+            return {
+                "device": clean_name,
+                "direction": clean_dir,
+                "output": proc.stdout.strip(),
+            }
+
+        if any(c is None for c in coords):
+            raise IphoneBridgeError("Coordinate swipe requires all four of x1, y1, x2, y2")
+        assert x1 is not None and y1 is not None and x2 is not None and y2 is not None
+        cx1 = _validate_int_range(x1, label="x1", minimum=0, maximum=16_384)
+        cy1 = _validate_int_range(y1, label="y1", minimum=0, maximum=16_384)
+        cx2 = _validate_int_range(x2, label="x2", minimum=0, maximum=16_384)
+        cy2 = _validate_int_range(y2, label="y2", minimum=0, maximum=16_384)
+        args = ["--phone", clean_name, "swipe", str(cx1), str(cy1), str(cx2), str(cy2)]
+        clean_ms: int | None = None
+        if ms is not None:
+            clean_ms = _validate_int_range(ms, label="ms", minimum=1, maximum=10_000)
+            args.append(str(clean_ms))
+        proc = self._run(args, timeout=timeout)
+        return {
+            "device": clean_name,
+            "coords": [cx1, cy1, cx2, cy2],
+            "ms": clean_ms,
+            "output": proc.stdout.strip(),
+        }
+
+    def biometric(
+        self,
+        name: str,
+        action: str,
+        *,
+        kind: str | None = None,
+        timeout: float = DEFAULT_X86SIM_TIMEOUT,
+    ) -> dict[str, Any]:
+        """Simulate Face ID, Touch ID, or Optic ID enrollment / match / non-match."""
+        clean_name = _validate_device_name(name)
+        clean_action = action.strip().lower() if isinstance(action, str) else ""
+        if clean_action not in VALID_BIOMETRIC_ACTIONS:
+            valid = ", ".join(sorted(VALID_BIOMETRIC_ACTIONS))
+            raise IphoneBridgeError(
+                f"Invalid biometric action {action!r}; expected one of: {valid}"
+            )
+        args = ["--phone", clean_name, "biometric", clean_action]
+        clean_kind: str | None = None
+        if kind is not None:
+            if not isinstance(kind, str):
+                raise IphoneBridgeError(f"Invalid biometric kind {kind!r}")
+            clean_kind = kind.strip().lower()
+            if clean_kind not in VALID_BIOMETRIC_KINDS:
+                valid_k = ", ".join(sorted(VALID_BIOMETRIC_KINDS))
+                raise IphoneBridgeError(
+                    f"Invalid biometric kind {kind!r}; expected one of: {valid_k}"
+                )
+            args.append(clean_kind)
+        proc = self._run(args, timeout=timeout)
+        return {
+            "device": clean_name,
+            "action": clean_action,
+            "kind": clean_kind,
+            "output": proc.stdout.strip(),
+        }
+
+    def fidelity(
+        self,
+        name: str,
+        mode: str | None = None,
+        *,
+        timeout: float = DEFAULT_X86SIM_TIMEOUT,
+    ) -> dict[str, Any]:
+        """Query or set device fidelity (`fast` for 2x + reduced effects, `high` for native)."""
+        clean_name = _validate_device_name(name)
+        args = ["--phone", clean_name, "fidelity"]
+        clean_mode: str | None = None
+        if mode is not None:
+            if not isinstance(mode, str):
+                raise IphoneBridgeError(f"Invalid fidelity mode {mode!r}")
+            clean_mode = mode.strip().lower()
+            if clean_mode not in VALID_FIDELITY_MODES:
+                valid = ", ".join(sorted(VALID_FIDELITY_MODES))
+                raise IphoneBridgeError(f"Invalid fidelity mode {mode!r}; expected one of: {valid}")
+            args.append(clean_mode)
+        proc = self._run(args, timeout=timeout)
+        out_str = proc.stdout.strip()
+        return {
+            "device": clean_name,
+            "mode": clean_mode or out_str,
+            "output": out_str,
+        }
+
+    def open_hub(
+        self,
+        target: str | None = None,
+        *,
+        timeout: float = DEFAULT_X86SIM_TIMEOUT,
+    ) -> dict[str, Any]:
+        """Open the x86sim desktop hub GUI window (optionally focused on a page or device)."""
+        args = ["open"]
+        clean_target: str | None = None
+        if target is not None:
+            if not isinstance(target, str):
+                raise IphoneBridgeError(f"Invalid open target {target!r}")
+            raw_t = target.strip()
+            if raw_t.lower() in VALID_OPEN_PAGES:
+                clean_target = raw_t.lower()
+            else:
+                clean_target = _validate_device_name(raw_t)
+            args.append(clean_target)
+        proc = self._run(args, timeout=timeout)
+        return {"target": clean_target or "hub", "output": proc.stdout.strip()}
+
+    def serve(
+        self,
+        action: str = "status",
+        *,
+        listen: str | None = None,
+        phone: str | None = None,
+        background: bool = True,
+        ttl: str | None = None,
+        control: bool = False,
+        open_browser: bool = False,
+        tunnel: str | None = None,
+        timeout: float = 45.0,
+    ) -> dict[str, Any]:
+        """Control the x86sim live H.264/JPEG browser viewer (`start`, `status`, `stop`, `link`)."""
+        clean_action = action.strip().lower() if isinstance(action, str) else ""
+        if clean_action not in VALID_SERVE_ACTIONS:
+            valid = ", ".join(sorted(VALID_SERVE_ACTIONS))
+            raise IphoneBridgeError(f"Invalid serve action {action!r}; expected one of: {valid}")
+
+        args = ["serve"]
+        if clean_action == "start":
+            if control:
+                raise IphoneBridgeError(
+                    "--control is only supported with 'serve link', not 'serve start'"
+                )
+            if background:
+                args.append("--bg")
+            if listen is not None:
+                if not isinstance(listen, str):
+                    raise IphoneBridgeError(f"Invalid --listen address: {listen!r}")
+                clean_listen = listen.strip()
+                if not _LISTEN_ADDR_RE.match(clean_listen) or clean_listen.startswith("-"):
+                    raise IphoneBridgeError(f"Invalid --listen address: {listen!r}")
+                args.extend(["--listen", clean_listen])
+            if phone is not None:
+                args.extend(["--phone", _validate_device_name(phone)])
+            if ttl is not None:
+                if not isinstance(ttl, str):
+                    raise IphoneBridgeError(f"Invalid --ttl duration: {ttl!r}")
+                clean_ttl = ttl.strip()
+                if not _TTL_RE.match(clean_ttl):
+                    raise IphoneBridgeError(
+                        f"Invalid --ttl duration {ttl!r}; expected e.g. '30m', '2h', '1d'"
+                    )
+                args.extend(["--ttl", clean_ttl])
+            if tunnel is not None:
+                if not isinstance(tunnel, str):
+                    raise IphoneBridgeError(f"Invalid serve tunnel: {tunnel!r}")
+                clean_tunnel = tunnel.strip().lower()
+                if clean_tunnel not in VALID_SERVE_TUNNELS:
+                    valid_t = ", ".join(sorted(VALID_SERVE_TUNNELS))
+                    raise IphoneBridgeError(
+                        f"Invalid serve tunnel {tunnel!r}; expected one of: {valid_t}"
+                    )
+                args.append(f"--{clean_tunnel}")
+            if open_browser:
+                args.append("--open")
+            if not background:
+                argv = build_x86sim_argv(self.binary, args)
+                env = _build_x86sim_env(self.binary, self._env_overrides)
+                try:
+                    fg_proc = subprocess.run(argv, env=env, check=False)
+                except KeyboardInterrupt:
+                    return {
+                        "action": clean_action,
+                        "foreground": True,
+                        "interrupted": True,
+                        "output": "",
+                    }
+                except OSError as exc:
+                    raise SubprocessError(
+                        f"Failed to execute x86sim ({self.binary}): {exc}",
+                        cmd=argv,
+                    ) from exc
+                sigint_rc = -int(getattr(signal, "SIGINT", 2))
+                if fg_proc.returncode not in (0, 130, sigint_rc):
+                    raise SubprocessError(
+                        f"x86sim {' '.join(args)} failed with exit code {fg_proc.returncode}",
+                        cmd=argv,
+                        returncode=fg_proc.returncode,
+                    )
+                return {
+                    "action": clean_action,
+                    "foreground": True,
+                    "interrupted": fg_proc.returncode != 0,
+                    "returncode": fg_proc.returncode,
+                    "output": "",
+                }
+        elif clean_action == "status":
+            unsupported = [
+                flag
+                for flag, present in (
+                    ("--listen", listen is not None),
+                    ("--phone", phone is not None),
+                    ("--foreground", not background),
+                    ("--ttl", ttl is not None),
+                    ("--control", control),
+                    ("--open", open_browser),
+                    ("--tunnel", tunnel is not None),
+                )
+                if present
+            ]
+            if unsupported:
+                raise IphoneBridgeError(
+                    f"{', '.join(unsupported)} cannot be used with 'serve status'"
+                )
+            args.append("status")
+        elif clean_action == "stop":
+            unsupported = [
+                flag
+                for flag, present in (
+                    ("--listen", listen is not None),
+                    ("--phone", phone is not None),
+                    ("--foreground", not background),
+                    ("--ttl", ttl is not None),
+                    ("--control", control),
+                    ("--open", open_browser),
+                )
+                if present
+            ]
+            if unsupported:
+                raise IphoneBridgeError(
+                    f"{', '.join(unsupported)} cannot be used with 'serve stop'"
+                )
+            args.append("stop")
+            if tunnel is not None:
+                if not isinstance(tunnel, str):
+                    raise IphoneBridgeError(f"Invalid serve tunnel: {tunnel!r}")
+                clean_tunnel = tunnel.strip().lower()
+                if clean_tunnel not in VALID_SERVE_TUNNELS:
+                    valid_t = ", ".join(sorted(VALID_SERVE_TUNNELS))
+                    raise IphoneBridgeError(
+                        f"Invalid serve tunnel {tunnel!r}; expected one of: {valid_t}"
+                    )
+                args.append(clean_tunnel)
+        elif clean_action == "link":
+            unsupported = [
+                flag
+                for flag, present in (
+                    ("--listen", listen is not None),
+                    ("--foreground", not background),
+                    ("--open", open_browser),
+                    ("--tunnel", tunnel is not None),
+                )
+                if present
+            ]
+            if unsupported:
+                raise IphoneBridgeError(
+                    f"{', '.join(unsupported)} cannot be used with 'serve link'"
+                )
+            args.append("link")
+            if phone is not None:
+                args.extend(["--phone", _validate_device_name(phone)])
+            if control:
+                args.append("--control")
+            if ttl is not None:
+                if not isinstance(ttl, str):
+                    raise IphoneBridgeError(f"Invalid --ttl duration: {ttl!r}")
+                clean_ttl = ttl.strip()
+                if not _TTL_RE.match(clean_ttl):
+                    raise IphoneBridgeError(
+                        f"Invalid --ttl duration {ttl!r}; expected e.g. '30m', '2h', '1d'"
+                    )
+                args.extend(["--ttl", clean_ttl])
+
+        proc = self._run(args, timeout=timeout)
+        return {"action": clean_action, "output": proc.stdout.strip()}
+
+    def dev_status(self, *, timeout: float = DEFAULT_X86SIM_TIMEOUT) -> DarlingCliSummary:
+        """Inspect Linux-native Darling macOS userland and `x86sim dev` toolchain status."""
+        proc = self._run(
+            ["dev", "status"],
+            timeout=timeout,
+            allowed_returncodes=frozenset({0, 1}),
+        )
+        return probe_darling_cli_tools(
+            env_overrides=self._env_overrides,
+            dev_status_output=proc.stdout,
+        )
 
     def aot_status(self, *, timeout: float = 60.0) -> dict[str, Any]:
         proc = self._run(["aot", "status", "--json"], timeout=timeout)

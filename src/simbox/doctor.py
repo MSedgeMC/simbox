@@ -44,11 +44,14 @@ _DEV_UDMABUF = Path("/dev/udmabuf")
 _PROC_CPUINFO = Path("/proc/cpuinfo")
 _PROC_MEMINFO = Path("/proc/meminfo")
 _PROC_MOUNTS = Path("/proc/mounts")
+_PROC_SWAPS = Path("/proc/swaps")
 _SYS_MGLRU_MIN_TTL_MS = Path("/sys/kernel/mm/lru_gen/min_ttl_ms")
 _SYS_THP_ENABLED = Path("/sys/kernel/mm/transparent_hugepage/enabled")
 _SYS_THP_SHMEM_ENABLED = Path("/sys/kernel/mm/transparent_hugepage/shmem_enabled")
 _SYS_KVM_HALT_POLL_NS = Path("/sys/module/kvm/parameters/halt_poll_ns")
 _SYS_KVM_AMD_AVIC = Path("/sys/module/kvm_amd/parameters/avic")
+_SYS_KVM_INTEL_APICV = Path("/sys/module/kvm_intel/parameters/enable_apicv")
+_SYS_KVM_INTEL_EPT = Path("/sys/module/kvm_intel/parameters/ept")
 
 REQUIRED_HOST_LIBS: tuple[str, ...] = (
     "libglib-2.0.so.0",
@@ -887,6 +890,8 @@ def _check_kvm_tuning() -> CheckResult:
     shmem_active = _parse_bracketed_sysfs_choice(_read_optional_sysfs_text(_SYS_THP_SHMEM_ENABLED))
     halt_poll_ns = _read_optional_sysfs_text(_SYS_KVM_HALT_POLL_NS)
     amd_avic = _read_optional_sysfs_text(_SYS_KVM_AMD_AVIC)
+    intel_apicv = _read_optional_sysfs_text(_SYS_KVM_INTEL_APICV)
+    intel_ept = _read_optional_sysfs_text(_SYS_KVM_INTEL_EPT)
 
     details: list[str] = []
     if thp_active is not None:
@@ -904,6 +909,33 @@ def _check_kvm_tuning() -> CheckResult:
                 "CPU supports AMD AVIC; optional kernel param kvm_amd.avic=1 "
                 "can reduce LAPIC VMEXITs"
             )
+    if intel_apicv is not None:
+        details.append(f"intel_apicv={intel_apicv}")
+        if intel_apicv.strip().upper() in {"N", "0"}:
+            details.append(
+                "Intel APICv is disabled; optional kernel param kvm_intel.enable_apicv=1 "
+                "reduces LAPIC VMEXITs on supported VT-x CPUs"
+            )
+    if intel_ept is not None:
+        details.append(f"intel_ept={intel_ept}")
+
+    has_kvm_sysfs = bool(details)
+
+    host_arch = platform.machine().lower()
+    kvm_available = halt_poll_ns is not None or _DEV_KVM.exists()
+    if platform.system() == "Linux" and host_arch in {"aarch64", "arm64"} and kvm_available:
+        details.append("arm64_kvm=native (macos27-arm64 runs at native KVM speed)")
+
+    swaps_text = _read_optional_sysfs_text(_PROC_SWAPS)
+    if swaps_text:
+        swap_lines = [line for line in swaps_text.splitlines()[1:] if line.strip()]
+        has_zram = any(line.split()[0].startswith("/dev/zram") for line in swap_lines)
+        if has_zram:
+            details.append("zram=active")
+        elif swap_lines:
+            details.append(
+                "zram=inactive (enabling zram improves VM standby compression & multi-device RAM)"
+            )
 
     if thp_active == "never":
         return CheckResult(
@@ -917,11 +949,12 @@ def _check_kvm_tuning() -> CheckResult:
             ),
         )
 
-    if not details:
+    if not has_kvm_sysfs:
         return CheckResult(
             name="kvm_tuning",
             severity=Severity.OK,
             summary="KVM sysfs tuning probes unavailable (not applicable)",
+            detail=", ".join(details),
         )
 
     thp_desc = thp_active if thp_active is not None else "n/a"

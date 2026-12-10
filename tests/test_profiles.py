@@ -219,3 +219,83 @@ class TestRecommendResources:
         joined = " ".join(rec.notes)
         assert "1 CPU" in joined
         assert "1.5 GiB RAM" in joined
+
+
+class TestMacDisplayPresetsAndHostAccelerator:
+    def test_mac_display_presets_and_resolution_aliases(self) -> None:
+        from simbox.profiles import (
+            Accelerator,
+            effective_accelerator,
+            list_mac_display_presets,
+            resolve_mac_display_preset,
+        )
+
+        presets = list_mac_display_presets()
+        names = {p.name for p in presets}
+        assert {
+            "macbook-pro-14",
+            "macbook-pro-16",
+            "mac-studio",
+            "studio-display",
+            "mac-mini",
+        } <= names
+
+        res, preset = resolve_mac_display_preset("macbook-pro-14")
+        assert res == "1512x982"
+        assert preset is not None and preset.name == "macbook-pro-14"
+
+        res_alias, preset_alias = resolve_mac_display_preset("mbp16")
+        assert res_alias == "1728x1117"
+        assert preset_alias is not None and preset_alias.name == "macbook-pro-16"
+
+        raw_res, no_preset = resolve_mac_display_preset("1600x900")
+        assert raw_res == "1600x900"
+        assert no_preset is None
+
+        with pytest.raises(ProfileError):
+            resolve_mac_display_preset("invalid-display")
+
+        arm_profile = get_profile("macos27-arm64")
+        x64_profile = get_profile("macos26-x64")
+        assert (
+            effective_accelerator(arm_profile, host_arch="aarch64", host_os="Linux")
+            is Accelerator.KVM
+        )
+        assert (
+            effective_accelerator(arm_profile, host_arch="x86_64", host_os="Linux")
+            is Accelerator.TCG
+        )
+        assert (
+            effective_accelerator(arm_profile, host_arch="arm64", host_os="Darwin")
+            is Accelerator.HVF
+        )
+        assert (
+            effective_accelerator(x64_profile, host_arch="x86_64", host_os="Linux")
+            is Accelerator.KVM
+        )
+        assert (
+            effective_accelerator(x64_profile, host_arch="aarch64", host_os="Linux")
+            is Accelerator.TCG
+        )
+        assert (
+            effective_accelerator(x64_profile, host_arch="x86_64", host_os="Darwin")
+            is Accelerator.HVF
+        )
+        assert (
+            effective_accelerator(x64_profile, host_arch="arm64", host_os="Darwin")
+            is Accelerator.TCG
+        )
+
+        # Reject ASCII control chars and Unicode digits
+        for bad in (
+            "1280x800\n",
+            "macbook-pro-14\r\n",
+            "\u0661\u0662\u0668\u0660x\u0668\u0660\u0660",
+        ):
+            with pytest.raises(ProfileError):
+                resolve_mac_display_preset(bad)
+
+        # MacBook Air 15-inch logical Retina resolution is larger than 13-inch
+        res_13, _ = resolve_mac_display_preset("macbook-air-13")
+        res_15, _ = resolve_mac_display_preset("macbook-air-15")
+        assert res_13 == "1470x956" and res_15 == "1710x1107"

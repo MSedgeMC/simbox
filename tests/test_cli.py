@@ -1941,3 +1941,426 @@ class TestWave6CliRegisterUnwedgeTunnelAndPosture:
         m_launch.assert_called_once_with("booted", "com.x10x.app", auto_unwedge=False)
         m_url.assert_called_once_with("booted", "https://example.com", auto_unwedge=False)
         capsys.readouterr()
+
+
+class TestMultiPlatformNativeAndMacStandbyCli:
+    def test_cli_vm_standby_bench_and_profiles_presets(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from simbox.vm import VmStandbyBenchmarkResult
+
+        # profiles presets text + JSON
+        assert main(["profiles", "presets"]) == 0
+        txt = capsys.readouterr().out
+        assert "macbook-pro-14" in txt and "mac-studio" in txt
+
+        # vm standby-bench rejects SSH flags without --wait-ssh
+        assert main(["vm", "standby-bench", "macos26", "--port", "2223", "--json"]) == 1
+        err_json = json.loads(capsys.readouterr().out)
+        assert err_json["ok"] is False and "--wait-ssh" in err_json["error"]
+
+        fake_res = VmStandbyBenchmarkResult(
+            vm_name="macos26",
+            standby_ms=46.8,
+            standby_cpu_pct=0.0,
+            standby_rss_mib=8421.3,
+            wake_action="resumed",
+            wake_ms=316.3,
+            ssh_ready_ms=310.7,
+            pinned=True,
+        )
+        with patch("simbox.cli.VmManager.standby_wake_benchmark", return_value=fake_res) as m_sb:
+            assert (
+                main(
+                    [
+                        "vm",
+                        "standby-bench",
+                        "macos26",
+                        "--wait-ssh",
+                        "--settle",
+                        "2.0",
+                        "--json",
+                    ]
+                )
+                == 0
+            )
+            sb_json = json.loads(capsys.readouterr().out)
+            assert sb_json["ok"] is True
+            assert sb_json["standby_cpu_pct"] == 0.0
+            assert sb_json["wake_ms"] == 316.3
+            assert m_sb.call_args.kwargs["settle_seconds"] == 2.0
+            assert m_sb.call_args.kwargs["pin"] is True
+
+            assert main(["vm", "standby-bench", "macos26", "--no-pin"]) == 0
+            sb_txt = capsys.readouterr().out
+            assert "macos26" in sb_txt and "0.00%" in sb_txt
+            assert m_sb.call_args.kwargs["pin"] is False
+
+    def test_cli_native_all_platforms_controls_and_runtime_delete(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from simbox.x86sim import (
+            DarlingCliSummary,
+            NativeDuoReadiness,
+            NativeSimulatorClient,
+            X86SimPair,
+            X86SimRuntimeDeleteResult,
+        )
+
+        duo_ready = NativeDuoReadiness(
+            v68_usdz_present=True,
+            v68_usdz_path=tmp_path / "V68.usdz",
+            runtime_build="24B91016s",
+            runtime_installed=True,
+            runtime_url="https://updates.cdn-apple.com/duo.aar",
+            free_disk_gb=60.0,
+            required_peak_gb=38.0,
+            has_disk_headroom=True,
+            ready_to_create=True,
+            notes=(),
+        )
+        dev_ready = DarlingCliSummary(
+            available=True,
+            darling_bin=tmp_path / "darling",
+            darling_usr_bin=tmp_path / "usr" / "bin",
+            sample_tools=("plutil", "otool", "codesign"),
+            swift_ready=False,
+            xtool_ready=False,
+            sdk_ready=False,
+            xcresulttool_ready=False,
+        )
+        pair_item = X86SimPair(
+            pair_id="671FBE19-A184-4A07-9C70-727103E1D30F",
+            watch_name="watchu4",
+            watch_udid="W1",
+            phone_name="iphone18",
+            phone_udid="P1",
+            active=True,
+            together=True,
+        )
+        del_ok = X86SimRuntimeDeleteResult(
+            build="24S118",
+            label="watchOS 27.2",
+            dir_name="watchos-27.2-24S118-arm64",
+            dry_run=False,
+            deleted=True,
+            runtime_bytes=1024**3,
+            caches_bytes=0,
+            devices=(),
+            blocker=None,
+        )
+        del_blocked = X86SimRuntimeDeleteResult(
+            build="24S118",
+            label="watchOS 27.2",
+            dir_name="watchos-27.2-24S118-arm64",
+            dry_run=False,
+            deleted=False,
+            runtime_bytes=1024**3,
+            caches_bytes=0,
+            devices=({"name": "watchu4", "state": "running"},),
+            blocker="watchu4 is running",
+        )
+
+        import contextlib
+
+        patches = [
+            patch.object(NativeSimulatorClient, "duo_readiness", return_value=duo_ready),
+            patch.object(NativeSimulatorClient, "dev_status", return_value=dev_ready),
+            patch.object(
+                NativeSimulatorClient,
+                "runtime_url",
+                return_value="https://updates.cdn-apple.com/24K150.aar",
+            ),
+            patch.object(
+                NativeSimulatorClient, "delete_runtime", side_effect=[del_ok, del_blocked]
+            ),
+            patch.object(
+                NativeSimulatorClient,
+                "screenshot_dual",
+                return_value={
+                    "device": "duo",
+                    "captures": [
+                        {"posture": "folded", "angle": 0.0, "path": str(tmp_path / "d-folded.png")},
+                        {
+                            "posture": "unfolded",
+                            "angle": 180.0,
+                            "path": str(tmp_path / "d-unfolded.png"),
+                        },
+                    ],
+                },
+            ),
+            patch.object(
+                NativeSimulatorClient,
+                "fold",
+                return_value={"device": "duo", "angle": 90.0, "posture": "half", "ms": 600},
+            ),
+            patch.object(
+                NativeSimulatorClient,
+                "pointer",
+                return_value={"device": "ipad13", "action": "click", "output": ""},
+            ),
+            patch.object(
+                NativeSimulatorClient,
+                "trackpad",
+                return_value={"device": "ipad13", "trackpad": "on", "output": ""},
+            ),
+            patch.object(
+                NativeSimulatorClient,
+                "rotate",
+                return_value={"device": "ipad13", "direction": "left", "output": ""},
+            ),
+            patch.object(
+                NativeSimulatorClient,
+                "orientation",
+                return_value={"device": "ipad13", "orientation": "landscapeLeft", "output": ""},
+            ),
+            patch.object(
+                NativeSimulatorClient,
+                "pair_devices",
+                return_value={
+                    "watch": "watchu4",
+                    "phone": "iphone18",
+                    "pair_id": pair_item.pair_id,
+                },
+            ),
+            patch.object(NativeSimulatorClient, "list_pairs", return_value=[pair_item]),
+            patch.object(
+                NativeSimulatorClient,
+                "activate_pair",
+                return_value={"pair_id": pair_item.pair_id, "active": True},
+            ),
+            patch.object(
+                NativeSimulatorClient,
+                "set_pair_together",
+                return_value={"pair_id": pair_item.pair_id, "together": False},
+            ),
+            patch.object(
+                NativeSimulatorClient,
+                "unpair_devices",
+                return_value={"pair_id": pair_item.pair_id, "unpaired": True},
+            ),
+            patch.object(
+                NativeSimulatorClient,
+                "crown",
+                return_value={"device": "watchu4", "delta": 6.0, "steps": 3, "output": ""},
+            ),
+            patch.object(
+                NativeSimulatorClient,
+                "gesture",
+                return_value={"device": "watchu4", "gesture": "doubletap", "output": ""},
+            ),
+            patch.object(
+                NativeSimulatorClient,
+                "button",
+                return_value={"device": "appletv4k", "button": "tv", "ms": None, "output": ""},
+            ),
+            patch.object(
+                NativeSimulatorClient,
+                "snapshot",
+                return_value={"device": "ipad13", "elapsed_ms": 18.2, "snapshot": {"elements": []}},
+            ),
+            patch.object(
+                NativeSimulatorClient,
+                "tap",
+                return_value={"device": "ipad13", "target": "@e1", "output": ""},
+            ),
+            patch.object(
+                NativeSimulatorClient,
+                "type_text",
+                return_value={"device": "ipad13", "length": 5, "output": ""},
+            ),
+            patch.object(
+                NativeSimulatorClient,
+                "swipe",
+                return_value={"device": "ipad13", "direction": "up", "output": ""},
+            ),
+            patch.object(
+                NativeSimulatorClient,
+                "biometric",
+                return_value={
+                    "device": "iphone18",
+                    "action": "match",
+                    "kind": "face",
+                    "output": "",
+                },
+            ),
+            patch.object(
+                NativeSimulatorClient,
+                "fidelity",
+                return_value={"device": "iphone18", "mode": "fast", "output": ""},
+            ),
+            patch.object(
+                NativeSimulatorClient,
+                "open_hub",
+                return_value={"target": "hub", "output": ""},
+            ),
+            patch.object(
+                NativeSimulatorClient,
+                "serve",
+                return_value={"action": "status", "output": "stopped"},
+            ),
+        ]
+
+        with contextlib.ExitStack() as stack:
+            for ctx in patches:
+                stack.enter_context(ctx)
+            m_create = stack.enter_context(
+                patch.object(
+                    NativeSimulatorClient,
+                    "create_device",
+                    return_value={
+                        "name": "watchu4",
+                        "model": "Apple Watch Ultra 4 (49mm)",
+                        "path": "/p",
+                    },
+                )
+            )
+            assert main(["native", "duo-status", "--json"]) == 0
+            assert json.loads(capsys.readouterr().out)["ready_to_create"] is True
+
+            assert main(["native", "dev-status", "--json"]) == 0
+            assert json.loads(capsys.readouterr().out)["ok"] is True
+
+            assert main(["native", "runtime", "url", "24K150", "--json"]) == 0
+            assert "24K150.aar" in json.loads(capsys.readouterr().out)["url"]
+
+            assert main(["native", "runtime", "delete", "24S118", "--all", "--yes", "--json"]) == 0
+            assert json.loads(capsys.readouterr().out)["deleted"] is True
+
+            # Blocker returns exit code 1 with ok=False
+            assert main(["native", "runtime", "delete", "24S118", "--yes", "--json"]) == 1
+            assert json.loads(capsys.readouterr().out)["ok"] is False
+
+            assert main(["native", "create", "watchu4", "--preset", "watch-ultra-4", "--json"]) == 0
+            capsys.readouterr()
+            assert m_create.call_args.kwargs["strict_preset"] is True
+
+            assert (
+                main(
+                    [
+                        "native",
+                        "screenshot",
+                        "duo",
+                        "--out",
+                        str(tmp_path / "d.png"),
+                        "--dual",
+                        "--json",
+                    ]
+                )
+                == 0
+            )
+            assert len(json.loads(capsys.readouterr().out)["captures"]) == 2
+
+            assert main(["native", "fold", "duo", "--posture", "half", "--json"]) == 0
+            assert json.loads(capsys.readouterr().out)["angle"] == 90.0
+
+            assert main(["native", "pointer", "ipad13", "click", "--json"]) == 0
+            assert main(["native", "trackpad", "ipad13", "on", "--json"]) == 0
+            assert main(["native", "rotate", "ipad13", "left", "--json"]) == 0
+            assert main(["native", "orientation", "ipad13", "--json"]) == 0
+            assert main(["native", "pair", "watchu4", "iphone18", "--json"]) == 0
+            assert main(["native", "pairs", "--json"]) == 0
+            assert main(["native", "pairs", "--activate", pair_item.pair_id, "--json"]) == 0
+            assert (
+                main(["native", "pairs", "--set-together", pair_item.pair_id, "off", "--json"]) == 0
+            )
+            assert main(["native", "unpair", pair_item.pair_id, "--json"]) == 0
+            assert main(["native", "crown", "watchu4", "6", "--steps", "3", "--json"]) == 0
+            assert main(["native", "gesture", "watchu4", "doubletap", "--json"]) == 0
+            assert main(["native", "button", "appletv4k", "tv", "--json"]) == 0
+            assert main(["native", "snapshot", "ipad13", "--compact", "--json"]) == 0
+            assert main(["native", "tap", "ipad13", "@e1", "--json"]) == 0
+            assert main(["native", "type", "ipad13", "hello", "--json"]) == 0
+            assert main(["native", "swipe", "ipad13", "up", "--json"]) == 0
+            assert (
+                main(["native", "biometric", "iphone18", "match", "--kind", "face", "--json"]) == 0
+            )
+            assert main(["native", "fidelity", "iphone18", "fast", "--json"]) == 0
+            assert main(["native", "open", "--json"]) == 0
+            assert main(["native", "serve", "status", "--json"]) == 0
+            capsys.readouterr()
+
+            # Conflicting pair flags rejected cleanly
+            assert (
+                main(
+                    [
+                        "native",
+                        "pairs",
+                        "--activate",
+                        pair_item.pair_id,
+                        "--set-together",
+                        pair_item.pair_id,
+                        "on",
+                        "--json",
+                    ]
+                )
+                == 1
+            )
+            assert json.loads(capsys.readouterr().out)["ok"] is False
+
+            # Conflicting screenshot/snapshot/serve flags rejected cleanly
+            for bad_argv in (
+                [
+                    "native",
+                    "screenshot",
+                    "duo",
+                    "--out",
+                    str(tmp_path / "s.png"),
+                    "--settle",
+                    "2",
+                    "--json",
+                ],
+                ["native", "snapshot", "ipad13", "--text", "--compact", "--json"],
+                ["native", "snapshot", "ipad13", "--text", "--json"],
+                ["native", "serve", "start", "--foreground", "--json"],
+            ):
+                assert main(bad_argv) == 1
+                assert json.loads(capsys.readouterr().out)["ok"] is False
+
+        # duo-status / dev-status exit 1 when not ready/available
+        not_ready_duo = NativeDuoReadiness(
+            v68_usdz_present=False,
+            v68_usdz_path=tmp_path / "V68.usdz",
+            runtime_build="24B91016s",
+            runtime_installed=False,
+            runtime_url=None,
+            free_disk_gb=10.0,
+            required_peak_gb=38.0,
+            has_disk_headroom=False,
+            ready_to_create=False,
+            notes=(),
+        )
+        not_ready_dev = DarlingCliSummary(
+            available=False,
+            darling_bin=None,
+            darling_usr_bin=None,
+            sample_tools=(),
+            swift_ready=False,
+            xtool_ready=False,
+            sdk_ready=False,
+            xcresulttool_ready=False,
+        )
+        with (
+            patch.object(NativeSimulatorClient, "duo_readiness", return_value=not_ready_duo),
+            patch.object(NativeSimulatorClient, "dev_status", return_value=not_ready_dev),
+            patch.object(
+                NativeSimulatorClient,
+                "snapshot",
+                return_value={"device": "ipad13", "data": {"elements": [{"id": "e1"}]}},
+            ),
+        ):
+            assert main(["native", "duo-status", "--json"]) == 1
+            assert json.loads(capsys.readouterr().out)["ok"] is False
+            assert main(["native", "dev-status", "--json"]) == 1
+            assert json.loads(capsys.readouterr().out)["ok"] is False
+
+            # snapshot --compact emits single-line JSON both with and without --json
+            for argv in (
+                ["native", "snapshot", "ipad13", "--compact"],
+                ["native", "snapshot", "ipad13", "--compact", "--json"],
+            ):
+                assert main(argv) == 0
+                raw_out = capsys.readouterr().out.strip()
+                assert "\n" not in raw_out
+                parsed = json.loads(raw_out)
+                assert parsed["ok"] is True and parsed["device"] == "ipad13"

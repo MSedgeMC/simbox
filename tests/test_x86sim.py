@@ -1647,3 +1647,827 @@ def test_coderabbit_major_and_minor_x86sim_regressions(
     assert boot_res.reached_home is False
     assert len(start_cmds) == 1
     assert start_cmds[0][1:] == ["start", "iphone18"]
+
+
+def test_native_presets_and_platform_aware_runtime_disk_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from simbox.x86sim import (
+        DUO_RUNTIME_BUILD,
+        estimate_runtime_min_free_gb,
+        infer_runtime_platform,
+        list_native_device_presets,
+        resolve_model_or_preset,
+        resolve_native_device_preset,
+    )
+
+    all_presets = list_native_device_presets()
+    aliases = {p.alias for p in all_presets}
+    for expected in (
+        "iphone-18-pro",
+        "iphone-18-pro-max",
+        "iphone-duo",
+        "ipad-pro-13",
+        "ipad-pro-11",
+        "ipad-air",
+        "ipad-mini",
+        "watch-ultra-4",
+        "watch-12-46",
+        "apple-tv-4k",
+        "apple-tv-4k-1080p",
+        "vision-pro",
+        "vision-pro-1080p",
+    ):
+        assert expected in aliases
+
+    assert resolve_native_device_preset("iphone18promax").model == "iPhone 18 Pro Max"  # type: ignore[union-attr]
+    assert resolve_native_device_preset("duo").recommended_runtime == DUO_RUNTIME_BUILD  # type: ignore[union-attr]
+    assert resolve_native_device_preset("ipad").model == "iPad Pro 13-inch (M5)"  # type: ignore[union-attr]
+    assert resolve_native_device_preset("watch").model == "Apple Watch Ultra 4 (49mm)"  # type: ignore[union-attr]
+    assert resolve_native_device_preset("tv").model == "Apple TV 4K (4th generation)"  # type: ignore[union-attr]
+    assert resolve_native_device_preset("xros").model == "Apple Vision Pro"  # type: ignore[union-attr]
+
+    model_name, preset = resolve_model_or_preset("iphone-18-pro-max")
+    assert model_name == "iPhone 18 Pro Max"
+    assert preset is not None and preset.alias == "iphone-18-pro-max"
+
+    raw_model, no_preset = resolve_model_or_preset("iPhone 17 Pro")
+    assert raw_model == "iPhone 17 Pro"
+    assert no_preset is None
+
+    assert len(list_native_device_presets("ipados")) >= 4
+    assert len(list_native_device_presets("watchos")) >= 3
+    assert len(list_native_device_presets("tvos")) >= 3
+    assert len(list_native_device_presets("xros")) == 2
+    with pytest.raises(HostCheckError):
+        list_native_device_presets("invalid-platform")
+
+    assert infer_runtime_platform("24B8117") == "ios"
+    assert infer_runtime_platform("24B91016s") == "ios"
+    assert infer_runtime_platform("24S118") == "watchos"
+    assert infer_runtime_platform("24K150") == "tvos"
+    assert infer_runtime_platform("24N120") == "xros"
+
+    assert estimate_runtime_min_free_gb("24S118", size_gb=3.9) < 20.0
+    assert estimate_runtime_min_free_gb("24K150", size_gb=3.8) < 20.0
+    assert estimate_runtime_min_free_gb("24B91016s", size_gb=8.3) >= 35.0
+    assert estimate_runtime_min_free_gb("24N120", size_gb=7.7) >= 33.0
+
+    # Verify watchOS/tvOS fetch succeeds on a 20 GiB free disk while iOS Duo is blocked safely.
+    exe = tmp_path / "x86sim"
+    exe.write_text("#!/bin/sh\n", encoding="utf-8")
+    exe.chmod(0o755)
+    catalog_json = json.dumps(
+        {
+            "schema": 1,
+            "runtimes": [
+                {
+                    "version": "27.2",
+                    "build": "24S118",
+                    "name": "watchOS 27.2 Simulator Runtime",
+                    "gb": 3.9,
+                    "platform": "watchos",
+                    "downloaded": False,
+                },
+                {
+                    "version": "27.2",
+                    "build": "24B91016s",
+                    "name": "iOS 27.2 Simulator Runtime",
+                    "gb": 8.3,
+                    "platform": "ios",
+                    "downloaded": False,
+                },
+            ],
+        }
+    )
+
+    def fake_run(argv: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        if argv[1:4] == ["runtime", "list", "all"]:
+            return subprocess.CompletedProcess(argv, 0, catalog_json, "")
+        if argv[1:3] == ["runtime", "fetch"]:
+            return subprocess.CompletedProcess(argv, 0, str(tmp_path / "runtimes" / argv[3]), "")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr("simbox.x86sim.subprocess.run", fake_run)
+    monkeypatch.setattr(
+        "simbox.x86sim.shutil.disk_usage",
+        lambda _p: type(
+            "U", (), {"total": 100 * 1024**3, "used": 80 * 1024**3, "free": 20 * 1024**3}
+        )(),
+    )
+    client = NativeSimulatorClient(binary_path=exe, env_overrides={"X86SIM_DATA": str(tmp_path)})
+    fetched_watch = client.fetch_runtime("24S118")
+    assert fetched_watch.name == "24S118"
+    with pytest.raises(DiskSpaceError, match="24B91016s"):
+        client.fetch_runtime("24B91016s")
+
+
+def test_native_platform_controls_pairing_delete_duo_and_darling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from simbox.x86sim import (
+        parse_x86sim_pairs_json,
+        parse_x86sim_runtime_delete_json,
+        probe_darling_cli_tools,
+    )
+
+    exe = tmp_path / "x86sim"
+    exe.write_text("#!/bin/sh\n", encoding="utf-8")
+    exe.chmod(0o755)
+    valid_png = _minimal_valid_png()
+
+    # Stage V68.usdz and Darling layout in isolated data dir.
+    data_dir = tmp_path / "x86sim-data"
+    dm_dir = data_dir / "devicemodels"
+    dm_dir.mkdir(parents=True)
+    (dm_dir / "V68.usdz").write_bytes(b"PK\x03\x04usdz")
+    darling_bin = data_dir / "darling-prefix" / "bin" / "darling"
+    darling_bin.parent.mkdir(parents=True)
+    darling_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    darling_bin.chmod(0o755)
+    usr_bin = data_dir / "darling-prefix" / "libexec" / "darling" / "usr" / "bin"
+    usr_bin.mkdir(parents=True)
+    (usr_bin / "plutil").write_text("", encoding="utf-8")
+    (usr_bin / "afconvert").write_text("", encoding="utf-8")
+
+    pairs_json = json.dumps(
+        {
+            "schema": 1,
+            "pairs": [
+                {
+                    "id": "PAIR-UUID-001",
+                    "watch": {"name": "watch4", "udid": "W1", "state": "running"},
+                    "phone": {"name": "iphone18", "udid": "P1", "state": "running"},
+                    "active": True,
+                    "together": True,
+                }
+            ],
+        }
+    )
+    delete_json = json.dumps(
+        {
+            "schema": 1,
+            "dir": "watchos-27.2-24S118-arm64",
+            "label": "watchOS 27.2",
+            "build": "24S118",
+            "runtime_bytes": 10 * 1024**3,
+            "caches_bytes": 2 * 1024**3,
+            "devices": [],
+            "blocker": None,
+        }
+    )
+    ios_rt_json = json.dumps(
+        {
+            "schema": 1,
+            "runtimes": [
+                {
+                    "version": "27.2",
+                    "build": "24B91016s",
+                    "name": "iOS 27.2 Simulator Runtime",
+                    "gb": 8.3,
+                    "platform": "ios",
+                    "downloaded": False,
+                }
+            ],
+        }
+    )
+
+    calls: list[list[str]] = []
+
+    def fake_run(argv: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        calls.append(list(argv))
+        args = argv[1:]
+        if args == ["device", "models"]:
+            return subprocess.CompletedProcess(argv, 0, SAMPLE_MODELS_OUTPUT, "")
+        if args[:3] == ["list", "pairs", "--json"]:
+            return subprocess.CompletedProcess(argv, 0, pairs_json, "")
+        if args[:2] == ["pair", "watch4"]:
+            return subprocess.CompletedProcess(argv, 0, "PAIR-UUID-001\n", "")
+        if args[:2] == ["runtime", "url"]:
+            return subprocess.CompletedProcess(
+                argv, 0, "https://updates.cdn-apple.com/duo.aar\n", ""
+            )
+        if args[:3] == ["runtime", "list", "ios"]:
+            return subprocess.CompletedProcess(argv, 0, ios_rt_json, "")
+        if args[:2] == ["runtime", "delete"]:
+            return subprocess.CompletedProcess(argv, 0, delete_json, "")
+        if args[:3] == ["--phone", "duo", "screenshot"]:
+            Path(args[3]).write_bytes(valid_png)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if args[:3] == ["--phone", "ipad13", "snapshot"]:
+            return subprocess.CompletedProcess(
+                argv, 0, json.dumps({"elements": [{"ref": "@e1"}]}), ""
+            )
+        if args[:2] == ["dev", "status"]:
+            return subprocess.CompletedProcess(argv, 1, "ok Swift 6.4.3\nmissing xtool\n", "")
+        return subprocess.CompletedProcess(argv, 0, "ok\n", "")
+
+    monkeypatch.setattr("simbox.x86sim.subprocess.run", fake_run)
+    monkeypatch.setattr(
+        "simbox.x86sim.shutil.disk_usage",
+        lambda _p: type(
+            "U", (), {"total": 100 * 1024**3, "used": 76 * 1024**3, "free": 24 * 1024**3}
+        )(),
+    )
+
+    client = NativeSimulatorClient(
+        binary_path=exe,
+        env_overrides={"X86SIM_DATA": str(data_dir), "X86SIM_DEVICEMODELS": str(dm_dir)},
+    )
+
+    # list_models filters iPadOS cleanly
+    ipads = client.list_models(platform_filter="ipados")
+    assert len(ipads) == 1 and ipads[0].identifier == "iPad17,4"
+
+    # iPadOS / visionOS pointer, trackpad, rotate, orientation
+    assert client.pointer("ipad13", "move", dx=10, dy=-5)["action"] == "move"
+    assert client.pointer("ipad13", "at", nx=0.5, ny=0.5)["action"] == "at"
+    assert client.pointer("ipad13", "click")["action"] == "click"
+    assert client.pointer("ipad13", "down")["action"] == "down"
+    assert client.pointer("ipad13", "scroll", dx=0, dy=-120)["action"] == "scroll"
+    assert client.pointer("ipad13", "remove")["action"] == "remove"
+    with pytest.raises(IphoneBridgeError):
+        client.pointer("ipad13", "at", nx=1.5, ny=0.5)
+    with pytest.raises(IphoneBridgeError):
+        client.pointer("ipad13", "move", dx=True, dy=1.0)  # type: ignore[arg-type]
+
+    assert client.trackpad("ipad13", True)["trackpad"] == "on"
+    assert client.rotate("ipad13", "left")["direction"] == "left"
+    assert client.orientation("ipad13", "landscapeLeft")["orientation"] == "landscapeLeft"
+    with pytest.raises(IphoneBridgeError):
+        client.orientation("ipad13", "upsideSideways")
+
+    # watchOS pairing + Digital Crown + gestures
+    assert client.pair_devices("watch4", "iphone18")["pair_id"] == "PAIR-UUID-001"
+    pairs = client.list_pairs()
+    assert len(pairs) == 1 and pairs[0].watch_name == "watch4"
+    assert client.activate_pair("PAIR-UUID-001")["active"] is True
+    assert client.set_pair_together("PAIR-UUID-001", False)["together"] is False
+    assert client.unpair_devices("PAIR-UUID-001")["unpaired"] is True
+    assert client.crown("watch4", 3.5, steps=5)["steps"] == 5
+    assert client.gesture("watch4", "doubletap")["gesture"] == "doubletap"
+    with pytest.raises(IphoneBridgeError):
+        client.gesture("watch4", "shakefist")
+
+    # tvOS Siri Remote & universal buttons + biometrics + fidelity + agent controls
+    assert client.button("tv4k", "menu", ms=120)["button"] == "menu"
+    assert client.button("tv4k", "select")["button"] == "select"
+    with pytest.raises(IphoneBridgeError):
+        client.button("tv4k", "invalidbtn")
+
+    snap = client.snapshot("ipad13", diff=True, ocr=True)
+    assert snap["snapshot"]["elements"][0]["ref"] == "@e1"
+    assert client.tap("ipad13", "@e1", long_press_ms=600)["long_press_ms"] == 600
+    assert client.tap("ipad13", x=100, y=200)["x"] == 100
+    with pytest.raises(IphoneBridgeError):
+        client.tap("ipad13", "@e1", x=100, y=200)
+    assert client.type_text("ipad13", "hello", into="@e1", clear=True, submit=True)["length"] == 5
+    with pytest.raises(IphoneBridgeError):
+        client.type_text("ipad13", "--inject")
+    assert client.swipe("ipad13", direction="up")["direction"] == "up"
+    assert client.swipe("ipad13", x1=10, y1=20, x2=30, y2=40, ms=250)["ms"] == 250
+    with pytest.raises(IphoneBridgeError):
+        client.swipe("ipad13", direction="up", x1=1, y1=2, x2=3, y2=4)
+    assert client.biometric("vision", "match", kind="optic")["kind"] == "optic"
+    assert client.fidelity("iphone18", "fast")["mode"] == "fast"
+
+    # Viewer & Hub
+    assert client.open_hub("versions")["target"] == "versions"
+    assert client.serve("start", listen="127.0.0.1:7380", ttl="2h")["action"] == "start"
+    assert client.serve("status")["action"] == "status"
+    assert client.serve("link", phone="iphone18", control=True, ttl="1h")["action"] == "link"
+    assert client.serve("stop")["action"] == "stop"
+    with pytest.raises(IphoneBridgeError):
+        client.serve("start", ttl="forever")
+
+    # Runtime delete guard & parsing
+    with pytest.raises(IphoneBridgeError, match="without --yes"):
+        client.delete_runtime("24S118")
+    del_dry = client.delete_runtime("24S118", delete_all=True, dry_run=True)
+    assert del_dry.dry_run is True and del_dry.deleted is False
+    del_yes = client.delete_runtime("24S118", delete_all=True, stop=True, yes=True)
+    assert del_yes.deleted is True and del_yes.runtime_bytes == 10 * 1024**3
+
+    # Duo readiness & dual-posture screenshot
+    duo = client.duo_readiness()
+    assert duo.v68_usdz_present is True
+    assert duo.runtime_installed is False
+    assert duo.has_disk_headroom is False
+    assert duo.runtime_url == "https://updates.cdn-apple.com/duo.aar"
+
+    dual_shots = client.screenshot_dual("duo", tmp_path / "duo.png", settle_seconds=0.0)
+    assert len(dual_shots["captures"]) == 2
+    assert (tmp_path / "duo-folded.png").read_bytes() == valid_png
+    assert (tmp_path / "duo-unfolded.png").read_bytes() == valid_png
+
+    # Darling & dev-status probe
+    darling_rep = client.dev_status()
+    assert darling_rep.available is True
+    assert darling_rep.swift_ready is True
+    assert darling_rep.xtool_ready is False
+    assert "plutil" in darling_rep.sample_tools
+    assert (
+        probe_darling_cli_tools(env_overrides={"X86SIM_DATA": str(tmp_path / "none")}).available
+        is False
+    )
+
+    # Assert exact x86sim CLI argv shapes were emitted
+    call_args = [c[1:] for c in calls]
+    assert ["--phone", "ipad13", "pointer", "move", "10", "-5"] in call_args
+    assert ["--phone", "ipad13", "pointer", "click"] in call_args
+    assert ["--phone", "ipad13", "pointer", "button", "down"] in call_args
+    assert ["--phone", "ipad13", "pointer", "scroll", "0", "-120"] in call_args
+    assert ["--phone", "ipad13", "long-press", "@e1", "--ms", "600"] in call_args
+    assert ["serve", "--bg", "--listen", "127.0.0.1:7380", "--ttl", "2h"] in call_args
+    assert ["runtime", "delete", "24S118", "--all", "--stop", "--yes", "--json"] in call_args
+
+    # Direct parser schema rejection checks
+    with pytest.raises(HostCheckError):
+        parse_x86sim_pairs_json("{}")
+    with pytest.raises(HostCheckError):
+        parse_x86sim_runtime_delete_json("{}")
+
+
+def test_cli_native_extended_commands_and_setup_from_vm_bugfix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from simbox.cli import main
+
+    # Presets CLI works without x86sim installed
+    assert main(["native", "presets", "--platform", "watchos", "--json"]) == 0
+    presets_out = json.loads(capsys.readouterr().out)
+    assert any(p["alias"] == "watch-ultra-4" for p in presets_out)
+
+    # Create requires exactly one of --model or --preset
+    assert main(["native", "create", "dev1", "--json"]) == 1
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+    assert (
+        main(["native", "create", "dev1", "--model", "iPhone 18 Pro", "--preset", "duo", "--json"])
+        == 1
+    )
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+
+    # Verify setup-xcode --from-vm builds SshConfig cleanly (regression for _build_ssh_config args)
+    captured_ssh: dict[str, object] = {}
+
+    def fake_from_vm(ssh_client: object, **_kw: object) -> dict[str, object]:
+        captured_ssh["cfg"] = getattr(ssh_client, "config", None)
+        return {
+            "source": "vm:/Applications/Xcode.app",
+            "applesim_output": "ok",
+            "models_extracted": [],
+        }
+
+    monkeypatch.setattr("simbox.cli.setup_x86sim_xcode_parts_from_vm", fake_from_vm)
+    assert (
+        main(
+            [
+                "native",
+                "setup-xcode",
+                "--from-vm",
+                "macos27",
+                "--user",
+                "simbox",
+                "--port",
+                "2222",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] is True
+    assert captured_ssh["cfg"] is not None
+    assert getattr(captured_ssh["cfg"], "port", None) == 2222
+
+    # Verify profiles presets CLI
+    assert main(["profiles", "presets", "--json"]) == 0
+    mac_presets = json.loads(capsys.readouterr().out)
+    assert any(p["name"] == "macbook-pro-14" and p["resolution"] == "1512x982" for p in mac_presets)
+
+
+def test_native_preset_strict_validation_aliases_half_posture_and_huge_ints(
+    tmp_path: Path,
+) -> None:
+    from simbox.x86sim import (
+        _validate_int_range,
+        _validate_non_neg_int,
+        resolve_native_device_preset,
+    )
+
+    # Friendly aliases resolve cleanly
+    assert resolve_native_device_preset("apple-watch-ultra-4") is not None
+    assert resolve_native_device_preset("apple-watch-ultra-4").alias == "watch-ultra-4"  # type: ignore[union-attr]
+    assert resolve_native_device_preset("apple-vision-pro") is not None
+    assert resolve_native_device_preset("apple-vision-pro").alias == "vision-pro"  # type: ignore[union-attr]
+    assert resolve_native_device_preset("ipad-pro-13-m5") is not None
+    assert resolve_native_device_preset("ipad-pro-13-m5").alias == "ipad-pro-13"  # type: ignore[union-attr]
+
+    # Strict preset rejection (prevents passing bad preset slugs directly to x86sim --model)
+    fake_bin = tmp_path / "x86sim"
+    fake_bin.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+    client = NativeSimulatorClient(binary_path=fake_bin)
+    with pytest.raises(IphoneBridgeError, match="Unknown native simulator preset"):
+        client.create_device("baddev", "not-a-real-preset", strict_preset=True)
+
+    # Huge-int safety (must not hit CPython's 4300-digit int-to-str limit)
+    huge = 10**5000
+    with pytest.raises(HostCheckError, match="bits"):
+        _validate_non_neg_int(-huge, label="ms")
+    with pytest.raises(HostCheckError, match="bits"):
+        _validate_non_neg_int(huge, label="ms", max_value=100)
+    with pytest.raises(IphoneBridgeError, match="bits"):
+        _validate_int_range(-huge, label="steps", minimum=1, maximum=1000)
+    with pytest.raises(IphoneBridgeError, match="bits"):
+        _validate_int_range(huge, label="steps", minimum=1, maximum=1000)
+
+    # Half posture maps to 90 degrees
+    fold_res = client.fold("duo", posture="half")
+    assert fold_res["angle"] == 90.0
+    assert fold_res["posture"] == "half"
+
+
+def test_review_r1_runtime_delete_freed_bytes_dev_status_dual_rollback_and_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from simbox.x86sim import parse_x86sim_runtime_delete_json, probe_darling_cli_tools
+
+    # 1. Real x86sim rtdelete::Deleted JSON (`freed_bytes`, `all`) and blocked exit-1 handling
+    deleted_json = json.dumps(
+        {
+            "schema": 1,
+            "dir": "watchos-27.2-24S118-arm64",
+            "label": "watchOS 27.2",
+            "all": True,
+            "freed_bytes": 12 * 1024**3,
+        }
+    )
+    parsed_del = parse_x86sim_runtime_delete_json(deleted_json, build_fallback="24S118")
+    assert parsed_del.deleted is True
+    assert parsed_del.freed_bytes == 12 * 1024**3
+    assert parsed_del.to_dict()["total_reclaimable_gb"] == 12.0
+
+    # 2. probe_darling_cli_tools must not false-positive Swift from `ok Swift Build` / `Swift lldb`
+    dev_out = (
+        "missing Swift\n"
+        "ok      Swift Build   1.0\n"
+        "ok      Swift lldb    1.0\n"
+        "ok      System packages\n"
+        "missing Apple's xcresulttool\n"
+    )
+    rep_false = probe_darling_cli_tools(
+        env_overrides={"X86SIM_DATA": str(tmp_path / "none")},
+        dev_status_output=dev_out,
+    )
+    assert rep_false.swift_ready is False
+    assert rep_false.xcresulttool_ready is False
+
+    rep_true = probe_darling_cli_tools(
+        env_overrides={"X86SIM_DATA": str(tmp_path / "none")},
+        dev_status_output="ok      Swift         6.2\nok      Apple's xcresulttool  installed\n",
+    )
+    assert rep_true.swift_ready is True
+    assert rep_true.xcresulttool_ready is True
+
+    # 3. Blocked exit-1 JSON returns structured result; non-JSON exit-1 raises SubprocessError
+    fake_bin = tmp_path / "x86sim"
+    fake_bin.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+    client = NativeSimulatorClient(
+        binary_path=fake_bin, env_overrides={"X86SIM_DATA": str(tmp_path)}
+    )
+
+    blocked_json = json.dumps(
+        {
+            "schema": 1,
+            "build": "24S118",
+            "dir": "watchos-27.2-24S118-arm64",
+            "label": "watchOS 27.2",
+            "runtime_bytes": 4 * 1024**3,
+            "caches_bytes": 0,
+            "devices": [{"name": "watchu4", "state": "running"}],
+            "blocker": "watchu4 is running",
+        }
+    )
+    monkeypatch.setattr(
+        client,
+        "_run",
+        lambda args, **_kw: subprocess.CompletedProcess(
+            ["x86sim", *args], 1, stdout=blocked_json, stderr=""
+        ),
+    )
+    blocked = client.delete_runtime("24S118", yes=True)
+    assert blocked.deleted is False and blocked.blocker == "watchu4 is running"
+
+    monkeypatch.setattr(
+        client,
+        "_run",
+        lambda args, **_kw: subprocess.CompletedProcess(
+            ["x86sim", *args], 1, stdout="", stderr="runtime not found"
+        ),
+    )
+    with pytest.raises(SubprocessError, match="runtime not found"):
+        client.delete_runtime("24S118", yes=True)
+
+    # 4. Conflicting flag & timeout validation guards
+    with pytest.raises(IphoneBridgeError, match="--dry-run"):
+        client.delete_runtime("24S118", dry_run=True, yes=True)
+    with pytest.raises(HostCheckError, match="too large"):
+        client.fetch_runtime("24S118", timeout=10**5000)
+    with pytest.raises(IphoneBridgeError, match="does not accept"):
+        client.pointer("ipad13", "click", dx=1.0, dy=2.0)
+    with pytest.raises(IphoneBridgeError, match="does not accept"):
+        client.pointer("ipad13", "at", nx=0.5, ny=0.5, dx=1.0)
+    with pytest.raises(IphoneBridgeError, match="--ms"):
+        client.swipe("ipad13", direction="up", ms=200)
+    with pytest.raises(IphoneBridgeError, match="--compact"):
+        client.snapshot("ipad13", as_json=False, compact=True)
+    with pytest.raises(IphoneBridgeError, match="serve status"):
+        client.serve("status", listen="127.0.0.1:7380")
+    with pytest.raises(IphoneBridgeError, match="--control"):
+        client.serve("start", control=True)
+
+    # 5. serve start --foreground runs without 45s timeout and handles KeyboardInterrupt cleanly
+    def fake_fg_interrupt(*_a: object, **_kw: object) -> subprocess.CompletedProcess[str]:
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr("simbox.x86sim.subprocess.run", fake_fg_interrupt)
+    fg_res = client.serve("start", background=False)
+    assert fg_res["foreground"] is True and fg_res["interrupted"] is True
+
+    # 6. screenshot_dual preserves pre-existing folded file when unfolded capture fails
+    existing_folded = tmp_path / "duo-folded.png"
+    existing_folded.write_bytes(b"ORIGINAL_FOLDED")
+    valid_png = _minimal_valid_png()
+
+    shot_count = 0
+
+    def fake_dual_run(args: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        nonlocal shot_count
+        if "screenshot" in args:
+            shot_count += 1
+            if shot_count == 1:
+                Path(args[-1]).write_bytes(valid_png)
+                return subprocess.CompletedProcess(["x86sim", *args], 0, "", "")
+            raise SubprocessError("unfolded failed", cmd=["x86sim", *args], returncode=1)
+        return subprocess.CompletedProcess(["x86sim", *args], 0, "", "")
+
+    monkeypatch.setattr(client, "_run", fake_dual_run)
+    with pytest.raises(SubprocessError, match="unfolded failed"):
+        client.screenshot_dual("duo", tmp_path / "duo.png", settle_seconds=0.0)
+    assert existing_folded.read_bytes() == b"ORIGINAL_FOLDED"
+    assert not (tmp_path / "duo-unfolded.png").exists()
+    assert not list(tmp_path.glob(".simbox-*"))
+
+    # Symlink target rejected upfront before any fold() runs
+    fold_called = False
+
+    def fail_if_called(args: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        nonlocal fold_called
+        fold_called = True
+        return subprocess.CompletedProcess(["x86sim", *args], 0, "", "")
+
+    monkeypatch.setattr(client, "_run", fail_if_called)
+    (tmp_path / "sym-unfolded.png").symlink_to(existing_folded)
+    with pytest.raises(IphoneBridgeError, match="symlink or directory"):
+        client.screenshot_dual("duo", tmp_path / "sym.png", settle_seconds=0.0)
+    assert fold_called is False
+
+
+def test_review_r2_dual_commit_rollback_backup_preservation_and_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import errno
+    import os
+    import signal
+
+    from simbox.x86sim import estimate_runtime_min_free_gb, list_native_device_presets
+
+    fake_bin = tmp_path / "x86sim"
+    fake_bin.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+    client = NativeSimulatorClient(
+        binary_path=fake_bin, env_overrides={"X86SIM_DATA": str(tmp_path)}
+    )
+    valid_png = _minimal_valid_png()
+
+    def _ok_dual_run(args: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        if "screenshot" in args:
+            Path(args[-1]).write_bytes(valid_png)
+        return subprocess.CompletedProcess(["x86sim", *args], 0, "", "")
+
+    monkeypatch.setattr(client, "_run", _ok_dual_run)
+
+    # 1a. Second os.replace fails: pre-existing folded file is restored & backups cleaned up
+    dir_a = tmp_path / "case_a"
+    dir_a.mkdir()
+    folded_a = dir_a / "shot-folded.png"
+    folded_a.write_bytes(b"ORIG_FOLDED_A")
+    real_replace = os.replace
+    replace_calls = 0
+
+    def fail_second_replace(src: str, dst: str, **kwargs: object) -> None:
+        nonlocal replace_calls
+        replace_calls += 1
+        if replace_calls == 2:
+            raise OSError(errno.EIO, "simulated disk error on second file")
+        real_replace(src, dst, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr("simbox.x86sim.os.replace", fail_second_replace)
+    with pytest.raises(IphoneBridgeError, match="simulated disk error"):
+        client.screenshot_dual("duo", dir_a / "shot.png", settle_seconds=0.0)
+    assert folded_a.read_bytes() == b"ORIG_FOLDED_A"
+    assert not (dir_a / "shot-unfolded.png").exists()
+    assert not list(dir_a.glob(".simbox-*"))
+
+    # 1b. Second os.replace fails: newly created folded file (no backup) is unlinked cleanly
+    dir_b = tmp_path / "case_b"
+    dir_b.mkdir()
+    replace_calls = 0
+    with pytest.raises(IphoneBridgeError, match="simulated disk error"):
+        client.screenshot_dual("duo", dir_b / "shot.png", settle_seconds=0.0)
+    assert not (dir_b / "shot-folded.png").exists()
+    assert not (dir_b / "shot-unfolded.png").exists()
+    assert not list(dir_b.glob(".simbox-*"))
+
+    # 1c. Restore os.replace also raises OSError: backup is preserved on disk & path reported
+    dir_c = tmp_path / "case_c"
+    dir_c.mkdir()
+    folded_c = dir_c / "shot-folded.png"
+    folded_c.write_bytes(b"ORIG_FOLDED_C")
+    replace_calls = 0
+
+    def fail_second_and_restore(src: str, dst: str, **kwargs: object) -> None:
+        nonlocal replace_calls
+        replace_calls += 1
+        if replace_calls == 2:
+            raise OSError(errno.EIO, "commit failed")
+        if replace_calls == 3:
+            raise OSError(errno.EROFS, "restore failed")
+        real_replace(src, dst, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr("simbox.x86sim.os.replace", fail_second_and_restore)
+    with pytest.raises(IphoneBridgeError, match=r"backup preserved at .*\.simbox-bak-"):
+        client.screenshot_dual("duo", dir_c / "shot.png", settle_seconds=0.0)
+    preserved = list(dir_c.glob(".simbox-bak-*.png"))
+    assert len(preserved) == 1
+    assert preserved[0].read_bytes() == b"ORIG_FOLDED_C"
+    monkeypatch.setattr("simbox.x86sim.os.replace", real_replace)
+
+    # 2a. Partial temp file written before _run fails is still unlinked in finally
+    dir_d = tmp_path / "case_d"
+    dir_d.mkdir()
+
+    def partial_then_fail(args: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        if "screenshot" in args:
+            Path(args[-1]).write_bytes(b"PARTIAL_BYTES")
+            raise SubprocessError("crash after partial write", cmd=args, returncode=1)
+        return subprocess.CompletedProcess(["x86sim", *args], 0, "", "")
+
+    monkeypatch.setattr(client, "_run", partial_then_fail)
+    with pytest.raises(SubprocessError, match="crash after partial write"):
+        client.screenshot_dual("duo", dir_d / "shot.png", settle_seconds=0.0)
+    assert not list(dir_d.glob(".simbox-*"))
+
+    # 2b. Invalid PNG surfaces validate_png_file_with_identity's "reason"
+    def bad_png_run(args: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        if "screenshot" in args:
+            Path(args[-1]).write_bytes(b"NOT_A_PNG_AT_ALL")
+        return subprocess.CompletedProcess(["x86sim", *args], 0, "", "")
+
+    monkeypatch.setattr(client, "_run", bad_png_run)
+    with pytest.raises(IphoneBridgeError, match="file_too_small"):
+        client.screenshot_dual("duo", dir_d / "bad.png", settle_seconds=0.0)
+    assert not list(dir_d.glob(".simbox-*"))
+
+    # 2c. _open_dir_fd_no_follow OSError translated to IphoneBridgeError
+    monkeypatch.setattr(
+        "simbox.x86sim._open_dir_fd_no_follow",
+        lambda _p: (_ for _ in ()).throw(OSError(errno.ELOOP, "symlink loop")),
+    )
+    with pytest.raises(IphoneBridgeError, match="Failed to prepare screenshot directory"):
+        client.screenshot_dual("duo", dir_d / "eloop.png", settle_seconds=0.0)
+
+    # 3. serve start --foreground accepts direct POSIX -SIGINT exit code
+    monkeypatch.setattr(
+        "simbox.x86sim.subprocess.run",
+        lambda argv, **_kw: subprocess.CompletedProcess(argv, -int(signal.SIGINT)),
+    )
+    sig_res = client.serve("start", background=False)
+    assert sig_res["foreground"] is True
+    assert sig_res["interrupted"] is True
+    assert sig_res["returncode"] == -int(signal.SIGINT)
+
+    # 4. Programmatic non-string guards raise structured errors instead of AttributeError
+    with pytest.raises(HostCheckError, match="Invalid preset platform"):
+        list_native_device_presets(123)  # type: ignore[arg-type]
+    with pytest.raises(HostCheckError, match="Invalid platform name"):
+        estimate_runtime_min_free_gb("24S118", platform_name=123)  # type: ignore[arg-type]
+    with pytest.raises(IphoneBridgeError, match="Unsupported foldable posture"):
+        client.fold("duo", posture=123)  # type: ignore[arg-type]
+
+    # 5. Catalog-unavailable fetch uses conservative disk guard (14 GiB blocked, 20 GiB ok)
+    monkeypatch.setattr(
+        client,
+        "list_runtimes",
+        lambda *_a, **_kw: (_ for _ in ()).throw(HostCheckError("catalog timeout")),
+    )
+    usage_14 = type("U", (), {"free": 14 * 1024**3, "total": 100 * 1024**3, "used": 86 * 1024**3})()
+    monkeypatch.setattr("simbox.x86sim.shutil.disk_usage", lambda _p: usage_14)
+    with pytest.raises(DiskSpaceError, match=r"18\.0 GiB peak"):
+        client.fetch_runtime("24S118")
+
+    # 6. type_text redacts typed secret from SubprocessError message, cmd, and stderr
+    secret = "SuperSecretP@ssw0rd!"
+    monkeypatch.setattr(
+        client,
+        "_run",
+        lambda args, **_kw: (_ for _ in ()).throw(
+            SubprocessError(
+                f"x86sim failed with {secret}",
+                cmd=["x86sim", *args],
+                returncode=1,
+                stderr=f"echoed {secret}",
+            )
+        ),
+    )
+    with pytest.raises(SubprocessError) as exc_info:
+        client.type_text("iphone18", secret)
+    assert secret not in str(exc_info.value)
+    assert secret not in (exc_info.value.stderr or "")
+    assert all(secret not in tok for tok in (exc_info.value.cmd or []))
+    assert "<redacted>" in (exc_info.value.cmd or [])
+
+
+def test_review_r3_dual_rollback_unlink_and_lstat_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import errno
+    import os
+
+    fake_bin = tmp_path / "x86sim"
+    fake_bin.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+    client = NativeSimulatorClient(
+        binary_path=fake_bin, env_overrides={"X86SIM_DATA": str(tmp_path)}
+    )
+    valid_png = _minimal_valid_png()
+
+    def _ok_dual_run(args: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        if "screenshot" in args:
+            Path(args[-1]).write_bytes(valid_png)
+        return subprocess.CompletedProcess(["x86sim", *args], 0, "", "")
+
+    monkeypatch.setattr(client, "_run", _ok_dual_run)
+    real_replace = os.replace
+    real_unlink = os.unlink
+    real_lstat = os.lstat
+
+    # 1. Rollback unlink OSError on newly created destination is surfaced
+    dir_e = tmp_path / "case_e"
+    dir_e.mkdir()
+    replace_calls = 0
+
+    def fail_second_only(src: str, dst: str, **kwargs: object) -> None:
+        nonlocal replace_calls
+        replace_calls += 1
+        if replace_calls == 2:
+            raise OSError(errno.EIO, "second commit failed")
+        real_replace(src, dst, **kwargs)  # type: ignore[arg-type]
+
+    def fail_dest_unlink(path: object, **kwargs: object) -> None:
+        if path == "shot-folded.png":
+            raise OSError(errno.EPERM, "unlink denied")
+        real_unlink(path, **kwargs)  # type: ignore[arg-type]
+
+    with monkeypatch.context() as mp:
+        mp.setattr("simbox.x86sim.os.replace", fail_second_only)
+        mp.setattr("simbox.x86sim.os.unlink", fail_dest_unlink)
+        with pytest.raises(
+            IphoneBridgeError, match=r"failed to remove newly created .*shot-folded\.png"
+        ):
+            client.screenshot_dual("duo", dir_e / "shot.png", settle_seconds=0.0)
+
+    # 2. Rollback lstat OSError on newly created destination (no backup) is surfaced
+    dir_f = tmp_path / "case_f"
+    dir_f.mkdir()
+    replace_calls = 0
+    lstat_folded_calls = 0
+
+    def fail_rollback_lstat(path: object, **kwargs: object) -> os.stat_result:
+        nonlocal lstat_folded_calls
+        if path == "shot-folded.png":
+            lstat_folded_calls += 1
+            # 1st call is upfront check; 2nd call is during rollback
+            if lstat_folded_calls >= 2:
+                raise OSError(errno.EACCES, "stat denied")
+        return real_lstat(path, **kwargs)  # type: ignore[arg-type]
+
+    with monkeypatch.context() as mp:
+        mp.setattr("simbox.x86sim.os.replace", fail_second_only)
+        mp.setattr("simbox.x86sim.os.lstat", fail_rollback_lstat)
+        with pytest.raises(
+            IphoneBridgeError, match=r"could not inspect newly created .*shot-folded\.png"
+        ):
+            client.screenshot_dual("duo", dir_f / "shot.png", settle_seconds=0.0)

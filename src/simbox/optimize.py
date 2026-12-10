@@ -32,6 +32,14 @@ OPTIMAL_REIMS_VGPU_LOG_LEVEL = (
     "warn,reims_vgpu_vulkan::rt_platform=info,reims_vgpu_vulkan::device_choice=info"
 )
 RECOMMENDED_MESA_SHADER_CACHE_MAX_SIZE = "4G"
+RECOMMENDED_NVIDIA_SHADER_CACHE_SIZE = "4294967296"
+_SYS_PCI_DEVICES_ROOT = Path("/sys/bus/pci/devices")
+_PCI_DISPLAY_CLASS_PREFIX = "0x03"
+_PCI_VENDOR_MAP: dict[str, str] = {
+    "0x10de": "nvidia",
+    "0x1002": "amd",
+    "0x8086": "intel",
+}
 DEFAULT_Q35_CPU_FLAGS = "+ssse3,+sse4.2,+popcnt,+avx,+aes,+xsave,+xsaveopt,check"
 SAFE_X86_EXTRA_CPU_FLAGS: tuple[tuple[str, str], ...] = (
     ("clflushopt", "+clflushopt"),
@@ -683,6 +691,44 @@ def pin_vm_threads(
         other_threads_pinned=other_threads_pinned,
         io_cpus=tuple(io_cpus),
     )
+
+
+def detect_host_gpu_vendors(
+    *,
+    pci_root: Path | None = None,
+) -> tuple[str, ...]:
+    """Detect installed PCI display GPU vendors ('amd', 'intel', 'nvidia') without subprocesses."""
+    root = _SYS_PCI_DEVICES_ROOT if pci_root is None else pci_root
+    try:
+        entries = sorted(root.iterdir())
+    except OSError:
+        return ()
+
+    vendors: list[str] = []
+    seen: set[str] = set()
+    for dev_dir in entries:
+        try:
+            cls_raw = (
+                _read_bounded_proc_bytes(dev_dir / "class", _MAX_SYSFS_BYTES)
+                .decode("ascii", errors="ignore")
+                .strip()
+                .lower()
+            )
+            if not cls_raw.startswith(_PCI_DISPLAY_CLASS_PREFIX):
+                continue
+            ven_raw = (
+                _read_bounded_proc_bytes(dev_dir / "vendor", _MAX_SYSFS_BYTES)
+                .decode("ascii", errors="ignore")
+                .strip()
+                .lower()
+            )
+        except OSError:
+            continue
+        vendor = _PCI_VENDOR_MAP.get(ven_raw)
+        if vendor is not None and vendor not in seen:
+            seen.add(vendor)
+            vendors.append(vendor)
+    return tuple(vendors)
 
 
 def read_host_cpuinfo_flags(cpuinfo_path: Path = Path("/proc/cpuinfo")) -> set[str]:
@@ -2125,11 +2171,23 @@ def optimize_vm(
             if (tune_log_level and cur_log_level != OPTIMAL_REIMS_VGPU_LOG_LEVEL)
             else None
         )
-        req_env = (
-            {"MESA_SHADER_CACHE_MAX_SIZE": RECOMMENDED_MESA_SHADER_CACHE_MAX_SIZE}
-            if (shader_cache and cur_shader_cache != RECOMMENDED_MESA_SHADER_CACHE_MAX_SIZE)
-            else None
-        )
+        req_env: dict[str, str] | None = None
+        if shader_cache:
+            env_updates: dict[str, str] = {}
+            if cur_shader_cache != RECOMMENDED_MESA_SHADER_CACHE_MAX_SIZE:
+                env_updates["MESA_SHADER_CACHE_MAX_SIZE"] = RECOMMENDED_MESA_SHADER_CACHE_MAX_SIZE
+            if "nvidia" in detect_host_gpu_vendors():
+                if extra_env_tbl.get("__GL_SHADER_DISK_CACHE") != "1":
+                    env_updates["__GL_SHADER_DISK_CACHE"] = "1"
+                if (
+                    extra_env_tbl.get("__GL_SHADER_DISK_CACHE_SIZE")
+                    != RECOMMENDED_NVIDIA_SHADER_CACHE_SIZE
+                ):
+                    env_updates["__GL_SHADER_DISK_CACHE_SIZE"] = (
+                        RECOMMENDED_NVIDIA_SHADER_CACHE_SIZE
+                    )
+            if env_updates:
+                req_env = env_updates
 
         if any(x is not None for x in (cpus, memory_gb, disk_controller, req_log_level, req_env)):
             vm_manager.set_vm_options(
@@ -2150,9 +2208,7 @@ def optimize_vm(
             if req_log_level is not None:
                 applied_parts.append("log_level=optimal")
             if req_env is not None:
-                applied_parts.append(
-                    f"MESA_SHADER_CACHE_MAX_SIZE={RECOMMENDED_MESA_SHADER_CACHE_MAX_SIZE}"
-                )
+                applied_parts.extend(f"{k}={v}" for k, v in req_env.items())
             steps.append(
                 OptimizeStep(
                     name="vm_settings",

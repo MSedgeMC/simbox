@@ -3020,3 +3020,77 @@ class TestWave4AmdAvicDoctorHint:
         res_no_cpu_avic = _check_kvm_tuning()
         assert res_no_cpu_avic.severity is Severity.OK
         assert "kvm_amd.avic=1" not in res_no_cpu_avic.detail
+
+
+class TestMultiVendorKvmAndZramDoctor:
+    def test_intel_apicv_ept_arm64_and_zram_probes(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from simbox.doctor import _check_kvm_tuning
+
+        thp = tmp_path / "thp"
+        thp.write_text("always [madvise] never\n", encoding="utf-8")
+        apicv = tmp_path / "enable_apicv"
+        apicv.write_text("N\n", encoding="utf-8")
+        ept = tmp_path / "ept"
+        ept.write_text("Y\n", encoding="utf-8")
+        swaps = tmp_path / "swaps"
+        swaps.write_text(
+            "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n"
+            "/dev/zram0                              partition\t15625212\t0\t\t100\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr("simbox.doctor._SYS_THP_ENABLED", thp)
+        monkeypatch.setattr("simbox.doctor._SYS_KVM_INTEL_APICV", apicv)
+        monkeypatch.setattr("simbox.doctor._SYS_KVM_INTEL_EPT", ept)
+        monkeypatch.setattr("simbox.doctor._PROC_SWAPS", swaps)
+
+        res = _check_kvm_tuning()
+        assert res.severity is Severity.OK
+        assert "intel_apicv=N" in res.detail
+        assert "kvm_intel.enable_apicv=1" in res.detail
+        assert "intel_ept=Y" in res.detail
+        assert "zram=active" in res.detail
+
+        apicv.write_text("Y\n", encoding="utf-8")
+        swaps.write_text(
+            "Filename\tType\tSize\tUsed\tPriority\n/swapfile file 1024 0 -2\n",
+            encoding="utf-8",
+        )
+        fake_kvm = tmp_path / "kvm"
+        fake_kvm.write_text("", encoding="utf-8")
+        monkeypatch.setattr("simbox.doctor._DEV_KVM", fake_kvm)
+        monkeypatch.setattr("simbox.doctor.platform.system", lambda: "Linux")
+        monkeypatch.setattr("simbox.doctor.platform.machine", lambda: "aarch64")
+        res_arm = _check_kvm_tuning()
+        assert "kvm_intel.enable_apicv=1" not in res_arm.detail
+        assert "arm64_kvm=native" in res_arm.detail
+        assert "zram=inactive" in res_arm.detail
+
+        # No arm64_kvm=native on Darwin or without /dev/kvm
+        monkeypatch.setattr("simbox.doctor.platform.system", lambda: "Darwin")
+        res_darwin = _check_kvm_tuning()
+        assert "arm64_kvm=native" not in res_darwin.detail
+
+        monkeypatch.setattr("simbox.doctor.platform.system", lambda: "Linux")
+        monkeypatch.setattr("simbox.doctor._DEV_KVM", tmp_path / "no-kvm")
+        res_nokvm = _check_kvm_tuning()
+        assert "arm64_kvm=native" not in res_nokvm.detail
+
+        # Readable /proc/swaps alone must NOT mask unavailable KVM/THP sysfs probes
+        monkeypatch.setattr("simbox.doctor._SYS_THP_ENABLED", tmp_path / "missing-thp")
+        monkeypatch.setattr("simbox.doctor._SYS_KVM_INTEL_APICV", tmp_path / "missing-apicv")
+        monkeypatch.setattr("simbox.doctor._SYS_KVM_INTEL_EPT", tmp_path / "missing-ept")
+        res_swaps_only = _check_kvm_tuning()
+        assert "unavailable" in res_swaps_only.summary
+        assert "zram=inactive" in res_swaps_only.detail
+
+        # ARM64 Linux with /dev/kvm present but unreadable sysfs still reports unavailable
+        # while retaining arm64_kvm=native in detail
+        monkeypatch.setattr("simbox.doctor._DEV_KVM", fake_kvm)
+        monkeypatch.setattr("simbox.doctor._SYS_KVM_HALT_POLL_NS", tmp_path / "missing-hp")
+        monkeypatch.setattr("simbox.doctor._SYS_KVM_AMD_AVIC", tmp_path / "missing-avic")
+        monkeypatch.setattr("simbox.doctor._SYS_THP_SHMEM_ENABLED", tmp_path / "missing-shmem")
+        res_arm_unavail = _check_kvm_tuning()
+        assert "unavailable" in res_arm_unavail.summary
+        assert "arm64_kvm=native" in res_arm_unavail.detail
