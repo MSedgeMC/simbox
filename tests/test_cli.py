@@ -1405,7 +1405,7 @@ class TestWave4LazyCliAndIphoneDuoCommands:
             "forbidden = [\n"
             "    'simbox.benchmark', 'simbox.doctor', 'simbox.drivers',\n"
             "    'simbox.engine', 'simbox.iphone', 'simbox.macos27',\n"
-            "    'simbox.optimize', 'simbox.smoke', 'simbox.vm',\n"
+            "    'simbox.optimize', 'simbox.smoke', 'simbox.turbo', 'simbox.vm', 'simbox.x86sim',\n"
             "    'importlib.resources', 'http.client', 'urllib.request',\n"
             "    'ssl', 'tarfile',\n"
             "]\n"

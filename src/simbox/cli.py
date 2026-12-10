@@ -5,6 +5,7 @@ import contextlib
 import importlib
 import json
 import math
+import os
 import re
 import sys
 from collections.abc import Iterator, Sequence
@@ -31,6 +32,16 @@ if TYPE_CHECKING:
     from simbox.profiles import VmProfile
     from simbox.smoke import SmokeTestResult
     from simbox.vm import VmWakeResult
+    from simbox.x86sim import (
+        NativeBenchmarkResult,
+        NativeBootResult,
+        X86SimDevice,
+        X86SimDeviceModel,
+        X86SimGpuReport,
+        X86SimInstallStatus,
+        X86SimReadiness,
+        X86SimRuntime,
+    )
 
 _DISK_CONTROLLER_CHOICES: tuple[str, ...] = ("ahci", "nvme", "virtio")
 
@@ -75,6 +86,19 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     "get_vm_record": ("simbox.vm", "get_vm_record"),
     "parse_snapshot_list": ("simbox.vm", "parse_snapshot_list"),
     "validate_vm_name": ("simbox.vm", "validate_vm_name"),
+    "NativeSimulatorClient": ("simbox.x86sim", "NativeSimulatorClient"),
+    "describe_gpu_transport": ("simbox.x86sim", "describe_gpu_transport"),
+    "get_x86sim_status": ("simbox.x86sim", "get_x86sim_status"),
+    "has_usable_udmabuf": ("simbox.x86sim", "has_usable_udmabuf"),
+    "install_x86sim": ("simbox.x86sim", "install_x86sim"),
+    "setup_x86sim_xcode_parts": ("simbox.x86sim", "setup_x86sim_xcode_parts"),
+    "setup_x86sim_xcode_parts_from_vm": ("simbox.x86sim", "setup_x86sim_xcode_parts_from_vm"),
+    "register_turbo_parsers": ("simbox._turbo_cli", "register_turbo_parsers"),
+    "handle_host_command": ("simbox._turbo_cli", "handle_host_command"),
+    "handle_turbo_command": ("simbox._turbo_cli", "handle_turbo_command"),
+    "handle_dev_command": ("simbox._turbo_cli", "handle_dev_command"),
+    "NativeTurboClient": ("simbox.turbo", "NativeTurboClient"),
+    "audit_host_turbo": ("simbox.turbo", "audit_host_turbo"),
 }
 
 
@@ -226,6 +250,175 @@ def _format_engine_status(status: EngineStatus) -> str:
         lines.append("  Warnings:")
         for warning in status.warnings:
             lines.append(f"    - {warning}")
+    return "\n".join(lines)
+
+
+def _format_x86sim_install_status(status: X86SimInstallStatus) -> str:
+    state = "installed" if status.installed else "not installed"
+    rows: list[tuple[str, str]] = [
+        ("Binary", str(status.binary_path) if status.binary_path else "not found"),
+        ("Version", status.version or "-"),
+        ("Tag", status.tag or "-"),
+        ("Source", status.source or "-"),
+        ("Host", status.host_note or ("supported" if status.host_supported else "unsupported")),
+    ]
+    if status.sha256:
+        rows.append(("SHA-256", status.sha256))
+    if status.installed_at:
+        rows.append(("Installed At", status.installed_at))
+    width = max(len(label) for label, _ in rows) + 1
+    lines = [f"x86sim native engine: {state}"]
+    for label, value in rows:
+        lines.append(f"  {f'{label}:':<{width}} {value}")
+    return "\n".join(lines)
+
+
+def _format_native_readiness(report: X86SimReadiness) -> str:
+    state = (
+        "READY"
+        if report.ready
+        else (
+            "HOST READY (missing assets)"
+            if (report.host_capable and report.missing_assets)
+            else "NOT READY"
+        )
+    )
+    lines = [
+        f"simbox native (x86sim) — {state}",
+        f"  Binary:      {report.binary_path or '-'}",
+        f"  Darling:     {report.darling_mode}",
+        f"  GPU:         {report.gpu_summary or '-'}",
+        f"  AOT:         {'available' if report.aot_available else 'unavailable'}",
+        f"  Can Boot:    {'yes' if report.can_boot_now else 'no'}",
+        "",
+    ]
+    badges = {"ok": "[OK]  ", "warn": "[WARN]", "fail": "[FAIL]"}
+    for item in report.checks:
+        lines.append(f"{badges.get(item.level, '[INFO]')} {item.name:<24} {item.detail}")
+        if item.fix and item.level != "ok":
+            lines.append(f"       Hint: {item.fix}")
+    if report.boot_blockers:
+        lines.append("")
+        lines.append("Boot blockers:")
+        for blocker in report.boot_blockers:
+            lines.append(f"  - {blocker}")
+    return "\n".join(lines)
+
+
+def _format_native_gpu_report(report: X86SimGpuReport) -> str:
+    describe_fn = _resolve_attr("describe_gpu_transport")
+    lines: list[str] = []
+    if report.phone:
+        cfg_label = report.configured_label or report.configured_gpu or "auto"
+        renders_suffix = f" (rendering on {report.renders_on})" if report.renders_on else ""
+        lines.append(f"Device {report.phone}: configured={cfg_label}{renders_suffix}")
+        if report.needs_restart:
+            lines.append("  Note: restart the device to apply the new GPU selection.")
+    if not report.gpus:
+        lines.append("No Vulkan GPUs detected.")
+        return "\n".join(lines)
+    lines.append(f"{'#':<3} {'VENDOR':<8} {'TYPE':<11} {'AUTO':<6} {'NAME':<36} DRIVER")
+    lines.append("-" * 92)
+    for gpu in report.gpus:
+        auto_str = "yes" if gpu.is_auto else "-"
+        lines.append(
+            f"{gpu.index:<3} {gpu.vendor:<8} {gpu.gpu_type:<11} {auto_str:<6} "
+            f"{gpu.name:<36} {gpu.driver}"
+        )
+    auto = report.auto_gpu
+    if auto is not None:
+        udmabuf_ok = _resolve_attr("has_usable_udmabuf")()
+        transport = describe_fn(auto.vendor, udmabuf_shared=udmabuf_ok)
+        lines.append("")
+        lines.append(f"Default transport ({auto.vendor}): {transport}")
+    if report.cpu_missing:
+        lines.append(f"Note: {report.cpu_missing}")
+    return "\n".join(lines)
+
+
+def _format_native_devices(devices: Sequence[X86SimDevice]) -> str:
+    if not devices:
+        return "No Linux-native iOS Simulator devices created yet."
+    lines = [
+        f"{'NAME':<20} {'STATE':<10} {'MODEL':<26} {'OS':<8} {'RAM MB':<8} GPU",
+        "-" * 92,
+    ]
+    for dev in devices:
+        ram_str = f"{dev.memory_mb:.0f}" if dev.memory_mb > 0 else "-"
+        gpu_str = dev.gpu_name or "-"
+        lines.append(
+            f"{dev.name:<20} {dev.state:<10} {dev.model:<26} {dev.os_version:<8} "
+            f"{ram_str:<8} {gpu_str}"
+        )
+    return "\n".join(lines)
+
+
+def _format_native_models(models: Sequence[X86SimDeviceModel]) -> str:
+    if not models:
+        return "No simulator device models found."
+    lines = [
+        f"{'MODEL':<34} {'IDENTIFIER':<16} {'RESOLUTION':<12} {'SCALE':<6} PLATFORM",
+        "-" * 82,
+    ]
+    for model in models:
+        lines.append(
+            f"{model.name:<34} {model.identifier:<16} {model.resolution:<12} "
+            f"@{model.scale}x    {model.platform}"
+        )
+    return "\n".join(lines)
+
+
+def _format_native_runtimes(runtimes: Sequence[X86SimRuntime]) -> str:
+    if not runtimes:
+        return "No Apple simulator runtimes found."
+    lines = [
+        f"{'BUILD':<12} {'VERSION':<8} {'PLAT':<8} {'SIZE':<9} {'LOCAL':<7} NAME",
+        "-" * 88,
+    ]
+    for rt in runtimes:
+        local_str = "yes" if rt.downloaded else "no"
+        alt_suffix = f" [alt of {rt.alt_of}]" if rt.alt_of else ""
+        lines.append(
+            f"{rt.build:<12} {rt.version or '-':<8} {rt.platform:<8} "
+            f"{rt.size_gb:>5.1f} GB  {local_str:<7} {rt.name}{alt_suffix}"
+        )
+    return "\n".join(lines)
+
+
+def _format_native_boot(result: NativeBootResult) -> str:
+    parts = [
+        f"Native simulator {result.device}: {result.state} in {result.elapsed_seconds:.2f}s",
+    ]
+    if result.reached_home:
+        parts.append("home screen ready")
+    if result.memory_mb is not None and result.memory_mb > 0:
+        parts.append(f"{result.memory_mb:.0f} MiB RAM")
+    if result.gpu_name:
+        parts.append(f"GPU: {result.gpu_name}")
+    return " | ".join(parts)
+
+
+def _format_native_benchmark(result: NativeBenchmarkResult) -> str:
+    fps_str = f"{result.fps:.1f} fps" if result.fps is not None else "unavailable"
+    os_raw = result.os_version.strip()
+    if not os_raw:
+        os_label = "unknown OS"
+    elif " " in os_raw or any(
+        os_raw.lower().startswith(p) for p in ("ios", "ipados", "watchos", "tvos", "visionos")
+    ):
+        os_label = os_raw
+    else:
+        os_label = f"iOS {os_raw}"
+    lines = [
+        f"Native Simulator Benchmark — {result.device} ({result.model}, {os_label})",
+        f"  GPU:               {result.gpu_name or 'unknown'} ({result.gpu_vendor})",
+        f"  GPU Buffers:       {result.gpu_buffers or 'unknown'}",
+        f"  Memory (RSS):      {result.memory_mb:.1f} MiB ({result.processes} processes)",
+        f"  GPU Memory:        {result.gpu_memory_mb:.1f} MiB",
+        f"  Screenshot Median: {result.screenshot_median_ms:.1f} ms "
+        f"(samples: {', '.join(f'{s:.1f}ms' for s in result.screenshot_samples_ms)})",
+        f"  Peak 1s FPS:       {fps_str}",
+    ]
     return "\n".join(lines)
 
 
@@ -1364,6 +1557,292 @@ def _register_drivers_parsers(
     drivers_stage.add_argument("--json", action="store_true", help="Output JSON.")
 
 
+def _register_native_parsers(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
+) -> None:
+    native_parser = subparsers.add_parser(
+        "native",
+        help=(
+            "Fast Linux-native iOS 27.2+ Simulator backend via x86sim "
+            "(zero macOS VM, Intel/AMD/NVIDIA/CPU Vulkan)."
+        ),
+    )
+    native_sub = native_parser.add_subparsers(dest="native_cmd", required=True)
+
+    native_status = native_sub.add_parser(
+        "status",
+        help="Check Linux-native x86sim host readiness, GPU transport, Darling mode, and runtimes.",
+    )
+    native_status.add_argument(
+        "--no-aot",
+        action="store_true",
+        help="Skip scanning runtime AOT image status for a faster check.",
+    )
+    native_status.add_argument("--json", action="store_true", help="Output JSON.")
+
+    native_gpus = native_sub.add_parser(
+        "gpus",
+        help="List host Vulkan GPUs (Intel/AMD/NVIDIA/CPU) or configure a device's GPU.",
+    )
+    native_gpus.add_argument("--device", default=None, help="Target native device name.")
+    native_gpus.add_argument(
+        "--set",
+        dest="gpu_selector",
+        default=None,
+        help="Assign GPU for --device (auto, cpu, nvidia, amd, intel, or GPU id).",
+    )
+    native_gpus.add_argument("--json", action="store_true", help="Output JSON.")
+
+    native_setup = native_sub.add_parser(
+        "setup-xcode",
+        help=(
+            "Extract Apple's SimulatorHID & CoreSimulatorBridge from user-supplied Xcode "
+            "(.xip, .app, .pkg, or an existing simbox macOS VM)."
+        ),
+    )
+    native_setup.add_argument("--xip", default=None, help="Path to local Xcode.xip.")
+    native_setup.add_argument("--pkg", default=None, help="Path to local XcodeSystemResources.pkg.")
+    native_setup.add_argument("--xcode-app", default=None, help="Path to local Xcode.app.")
+    native_setup.add_argument(
+        "--from-vm",
+        default=None,
+        help="Copy XcodeSystemResources.pkg read-only over SSH from a running simbox macOS VM.",
+    )
+    native_setup.add_argument(
+        "--no-3d-models",
+        action="store_true",
+        help="Skip optional 3D device model extraction (e.g. iPhone Duo V68.usdz).",
+    )
+    native_setup.add_argument(
+        "--timeout",
+        type=float,
+        default=600.0,
+        help="Extraction timeout in seconds (default: 600).",
+    )
+    _add_ssh_options(native_setup)
+    native_setup.add_argument("--json", action="store_true", help="Output JSON.")
+
+    native_rt = native_sub.add_parser("runtime", help="List or fetch Apple 27.x runtimes.")
+    native_rt_sub = native_rt.add_subparsers(dest="native_runtime_cmd", required=True)
+
+    rt_list = native_rt_sub.add_parser("list", help="List Apple 27.x simulator runtimes.")
+    rt_list.add_argument(
+        "platform",
+        nargs="?",
+        default="ios",
+        choices=("ios", "tvos", "watchos", "xros", "visionos", "all"),
+        help="Platform filter (default: ios).",
+    )
+    rt_list.add_argument("--json", action="store_true", help="Output JSON.")
+
+    rt_fetch = native_rt_sub.add_parser(
+        "fetch",
+        help="Download and unpack an Apple simulator runtime build (no Apple ID required).",
+    )
+    rt_fetch.add_argument("build", help="Apple runtime build ID (e.g. 24B8117 or 24B91016s).")
+    rt_fetch.add_argument(
+        "--min-free-gb",
+        type=float,
+        default=45.0,
+        help="Required peak free GiB guard before download (default: 45).",
+    )
+    rt_fetch.add_argument(
+        "--timeout",
+        type=float,
+        default=3600.0,
+        help="Download + unpack timeout in seconds (default: 3600).",
+    )
+    rt_fetch.add_argument("--json", action="store_true", help="Output JSON.")
+
+    native_models = native_sub.add_parser(
+        "models",
+        help="List supported native simulator device models (iPhone 18 Pro, iPhone Duo, iPad Pro).",
+    )
+    native_models.add_argument(
+        "--platform",
+        default=None,
+        choices=("ios", "tvos", "watchos", "visionos", "xros", "all"),
+        help="Optional platform filter.",
+    )
+    native_models.add_argument("--json", action="store_true", help="Output JSON.")
+
+    native_devices = native_sub.add_parser("devices", help="List created native simulator devices.")
+    native_devices.add_argument("--json", action="store_true", help="Output JSON.")
+
+    native_create = native_sub.add_parser("create", help="Create a new native simulator device.")
+    native_create.add_argument("name", help="Device name (e.g. iphone18, duo).")
+    native_create.add_argument(
+        "--model",
+        required=True,
+        help="Device model name (e.g. 'iPhone 18 Pro', 'iPhone Duo', 'iPad Pro 13-inch (M5)').",
+    )
+    native_create.add_argument(
+        "--gpu",
+        default=None,
+        help="Optional GPU selector (auto, cpu, nvidia, amd, intel, or GPU id).",
+    )
+    native_create.add_argument("--json", action="store_true", help="Output JSON.")
+
+    native_delete = native_sub.add_parser("delete", help="Delete a native simulator device.")
+    native_delete.add_argument("name", help="Device name.")
+    native_delete.add_argument(
+        "--stop",
+        action="store_true",
+        help="Stop the device first if it is currently running.",
+    )
+    native_delete.add_argument("--json", action="store_true", help="Output JSON.")
+
+    native_boot = native_sub.add_parser("boot", help="Boot a native simulator device.")
+    native_boot.add_argument("name", help="Device name.")
+    native_boot.add_argument(
+        "--no-wait-home",
+        action="store_true",
+        help="Return immediately after starting without waiting for Home Screen.",
+    )
+    native_boot.add_argument(
+        "--wait-slot",
+        type=int,
+        default=0,
+        help="Seconds to wait for a host memory/limit slot before refusing boot (default: 0).",
+    )
+    native_boot.add_argument(
+        "--timeout",
+        type=float,
+        default=180.0,
+        help="Seconds to wait for Home Screen readiness (default: 180).",
+    )
+    native_boot.add_argument(
+        "--gpu",
+        default=None,
+        help="Optional GPU selector to set before booting (auto, cpu, nvidia, amd, intel, id).",
+    )
+    native_boot.add_argument("--json", action="store_true", help="Output JSON.")
+
+    native_stop = native_sub.add_parser("stop", help="Stop a running native simulator device.")
+    native_stop.add_argument("name", help="Device name.")
+    native_stop.add_argument("--json", action="store_true", help="Output JSON.")
+
+    native_install = native_sub.add_parser(
+        "install",
+        help="Install a simulator .app, .ipa, .xcarchive, or archive onto a native device.",
+    )
+    native_install.add_argument("name", help="Device name.")
+    native_install.add_argument("app_path", help="Local path to .app / .ipa / .xcarchive / zip.")
+    native_install.add_argument(
+        "--timeout",
+        type=float,
+        default=300.0,
+        help="Install timeout in seconds (default: 300).",
+    )
+    native_install.add_argument("--json", action="store_true", help="Output JSON.")
+
+    native_launch = native_sub.add_parser("launch", help="Launch an installed app by bundle ID.")
+    native_launch.add_argument("name", help="Device name.")
+    native_launch.add_argument("bundle_id", help="App bundle identifier.")
+    native_launch.add_argument(
+        "--terminate",
+        action="store_true",
+        help="Terminate an already running instance before launching.",
+    )
+    native_launch.add_argument(
+        "--timeout",
+        type=float,
+        default=60.0,
+        help="Launch timeout in seconds (default: 60).",
+    )
+    native_launch.add_argument("--json", action="store_true", help="Output JSON.")
+
+    native_open_url = native_sub.add_parser("open-url", help="Open a URL or deep link on a device.")
+    native_open_url.add_argument("name", help="Device name.")
+    native_open_url.add_argument("url", help="URL or custom scheme deep link.")
+    native_open_url.add_argument(
+        "--timeout",
+        type=float,
+        default=60.0,
+        help="Timeout in seconds (default: 60).",
+    )
+    native_open_url.add_argument("--json", action="store_true", help="Output JSON.")
+
+    native_shot = native_sub.add_parser(
+        "screenshot",
+        help="Capture and RFC 2083-validate a PNG screenshot from a native device.",
+    )
+    native_shot.add_argument("name", help="Device name.")
+    native_shot.add_argument("--out", required=True, help="Local output PNG path.")
+    native_shot.add_argument(
+        "--scale",
+        type=int,
+        default=None,
+        help="Optional integer scale divisor (1..8).",
+    )
+    native_shot.add_argument(
+        "--timeout",
+        type=float,
+        default=30.0,
+        help="Capture timeout in seconds (default: 30).",
+    )
+    native_shot.add_argument("--json", action="store_true", help="Output JSON.")
+
+    native_fold = native_sub.add_parser(
+        "fold",
+        help="Control iPhone Duo hinge posture or angle (0=folded .. 180=unfolded).",
+    )
+    native_fold.add_argument("name", help="Device name.")
+    native_fold.add_argument(
+        "--posture",
+        choices=("folded", "unfolded", "half-portrait", "half-landscape", "closed", "open"),
+        default=None,
+        help="Named foldable hinge posture.",
+    )
+    native_fold.add_argument(
+        "--angle",
+        type=float,
+        default=None,
+        help="Explicit hinge angle in degrees (0..180).",
+    )
+    native_fold.add_argument(
+        "--ms",
+        type=int,
+        default=600,
+        help="Hinge transition duration in milliseconds (default: 600).",
+    )
+    native_fold.add_argument("--json", action="store_true", help="Output JSON.")
+
+    native_aot = native_sub.add_parser(
+        "aot", help="Inspect or update shared AOT translation image."
+    )
+    native_aot_sub = native_aot.add_subparsers(dest="native_aot_cmd", required=True)
+    aot_status_p = native_aot_sub.add_parser("status", help="Show AOT image status.")
+    aot_status_p.add_argument("--json", action="store_true", help="Output JSON.")
+    aot_update_p = native_aot_sub.add_parser("update", help="Build or refresh AOT image.")
+    aot_update_p.add_argument(
+        "--timeout",
+        type=float,
+        default=1800.0,
+        help="AOT build timeout in seconds (default: 1800).",
+    )
+    aot_update_p.add_argument("--json", action="store_true", help="Output JSON.")
+
+    native_bench = native_sub.add_parser(
+        "benchmark",
+        help="Measure live screenshot latency, FPS, GPU backend, and RAM footprint.",
+    )
+    native_bench.add_argument("name", help="Booted device name.")
+    native_bench.add_argument(
+        "--samples",
+        type=int,
+        default=3,
+        help="Number of screenshot samples for median latency (default: 3).",
+    )
+    native_bench.add_argument(
+        "--fps-seconds",
+        type=int,
+        default=3,
+        help="Seconds to sample delivered FPS (default: 3).",
+    )
+    native_bench.add_argument("--json", action="store_true", help="Output JSON.")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="simbox",
@@ -1398,13 +1877,28 @@ def build_parser() -> argparse.ArgumentParser:
     profiles_show.add_argument("name", help="Profile name.")
     profiles_show.add_argument("--json", action="store_true", help="Output JSON.")
 
-    engine_parser = subparsers.add_parser("engine", help="Manage the reims-vgpu engine.")
+    engine_parser = subparsers.add_parser(
+        "engine",
+        help="Manage reims-vgpu (macOS VM) and x86sim (Linux-native iOS 27.2) engines.",
+    )
     engine_sub = engine_parser.add_subparsers(dest="engine_cmd", required=True)
 
-    engine_status = engine_sub.add_parser("status", help="Show installed reims-vgpu engine status.")
+    engine_status = engine_sub.add_parser("status", help="Show installed engine status.")
+    engine_status.add_argument(
+        "--backend",
+        choices=("reims", "x86sim", "all"),
+        default="reims",
+        help="Which engine backend to inspect (default: reims).",
+    )
     engine_status.add_argument("--json", action="store_true", help="Output JSON.")
 
-    engine_install = engine_sub.add_parser("install", help="Install or update reims-vgpu engine.")
+    engine_install = engine_sub.add_parser("install", help="Install or update an engine backend.")
+    engine_install.add_argument(
+        "--backend",
+        choices=("reims", "x86sim"),
+        default="reims",
+        help="Engine backend to install: reims (macOS VMs) or x86sim (native iOS 27.2).",
+    )
     engine_install.add_argument("--tag", default=None, help="Specific GitHub release tag.")
     engine_install.add_argument(
         "--from-source",
@@ -1458,6 +1952,8 @@ def build_parser() -> argparse.ArgumentParser:
     _register_vm_parsers(subparsers)
     _register_snapshot_parsers(subparsers)
     _register_iphone_parsers(subparsers)
+    _register_native_parsers(subparsers)
+    _resolve_attr("register_turbo_parsers")(subparsers)
     _register_drivers_parsers(subparsers)
 
     return parser
@@ -2083,6 +2579,258 @@ def _handle_drivers_command(paths: SimboxPaths, args: argparse.Namespace) -> int
     raise SimboxError(f"Unhandled drivers subcommand: {args.drivers_cmd!r}")
 
 
+def _handle_native_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
+    client = _resolve_attr("NativeSimulatorClient")(paths=paths)
+
+    if args.native_cmd == "status":
+        report = client.status(no_aot=args.no_aot)
+        if args.json:
+            _print_json({"ok": report.ready, **report.to_dict()})
+        else:
+            print(_format_native_readiness(report))
+        return 0 if report.ready else 1
+
+    if args.native_cmd == "gpus":
+        if args.gpu_selector is not None:
+            if not args.device:
+                raise SimboxError(
+                    "--set requires --device <NAME>",
+                    hint="Example: simbox native gpus --device iphone18 --set auto",
+                )
+            gpu_report = client.set_gpu(args.device, args.gpu_selector)
+        else:
+            gpu_report = client.list_gpus(device=args.device)
+        if args.json:
+            _print_json({"ok": True, **gpu_report.to_dict()})
+        else:
+            print(_format_native_gpu_report(gpu_report))
+        return 0
+
+    if args.native_cmd == "setup-xcode":
+        sources = [
+            label
+            for label, val in (
+                ("--xip", args.xip),
+                ("--pkg", args.pkg),
+                ("--xcode-app", args.xcode_app),
+                ("--from-vm", args.from_vm),
+            )
+            if val is not None
+        ]
+        if len(sources) != 1:
+            raise SimboxError(
+                "Specify exactly one Xcode source: --xip, --pkg, --xcode-app, or --from-vm",
+                hint=(
+                    "Examples: 'simbox native setup-xcode --xip /path/to/Xcode.xip' or "
+                    "'simbox native setup-xcode --from-vm macos27'."
+                ),
+            )
+        include_3d = not args.no_3d_models
+        if args.from_vm is not None:
+            ssh_cfg = _build_ssh_config(paths, args.from_vm, args)
+            ssh_client = _resolve_attr("GuestSshClient")(ssh_cfg)
+            res = _resolve_attr("setup_x86sim_xcode_parts_from_vm")(
+                ssh_client,
+                include_3d_models=include_3d,
+                paths=paths,
+                timeout=args.timeout,
+            )
+        else:
+            if args.user is not None or args.port is not None or args.identity is not None:
+                raise SimboxError(
+                    "SSH options (--user, --port, --identity) are only valid with --from-vm",
+                    hint="Remove SSH flags when extracting from --xip, --pkg, or --xcode-app.",
+                )
+            raw_src = next(val for val in (args.xip, args.pkg, args.xcode_app) if val is not None)
+            flag_name = sources[0]
+            src_path = _require_cli_path(raw_src, flag_name, err_cls=IphoneBridgeError)
+            res = _resolve_attr("setup_x86sim_xcode_parts")(
+                src_path,
+                include_3d_models=include_3d,
+                paths=paths,
+                timeout=args.timeout,
+            )
+        if args.json:
+            _print_json({"ok": True, **res})
+        else:
+            _print_output(res.get("applesim_output") or "Apple simulator parts extracted.")
+            for model_path in res.get("models_extracted", ()):
+                print(f"Extracted 3D model: {model_path}")
+            if res.get("models_warning"):
+                print(f"Note: {res['models_warning']}")
+        return 0
+
+    if args.native_cmd == "runtime":
+        if args.native_runtime_cmd == "list":
+            runtimes = client.list_runtimes(args.platform)
+            if args.json:
+                _print_json([rt.to_dict() for rt in runtimes])
+            else:
+                print(_format_native_runtimes(runtimes))
+            return 0
+        if args.native_runtime_cmd == "fetch":
+            dest = client.fetch_runtime(
+                args.build,
+                min_free_gb=args.min_free_gb,
+                timeout=args.timeout,
+            )
+            if args.json:
+                _print_json({"ok": True, "build": args.build, "path": str(dest)})
+            else:
+                print(f"Fetched iOS Simulator runtime {args.build} into {dest}")
+            return 0
+
+    if args.native_cmd == "models":
+        models = client.list_models(platform_filter=args.platform)
+        if args.json:
+            _print_json([m.to_dict() for m in models])
+        else:
+            print(_format_native_models(models))
+        return 0
+
+    if args.native_cmd == "devices":
+        devices = client.list_devices()
+        if args.json:
+            _print_json([d.to_dict() for d in devices])
+        else:
+            print(_format_native_devices(devices))
+        return 0
+
+    if args.native_cmd == "create":
+        created = client.create_device(args.name, args.model, gpu=args.gpu)
+        if args.json:
+            _print_json({"ok": True, **created})
+        else:
+            print(
+                f"Created native simulator {created['name']} "
+                f"({created['model']}): {created['path']}"
+            )
+        return 0
+
+    if args.native_cmd == "delete":
+        deleted = client.delete_device(args.name, stop=args.stop)
+        if args.json:
+            _print_json({**deleted, "ok": True})
+        else:
+            print(f"Deleted native simulator {args.name}")
+        return 0
+
+    if args.native_cmd == "boot":
+        boot_res = client.start_device(
+            args.name,
+            wait_home=not args.no_wait_home,
+            wait_slot_seconds=args.wait_slot,
+            home_timeout=args.timeout,
+            gpu=args.gpu,
+        )
+        if args.json:
+            _print_json({"ok": True, **boot_res.to_dict()})
+        else:
+            print(_format_native_boot(boot_res))
+        return 0
+
+    if args.native_cmd == "stop":
+        msg = client.stop_device(args.name)
+        if args.json:
+            _print_json({"ok": True, "device": args.name, "message": msg})
+        else:
+            _print_output(msg or f"Stopped native simulator {args.name}")
+        return 0
+
+    if args.native_cmd == "install":
+        app_path = _require_cli_path(args.app_path, "app_path", err_cls=IphoneBridgeError)
+        msg = client.install_app(args.name, app_path, timeout=args.timeout)
+        if args.json:
+            _print_json(
+                {"ok": True, "device": args.name, "app_path": str(app_path), "message": msg}
+            )
+        else:
+            _print_output(msg or f"Installed {app_path} on {args.name}")
+        return 0
+
+    if args.native_cmd == "launch":
+        msg = client.launch_app(
+            args.name,
+            args.bundle_id,
+            terminate_existing=args.terminate,
+            timeout=args.timeout,
+        )
+        if args.json:
+            _print_json(
+                {"ok": True, "device": args.name, "bundle_id": args.bundle_id, "message": msg}
+            )
+        else:
+            _print_output(msg or f"Launched {args.bundle_id} on {args.name}")
+        return 0
+
+    if args.native_cmd == "open-url":
+        msg = client.open_url(args.name, args.url, timeout=args.timeout)
+        if args.json:
+            _print_json({"ok": True, "device": args.name, "url": args.url, "message": msg})
+        else:
+            _print_output(msg or f"Opened {args.url} on {args.name}")
+        return 0
+
+    if args.native_cmd == "screenshot":
+        out_path = _require_cli_path(args.out, "--out", err_cls=IphoneBridgeError)
+        saved = client.screenshot(
+            args.name,
+            out_path,
+            scale=args.scale,
+            timeout=args.timeout,
+        )
+        if args.json:
+            _print_json({"ok": True, "device": args.name, "path": str(saved)})
+        else:
+            print(f"Saved native simulator screenshot to {saved}")
+        return 0
+
+    if args.native_cmd == "fold":
+        fold_res = client.fold(
+            args.name,
+            posture=args.posture,
+            angle=args.angle,
+            ms=args.ms,
+        )
+        if args.json:
+            _print_json({"ok": True, **fold_res})
+        else:
+            print(
+                f"Set {args.name} hinge angle to {fold_res['angle']:g} deg over {fold_res['ms']}ms"
+            )
+        return 0
+
+    if args.native_cmd == "aot":
+        if args.native_aot_cmd == "status":
+            aot_doc = client.aot_status()
+            if args.json:
+                _print_json({**aot_doc, "ok": True})
+            else:
+                _print_json(aot_doc)
+            return 0
+        if args.native_aot_cmd == "update":
+            msg = client.aot_update(timeout=args.timeout)
+            if args.json:
+                _print_json({"ok": True, "message": msg})
+            else:
+                _print_output(msg or "AOT image updated.")
+            return 0
+
+    if args.native_cmd == "benchmark":
+        bench = client.benchmark(
+            args.name,
+            samples=args.samples,
+            fps_seconds=args.fps_seconds,
+        )
+        if args.json:
+            _print_json({"ok": True, **bench.to_dict()})
+        else:
+            print(_format_native_benchmark(bench))
+        return 0
+
+    raise SimboxError(f"Unhandled native subcommand: {args.native_cmd!r}")
+
+
 def _handle_command(args: argparse.Namespace) -> int:
     paths = SimboxPaths()
 
@@ -2116,6 +2864,28 @@ def _handle_command(args: argparse.Namespace) -> int:
 
     if args.command == "engine":
         if args.engine_cmd == "status":
+            if args.backend == "x86sim":
+                x_status = _resolve_attr("get_x86sim_status")(paths)
+                if args.json:
+                    _print_json(x_status.to_dict())
+                else:
+                    print(_format_x86sim_install_status(x_status))
+                return 0
+            if args.backend == "all":
+                reims_status = _resolve_attr("get_engine_status")(paths)
+                x_status = _resolve_attr("get_x86sim_status")(paths)
+                if args.json:
+                    _print_json(
+                        {
+                            "reims": reims_status.to_dict(),
+                            "x86sim": x_status.to_dict(),
+                        }
+                    )
+                else:
+                    print(_format_engine_status(reims_status))
+                    print("")
+                    print(_format_x86sim_install_status(x_status))
+                return 0
             status = _resolve_attr("get_engine_status")(paths)
             if args.json:
                 _print_json(status.to_dict())
@@ -2124,6 +2894,35 @@ def _handle_command(args: argparse.Namespace) -> int:
             return 0
 
         if args.engine_cmd == "install":
+            if args.backend == "x86sim":
+                unsupported_flags: list[str] = []
+                if args.from_source:
+                    unsupported_flags.append("--from-source")
+                if args.ref is not None:
+                    unsupported_flags.append("--ref")
+                if args.disable_spice:
+                    unsupported_flags.append("--disable-spice")
+                if args.native:
+                    unsupported_flags.append("--native")
+                if args.no_optimize_tcg:
+                    unsupported_flags.append("--no-optimize-tcg")
+                if unsupported_flags:
+                    raise SimboxError(
+                        f"{', '.join(unsupported_flags)} cannot be used with --backend x86sim",
+                        hint="Use 'simbox engine install --backend x86sim [--tag TAG] [--force]'.",
+                    )
+                x_status = _resolve_attr("install_x86sim")(
+                    paths,
+                    tag=args.tag,
+                    force=args.force,
+                    include_prerelease=args.prerelease,
+                )
+                if args.json:
+                    _print_json(x_status.to_dict())
+                else:
+                    print(_format_x86sim_install_status(x_status))
+                return 0
+
             if args.from_source:
                 conflicts: list[str] = []
                 if args.tag is not None:
@@ -2206,10 +3005,34 @@ def _handle_command(args: argparse.Namespace) -> int:
     if args.command == "iphone":
         return _handle_iphone_command(paths, args)
 
+    if args.command == "native":
+        return _handle_native_command(paths, args)
+
+    if args.command == "host":
+        return _resolve_attr("handle_host_command")(paths, args)
+
+    if args.command == "turbo":
+        return _resolve_attr("handle_turbo_command")(paths, args)
+
+    if args.command == "dev":
+        return _resolve_attr("handle_dev_command")(paths, args)
+
     if args.command == "drivers":
         return _handle_drivers_command(paths, args)
 
     raise SimboxError(f"Unhandled command: {args.command!r}")
+
+
+def _silence_broken_stdout() -> None:
+    """Redirect stdout fd to /dev/null so interpreter shutdown flush never exits 120."""
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        finally:
+            os.close(devnull)
+    except (OSError, ValueError):
+        pass
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -2218,31 +3041,39 @@ def main(argv: Sequence[str] | None = None) -> int:
     want_json = bool(getattr(args, "json", False))
 
     try:
-        return _handle_command(args)
-    except SimboxError as exc:
-        if want_json:
-            payload: dict[str, Any] = {
-                "ok": False,
-                "error": exc.message,
-                "type": type(exc).__name__,
-            }
-            if exc.hint:
-                payload["hint"] = exc.hint
-            _print_json(payload)
-        else:
-            print(f"error: {exc.message}", file=sys.stderr)
-            if exc.hint:
-                print(f"hint: {exc.hint}", file=sys.stderr)
-        return 1
-    except OSError as exc:
-        if want_json:
-            _print_json(
-                {
+        try:
+            rc = _handle_command(args)
+        except SimboxError as exc:
+            if want_json:
+                payload: dict[str, Any] = {
                     "ok": False,
-                    "error": str(exc),
+                    "error": exc.message,
                     "type": type(exc).__name__,
                 }
-            )
-        else:
-            print(f"error: {exc}", file=sys.stderr)
-        return 1
+                if exc.hint:
+                    payload["hint"] = exc.hint
+                _print_json(payload)
+            else:
+                print(f"error: {exc.message}", file=sys.stderr)
+                if exc.hint:
+                    print(f"hint: {exc.hint}", file=sys.stderr)
+            rc = 1
+        except BrokenPipeError:
+            raise
+        except OSError as exc:
+            if want_json:
+                _print_json(
+                    {
+                        "ok": False,
+                        "error": str(exc),
+                        "type": type(exc).__name__,
+                    }
+                )
+            else:
+                print(f"error: {exc}", file=sys.stderr)
+            rc = 1
+        sys.stdout.flush()
+        return rc
+    except BrokenPipeError:
+        _silence_broken_stdout()
+        return 141
