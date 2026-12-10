@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from simbox.engine import EngineStatus, get_engine_status
-from simbox.errors import HostCheckError, VmError
+from simbox.errors import HostCheckError, SimboxError, VmError
 from simbox.optimize import (
     _MAX_TOML_BYTES,
     MAX_VM_CPUS,
@@ -509,7 +509,10 @@ def _check_vulkan() -> tuple[CheckResult, tuple[dict[str, str], ...]]:
             severity=Severity.WARN,
             summary=f"Only software Vulkan renderer detected ({names})",
             detail="Hardware Vulkan GPU acceleration is strongly recommended for Metal vGPU.",
-            fix_hint="Install hardware Vulkan ICD drivers (e.g. vulkan-radeon).",
+            fix_hint=(
+                "Install hardware Vulkan ICD drivers "
+                "(e.g. nvidia, vulkan-radeon / mesa-vulkan-drivers, or vulkan-intel)."
+            ),
         ),
         tuple(gpus),
     )
@@ -1774,6 +1777,106 @@ def _check_arm64_tcg(
     )
 
 
+def _check_native_ios(
+    paths: SimboxPaths,
+    gpus: tuple[dict[str, str], ...],
+    *,
+    udmabuf_ok: bool,
+) -> CheckResult:
+    """Inspect Linux-native x86sim iOS 27.2 Simulator backend readiness across Intel/AMD/NVIDIA."""
+    from simbox.x86sim import (
+        check_x86sim_host_supported,
+        classify_gpu_vendor,
+        describe_gpu_transport,
+        get_x86sim_status,
+        probe_x86sim_readiness,
+    )
+
+    supported, host_note, host_hint = check_x86sim_host_supported()
+    if not supported:
+        return CheckResult(
+            name="native_ios",
+            severity=Severity.OK,
+            summary=f"Not applicable on this host ({host_note})",
+            detail=host_hint,
+        )
+
+    hw_gpus = [gpu for gpu in gpus if not _is_software_vulkan_gpu(gpu)]
+    if hw_gpus:
+        primary = hw_gpus[0]
+        vendor = classify_gpu_vendor(
+            pci=f"{primary.get('vendor_id', '').removeprefix('0x')}:0000",
+            name=primary.get("device_name", ""),
+            driver=primary.get("driver_name", ""),
+        )
+    else:
+        vendor = "cpu"
+    transport_note = describe_gpu_transport(vendor, udmabuf_shared=udmabuf_ok)
+
+    status = get_x86sim_status(paths)
+    if not status.installed or status.binary_path is None:
+        return CheckResult(
+            name="native_ios",
+            severity=Severity.OK,
+            summary="x86sim not installed (optional VM-free Linux-native iOS 27.2 backend)",
+            detail=f"Detected GPU transport: {transport_note}.",
+            fix_hint=(
+                "Run 'simbox engine install --backend x86sim' for fast (~14s boot, ~1 GiB RAM) "
+                "iOS 27.2 Simulator execution."
+            ),
+        )
+
+    try:
+        readiness = probe_x86sim_readiness(
+            binary_path=status.binary_path,
+            no_aot=True,
+            timeout=15.0,
+        )
+    except (SimboxError, OSError) as exc:
+        return CheckResult(
+            name="native_ios",
+            severity=Severity.WARN,
+            summary=f"x86sim installed ({status.binary_path}) but readiness probe failed",
+            detail=str(exc),
+            fix_hint="Run 'simbox native status' to inspect x86sim diagnostics.",
+        )
+
+    gpu_part = readiness.gpu_summary or transport_note
+    if readiness.ready:
+        return CheckResult(
+            name="native_ios",
+            severity=Severity.OK,
+            summary=f"x86sim ready ({readiness.darling_mode}, {gpu_part})",
+            detail=f"Binary: {status.binary_path} | Transport: {transport_note}",
+        )
+
+    if readiness.host_capable and readiness.missing_assets:
+        missing = ", ".join(readiness.missing_assets)
+        hints: list[str] = []
+        if "Apple's simulator parts" in readiness.missing_assets:
+            hints.append(
+                "Run 'simbox native setup-xcode --xip <Xcode.xip>' (or '--from-vm <vm-name>')"
+            )
+        if "Runtimes" in readiness.missing_assets:
+            hints.append("Run 'simbox native runtime fetch 24B8117'")
+        return CheckResult(
+            name="native_ios",
+            severity=Severity.WARN,
+            summary=f"x86sim host ready ({readiness.darling_mode}), missing: {missing}",
+            detail=f"GPU: {gpu_part} | Transport: {transport_note}",
+            fix_hint="; ".join(hints),
+        )
+
+    failed = [c.name for c in readiness.checks if c.level == "fail"]
+    return CheckResult(
+        name="native_ios",
+        severity=Severity.WARN,
+        summary=f"x86sim host check reported issues: {', '.join(failed) or 'not ready'}",
+        detail=f"GPU: {gpu_part} | Transport: {transport_note}",
+        fix_hint="Run 'simbox native status' for detailed host requirements.",
+    )
+
+
 def run_doctor(paths: SimboxPaths, profile_name: str | None = None) -> DoctorReport:
     """Run all host readiness checks and return a structured DoctorReport."""
     profile: VmProfile | None = None
@@ -1831,6 +1934,11 @@ def run_doctor(paths: SimboxPaths, profile_name: str | None = None) -> DoctorRep
     kvm_tuning_check = _check_kvm_tuning()
     vm_storage_check = _check_vm_storage()
     arm64_tcg_check = _check_arm64_tcg(paths, engine_status=engine_status)
+    native_ios_check = _check_native_ios(
+        paths,
+        gpus,
+        udmabuf_ok=(udmabuf_check.severity is Severity.OK),
+    )
 
     host_info = HostInfo(
         kernel_release=kernel_release,
@@ -1857,6 +1965,7 @@ def run_doctor(paths: SimboxPaths, profile_name: str | None = None) -> DoctorRep
         kvm_tuning_check,
         vm_storage_check,
         arm64_tcg_check,
+        native_ios_check,
     )
     return DoctorReport(host=host_info, checks=checks, profile_name=profile_name)
 

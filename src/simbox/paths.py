@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 SIMBOX_HOME_ENV = "SIMBOX_HOME"
+SIMBOX_X86SIM_BIN_ENV = "SIMBOX_X86SIM_BIN"
 XDG_DATA_HOME_ENV = "XDG_DATA_HOME"
 XDG_CONFIG_HOME_ENV = "XDG_CONFIG_HOME"
 XDG_RUNTIME_DIR_ENV = "XDG_RUNTIME_DIR"
@@ -198,6 +199,22 @@ class SimboxPaths:
         return self.engine_dir / "src" / "reims-vgpu"
 
     @property
+    def x86sim_dir(self) -> Path:
+        return self.engine_dir / "x86sim"
+
+    @property
+    def x86sim_releases_dir(self) -> Path:
+        return self.x86sim_dir / "releases"
+
+    @property
+    def x86sim_current_link(self) -> Path:
+        return self.x86sim_dir / "current"
+
+    @property
+    def x86sim_manifest_file(self) -> Path:
+        return self.x86sim_dir / "install-manifest.json"
+
+    @property
     def vms_dir(self) -> Path:
         return self.home / "vms"
 
@@ -367,6 +384,38 @@ def find_engine_tool(tool_name: str, paths: SimboxPaths | None = None) -> Path |
     which_hit = shutil.which(tool_name)
     if which_hit:
         return Path(which_hit)
+    return None
+
+
+def find_x86sim_binary(paths: SimboxPaths | None = None) -> Path | None:
+    """Locate the managed or system `x86sim` binary / AppImage."""
+    env_bin = os.environ.get(SIMBOX_X86SIM_BIN_ENV, "").strip()
+    if env_bin and "\x00" not in env_bin and "\n" not in env_bin and "\r" not in env_bin:
+        expanded = _safe_expanduser(env_bin)
+        if expanded is not None and _is_executable_file(expanded):
+            return expanded
+
+    resolved_paths = paths or SimboxPaths()
+    candidates: list[Path] = [
+        resolved_paths.x86sim_current_link / "x86sim.AppImage",
+        resolved_paths.x86sim_current_link / "x86sim",
+    ]
+    for candidate in candidates:
+        if _is_executable_file(candidate):
+            return candidate
+
+    which_hit = shutil.which("x86sim")
+    if which_hit:
+        candidate = Path(which_hit)
+        if _is_executable_file(candidate):
+            return candidate
+
+    try:
+        xdg_candidate = xdg_data_home() / "x86sim" / "x86sim.AppImage"
+    except (RuntimeError, OSError):
+        xdg_candidate = None
+    if xdg_candidate is not None and _is_executable_file(xdg_candidate):
+        return xdg_candidate
     return None
 
 
