@@ -107,7 +107,13 @@ def test_inspect_app_bundle_diff_cache_lru_and_smart_install(
     fw_dir.mkdir(parents=True)
     (app_dir / "DemoApp").write_bytes(_make_macho64_bytes(u_main, b"main-v1" * 100))
     (fw_dir / "Hermes").write_bytes(_make_macho64_bytes(u_fw, b"hermes" * 1000))
-    (app_dir / "Info.plist").write_text("plist", encoding="utf-8")
+    (app_dir / "Info.plist").write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<plist version="1.0"><dict>'
+        "<key>CFBundleIdentifier</key><string>com.example.demo</string>"
+        "</dict></plist>\n",
+        encoding="utf-8",
+    )
     # Symlink escaping bundle must be ignored safely.
     outside = tmp_path / "secret.bin"
     outside.write_bytes(_make_macho64_bytes(u_main_v2))
@@ -115,6 +121,7 @@ def test_inspect_app_bundle_diff_cache_lru_and_smart_install(
 
     fp1 = inspect_app_bundle(app_dir)
     assert fp1.bundle_name == "DemoApp.app"
+    assert fp1.bundle_id == "com.example.demo"
     assert [s.rel_path for s in fp1.slices] == ["DemoApp", "Frameworks/Hermes.framework/Hermes"]
     assert fp1.slices[0].kind == "main"
     assert fp1.slices[1].kind == "framework"
@@ -126,8 +133,16 @@ def test_inspect_app_bundle_diff_cache_lru_and_smart_install(
     assert len(d1.added_slices) == 2
 
     install_calls: list[list[str]] = []
+    app_installed_state = {"installed": True}
 
     def fake_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        if "app-state" in cmd:
+            out = (
+                "installed: yes\nrunning: no\n"
+                if app_installed_state["installed"]
+                else "not installed\n"
+            )
+            return subprocess.CompletedProcess(cmd, 0, out, "")
         install_calls.append(list(cmd))
         return subprocess.CompletedProcess(cmd, 0, "installed ok\n", "")
 
@@ -136,13 +151,21 @@ def test_inspect_app_bundle_diff_cache_lru_and_smart_install(
 
     r1 = client.install_app_smart("iphone18", app_dir, if_changed=True)
     assert r1["skipped"] is False
+    assert r1["installed"] is True
     assert len(install_calls) == 1
 
-    # Re-running install_app_smart with identical bundle skips reinstall completely!
+    # Re-running install_app_smart with identical bundle AND app still installed skips reinstall!
     r2 = client.install_app_smart("iphone18", app_dir, if_changed=True)
     assert r2["skipped"] is True
     assert r2["reason"] == "bundle_unchanged"
     assert len(install_calls) == 1
+
+    # If the app was removed from the simulator, --if-changed MUST reinstall even if cache matches!
+    app_installed_state["installed"] = False
+    r3 = client.install_app_smart("iphone18", app_dir, if_changed=True)
+    assert r3["skipped"] is False
+    assert len(install_calls) == 2
+    app_installed_state["installed"] = True
 
     # Mutate ONLY the small main binary -> Hermes framework remains unchanged (~90% reusable).
     (app_dir / "DemoApp").write_bytes(_make_macho64_bytes(u_main_v2, b"main-v2" * 100))
@@ -166,6 +189,10 @@ def test_freeze_and_thaw_cgroup_v2_and_sigstop_fallback(
     exe = _make_fake_exe(tmp_path)
     uid = os.geteuid()
 
+    # Keep synthetic fixture PIDs isolated from the pytest runner's real PID/PPID.
+    monkeypatch.setattr("simbox.turbo.os.getpid", lambda: 1001)
+    monkeypatch.setattr("simbox.turbo.os.getppid", lambda: 1000)
+
     fake_proc = tmp_path / "proc"
     fake_cg = tmp_path / "cgroup"
     pid_dir = fake_proc / "42424"
@@ -181,6 +208,7 @@ def test_freeze_and_thaw_cgroup_v2_and_sigstop_fallback(
     cg_freeze = cg_leaf / "cgroup.freeze"
     cg_freeze.write_text("0\n", encoding="utf-8")
     (cg_leaf / "cgroup.procs").write_text("42424\n", encoding="utf-8")
+    (cg_leaf / "cgroup.events").write_text("populated 1\nfrozen 1\n", encoding="utf-8")
     (pid_dir / "cgroup").write_text("0::/user.slice/x86sim-iphone18.scope\n")
 
     ps_json = json.dumps({"processes": [{"linux_pid": 42424, "name": "SpringBoard"}]})
@@ -190,27 +218,61 @@ def test_freeze_and_thaw_cgroup_v2_and_sigstop_fallback(
     )
 
     client = NativeTurboClient(binary_path=exe, paths=paths)
-    rec = client.freeze_device("iphone18", proc_root=fake_proc, cgroup_root=fake_cg)
+    # Explicit exclusive_cgroup=True uses cgroup v2 freeze and waits on cgroup.events frozen=1.
+    rec = client.freeze_device(
+        "iphone18", proc_root=fake_proc, cgroup_root=fake_cg, exclusive_cgroup=True
+    )
     assert rec.method == "cgroup_v2"
+    assert rec.cgroup_dev is not None and rec.cgroup_ino is not None
     assert cg_freeze.read_text(encoding="utf-8").strip() == "1"
     assert len(client.list_frozen_devices()) == 1
 
     # Double-freeze is refused cleanly without overwriting freeze state.
     with pytest.raises(IphoneBridgeError, match="already recorded as frozen"):
-        client.freeze_device("iphone18", proc_root=fake_proc, cgroup_root=fake_cg)
+        client.freeze_device(
+            "iphone18", proc_root=fake_proc, cgroup_root=fake_cg, exclusive_cgroup=True
+        )
 
     wake = client.thaw_device("iphone18", proc_root=fake_proc, cgroup_root=fake_cg)
     assert wake["method"] == "cgroup_v2"
+    assert wake["cgroup_unfrozen"] is True
+    assert wake["recorded_pids"] == 1
+    assert wake["resumed_processes"] is None
     assert cg_freeze.read_text(encoding="utf-8").strip() == "0"
     assert client.list_frozen_devices() == []
 
-    # Now place process in a SHARED session cgroup -> MUST refuse cgroup freeze & use SIGSTOP.
-    (pid_dir / "cgroup").write_text("0::/user.slice/session-1.scope\n")
+    # Without exclusive_cgroup=True (default), MUST NOT trust a cgroup scan — uses pidfd SIGSTOP!
+    fd_to_pid: dict[int, int] = {}
+    next_fd = [9000]
     signals_sent: list[tuple[int, int]] = []
-    monkeypatch.setattr("simbox.turbo.os.kill", lambda p, sig: signals_sent.append((p, int(sig))))
+    closed_fds: list[int] = []
+    real_close = os.close
+
+    def fake_pidfd_open(pid: int, _flags: int = 0) -> int:
+        fd = next_fd[0]
+        next_fd[0] += 1
+        fd_to_pid[fd] = pid
+        fdinfo_dir = fake_proc / "self" / "fdinfo"
+        fdinfo_dir.mkdir(parents=True, exist_ok=True)
+        (fdinfo_dir / str(fd)).write_text(f"Pid:\t{pid}\n", encoding="utf-8")
+        return fd
+
+    def fake_pidfd_send_signal(fd: int, sig: int) -> None:
+        signals_sent.append((fd_to_pid[fd], int(sig)))
+
+    def fake_close(fd: int) -> None:
+        if fd in fd_to_pid:
+            closed_fds.append(fd)
+            return
+        real_close(fd)
+
+    monkeypatch.setattr("simbox.turbo.os.pidfd_open", fake_pidfd_open)
+    monkeypatch.setattr("simbox.turbo.signal.pidfd_send_signal", fake_pidfd_send_signal)
+    monkeypatch.setattr("simbox.turbo.os.close", fake_close)
 
     rec_sig = client.freeze_device("iphone18", proc_root=fake_proc, cgroup_root=fake_cg)
     assert rec_sig.method == "sigstop"
+    assert cg_freeze.read_text(encoding="utf-8").strip() == "0"
     assert signals_sent == [(42424, int(signal.SIGSTOP))]
 
     # If PID starttime changed (PID recycled), thaw must NOT signal the unrelated process!
@@ -282,8 +344,13 @@ def test_audit_host_turbo_multi_vendor_amd_intel_nvidia_arm64(
     assert rep_nv.score_pct == 100
     assert "__GL_SHADER_DISK_CACHE_PATH" in build_turbo_gpu_env(nv_paths, "nvidia")
 
-    # 3. ARM64 Linux host reports native ARM64 KVM item cleanly.
+    # 3. ARM64 Linux host reports native ARM64 KVM item cleanly (with stubbed /dev/kvm & page size).
     cpuinfo.write_text("Features\t: fp asimd\n")
+    fake_kvm = fake_sys / "dev_kvm"
+    fake_kvm.write_text("", encoding="utf-8")
+    monkeypatch.setattr("simbox.turbo._DEV_KVM", fake_kvm)
+    monkeypatch.setattr("simbox.turbo.os.access", lambda _p, _m: True)
+    monkeypatch.setattr("simbox.turbo.os.sysconf", lambda _k: 16384)
     monkeypatch.setattr("simbox.turbo.platform.machine", lambda: "aarch64")
     rep_arm = audit_host_turbo(paths, gpus=(), apply_userspace=False)
     assert rep_arm.cpu_vendor == "arm64"
@@ -344,12 +411,45 @@ def test_cli_host_turbo_and_dev_full_dispatch(
 ) -> None:
     from simbox.cli import main
 
-    # 1. simbox host tune --json
-    monkeypatch.setattr("simbox.doctor._check_vulkan", lambda: (None, ()))
+    # 1. simbox host tune --json (stubbed audit_host_turbo so CLI reads zero host /proc or /sys)
+    from simbox.doctor import CheckResult, Severity
+    from simbox.turbo import HostTuneItem, HostTurboReport
+
+    seen_audit_kwargs: list[dict[str, Any]] = []
+
+    def fake_audit_host_turbo(_paths: SimboxPaths, **kw: Any) -> HostTurboReport:
+        seen_audit_kwargs.append(dict(kw))
+        return HostTurboReport(
+            arch="x86_64",
+            cpu_vendor="amd",
+            gpu_vendor="unknown",
+            score=10,
+            max_score=20,
+            items=(
+                HostTuneItem(
+                    key="gpu_zero_copy",
+                    title="GPU Rendering Mode (Vulkan Probe Unavailable)",
+                    status="tunable",
+                    summary="vulkaninfo missing",
+                    impact="unknown",
+                    weight=10,
+                ),
+            ),
+            shader_cache_env={},
+            applied_actions=(),
+        )
+
+    monkeypatch.setattr(
+        "simbox.doctor._check_vulkan",
+        lambda: (CheckResult("vulkan", Severity.FAIL, "vulkaninfo missing"), ()),
+    )
+    monkeypatch.setattr("simbox.cli.audit_host_turbo", fake_audit_host_turbo)
     assert main(["host", "tune", "--apply", "--json"]) == 0
     host_out = json.loads(capsys.readouterr().out)
     assert host_out["ok"] is True
-    assert "score_pct" in host_out
+    assert host_out["gpu_vendor"] == "unknown"
+    assert seen_audit_kwargs[-1]["vulkan_probe_ok"] is False
+    assert seen_audit_kwargs[-1]["apply_userspace"] is True
 
     # 2. Stub NativeTurboClient and verify every CLI subcommand under `turbo` and `dev`.
     class StubTurbo:
@@ -657,6 +757,8 @@ def test_adversarial_security_and_correctness_regressions(
     (paths.native_freeze_dir / "iphone18.json").unlink()
 
     # P0 #1: Symlinked cgroup dir & foreign PID in cgroup.procs refuse cgroup freeze.
+    monkeypatch.setattr("simbox.turbo.os.getpid", lambda: 1001)
+    monkeypatch.setattr("simbox.turbo.os.getppid", lambda: 1000)
     uid = os.geteuid()
     fake_proc = tmp_path / "proc2"
     fake_cg = tmp_path / "cg2"
@@ -683,8 +785,31 @@ def test_adversarial_security_and_correctness_regressions(
         lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, '{"processes":[]}', ""),
     )
     killed: list[tuple[int, int]] = []
-    monkeypatch.setattr("simbox.turbo.os.kill", lambda p, s: killed.append((p, int(s))))
-    rec_pool1 = client.freeze_device("pool-1", proc_root=fake_proc, cgroup_root=fake_cg)
+    fake_fds: dict[int, int] = {}
+    fd_seq = [9500]
+    real_close2 = os.close
+
+    def _fake_open2(pid: int, _flags: int = 0) -> int:
+        fd = fd_seq[0]
+        fd_seq[0] += 1
+        fake_fds[fd] = pid
+        return fd
+
+    def _fake_close2(fd: int) -> None:
+        if fd in fake_fds:
+            return
+        real_close2(fd)
+
+    with monkeypatch.context() as mp:
+        mp.setattr("simbox.turbo.os.pidfd_open", _fake_open2)
+        mp.setattr(
+            "simbox.turbo.signal.pidfd_send_signal",
+            lambda fd, s: killed.append((fake_fds[fd], int(s))),
+        )
+        mp.setattr("simbox.turbo.os.close", _fake_close2)
+        rec_pool1 = client.freeze_device(
+            "pool-1", proc_root=fake_proc, cgroup_root=fake_cg, exclusive_cgroup=True
+        )
     # Symlinked cgroup refused -> fell back to SIGSTOP on ONLY pid 50001 (never 50002 or 50003)!
     assert rec_pool1.method == "sigstop"
     assert rec_pool1.pids == ((50001, 555),)
@@ -890,3 +1015,206 @@ def test_adversarial_security_and_correctness_regressions(
     (link_paths.shader_cache_dir / "env.sh").symlink_to(victim)
     with pytest.raises(HostCheckError, match="symlink or non-regular"):
         apply_host_shader_cache(link_paths, "amd")
+
+
+def test_coderabbit_major_and_minor_turbo_regressions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Regression coverage for CodeRabbit PR #11 Major & Minor findings in turbo.py."""
+    from simbox.cli import main
+    from simbox.turbo import (
+        AppBundleFingerprint,
+        FrozenDeviceRecord,
+        MachOBinarySlice,
+        parse_macho_uuids,
+    )
+
+    paths = SimboxPaths(tmp_path / "simbox-home")
+    exe = _make_fake_exe(tmp_path)
+    client = NativeTurboClient(binary_path=exe, paths=paths)
+
+    # 1. Non-string freeze method returns None without raising TypeError.
+    assert (
+        FrozenDeviceRecord.from_dict(
+            {"device": "iphone18", "method": [], "frozen_at": "2026-12-10T00:00:00Z"}
+        )
+        is None
+    )
+
+    # 2. Thaw retires stale record when recorded cgroup no longer exists (ENOENT),
+    #    while preserving record on PermissionError.
+    fake_cg = tmp_path / "cg-gone"
+    cg_leaf = fake_cg / "user.slice" / "x86sim-iphone18.scope"
+    cg_leaf.mkdir(parents=True)
+    cg_freeze = cg_leaf / "cgroup.freeze"
+    cg_freeze.write_text("1\n", encoding="utf-8")
+    cg_st = cg_leaf.stat()
+    paths.native_freeze_dir.mkdir(parents=True, exist_ok=True)
+    state_file = paths.native_freeze_dir / "iphone18.json"
+    rec_gone = FrozenDeviceRecord(
+        device="iphone18",
+        method="cgroup_v2",
+        frozen_at="2026-12-10T00:00:00Z",
+        cgroup_freeze_file=str(cg_freeze),
+        pids=((42424, 999),),
+        cgroup_dev=cg_st.st_dev,
+        cgroup_ino=cg_st.st_ino,
+    )
+    state_file.write_text(json.dumps(rec_gone.to_dict()), encoding="utf-8")
+    # Remove the cgroup directory to simulate reboot / empty frozen cgroup removal.
+    cg_freeze.unlink()
+    cg_leaf.rmdir()
+    wake_gone = client.thaw_device("iphone18", cgroup_root=fake_cg)
+    assert wake_gone["stale_record_retired"] is True
+    assert wake_gone["cgroup_unfrozen"] is False
+    assert not state_file.exists()
+
+    # PermissionError preserves the freeze record so operator can still recover!
+    cg_leaf.mkdir()
+    cg_freeze.write_text("1\n", encoding="utf-8")
+    cg_st2 = cg_leaf.stat()
+    rec_perm = FrozenDeviceRecord(
+        device="iphone18",
+        method="cgroup_v2",
+        frozen_at="2026-12-10T00:00:00Z",
+        cgroup_freeze_file=str(cg_freeze),
+        pids=((42424, 999),),
+        cgroup_dev=cg_st2.st_dev,
+        cgroup_ino=cg_st2.st_ino,
+    )
+    state_file.write_text(json.dumps(rec_perm.to_dict()), encoding="utf-8")
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            "simbox.turbo._open_dedicated_cgroup_handles",
+            lambda *_a, **_kw: (_ for _ in ()).throw(IphoneBridgeError("Permission denied")),
+        )
+        with pytest.raises(IphoneBridgeError, match="Permission denied"):
+            client.thaw_device("iphone18", cgroup_root=fake_cg)
+    assert state_file.exists()
+    state_file.unlink()
+
+    # 3. Fat Mach-O in-memory parser must NOT read past declared slice_size (32 bytes).
+    u_past = uuid.uuid4()
+    inner_macho = _make_macho64_bytes(u_past)
+    fat_hdr = struct.pack(">II", 0xCAFEBABE, 1)
+    # Declare slice_size=32 (header only, excludes LC_UUID at byte 32..56!).
+    fat_ent = struct.pack(">IIIII", 0x0100000C, 0, 28, 32, 0)
+    fat_file = tmp_path / "sliced.bin"
+    fat_file.write_bytes(fat_hdr + fat_ent + inner_macho)
+    ok_fat, uuids_fat = parse_macho_uuids(fat_file)
+    assert ok_fat is True
+    assert uuids_fat == ()
+
+    # 4. Serialized AOT cache byte-limit eviction preserves existing entries when a giant entry
+    #    cannot fit, and evicts oldest entries until serialized JSON fits!
+    with monkeypatch.context() as mp:
+        mp.setattr("simbox.turbo._MAX_AOT_CACHE_INDEX_BYTES", 900)
+        small_fp1 = AppBundleFingerprint(
+            app_path="/a.app",
+            bundle_name="A.app",
+            bundle_sha256="1" * 64,
+            total_macho_bytes=10,
+            slices=(MachOBinarySlice("A", "main", 10, "a" * 64),),
+        )
+        small_fp2 = AppBundleFingerprint(
+            app_path="/b.app",
+            bundle_name="B.app",
+            bundle_sha256="2" * 64,
+            total_macho_bytes=10,
+            slices=(MachOBinarySlice("B", "main", 10, "b" * 64),),
+        )
+        record_app_bundle_cache(paths, "iphone18", small_fp1)
+        record_app_bundle_cache(paths, "iphone18", small_fp2)
+        idx_bytes = (paths.app_aot_cache_dir / "index.json").read_bytes()
+        assert len(idx_bytes) <= 900
+        # Giant single entry exceeding 900 bytes must be omitted without wiping existing entries!
+        giant_fp = AppBundleFingerprint(
+            app_path="/giant.app",
+            bundle_name="Giant.app",
+            bundle_sha256="3" * 64,
+            total_macho_bytes=100,
+            slices=tuple(
+                MachOBinarySlice(f"Fw{i}.dylib", "dylib", 10, "c" * 64) for i in range(15)
+            ),
+        )
+        record_app_bundle_cache(paths, "iphone18", giant_fp)
+        after_giant = json.loads((paths.app_aot_cache_dir / "index.json").read_text("utf-8"))
+        assert "iphone18:Giant.app" not in after_giant["entries"]
+        assert len(after_giant["entries"]) >= 1
+
+    # 5. Cache scan limit fallback + cache write error reporting during install_app_smart.
+    app_ok = tmp_path / "Ok.app"
+    app_ok.mkdir()
+    (app_ok / "Ok").write_bytes(_make_macho64_bytes(uuid.uuid4()))
+    with monkeypatch.context() as mp:
+        mp.setattr("simbox.turbo._MAX_BUNDLE_WALK_FILES", 0)
+        mp.setattr(
+            "simbox.x86sim.subprocess.run",
+            lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, "installed ok\n", ""),
+        )
+        res_over_cap = client.install_app_smart("iphone18", app_ok, if_changed=True)
+    assert res_over_cap["installed"] is True
+    assert res_over_cap["skipped"] is False
+    assert res_over_cap["cache_updated"] is False
+    assert "cache_warning" in res_over_cap
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            "simbox.x86sim.subprocess.run",
+            lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, "installed ok\n", ""),
+        )
+        mp.setattr(
+            "simbox.turbo.record_app_bundle_cache",
+            lambda *_a, **_kw: (_ for _ in ()).throw(HostCheckError("disk full")),
+        )
+        res_cache_err = client.install_app_smart("iphone18", app_ok, if_changed=False)
+    assert res_cache_err["installed"] is True
+    assert res_cache_err["cache_updated"] is False
+    assert "App installed, but cache index update failed" in res_cache_err["cache_warning"]
+
+    # 6. Explicit MESA_SHADER_CACHE_DISABLE=true marks shader cache tunable even after --apply.
+    with monkeypatch.context() as mp:
+        mp.setenv("MESA_SHADER_CACHE_DISABLE", "true")
+        mp.setattr("simbox.turbo.platform.machine", lambda: "x86_64")
+        mp.setattr("simbox.turbo.has_usable_udmabuf", lambda: True)
+        rep_dis = audit_host_turbo(
+            SimboxPaths(tmp_path / "dis-home"),
+            gpus=({"vendor_id": "0x1002", "device_name": "AMD", "driver_name": "radv"},),
+            apply_userspace=True,
+        )
+    sc_item = next(it for it in rep_dis.items if it.key == "shader_cache")
+    assert sc_item.status == "tunable"
+    assert "disabled" in sc_item.summary.lower()
+
+    # 7. Empty --value="" allowed in wait_for/expect, spaces allowed in dev_convert --target,
+    #    and `snapshot --compact` emits single-line JSON!
+    seen_args: list[list[str]] = []
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            "simbox.x86sim.subprocess.run",
+            lambda cmd, **_kw: (
+                seen_args.append(list(cmd)),
+                subprocess.CompletedProcess(cmd, 0, "PASS\n", ""),
+            )[1],
+        )
+        client.wait_for("iphone18", "Email", value="")
+        assert "--value=" in seen_args[-1]
+        ok_exp, _ = client.expect("iphone18", "Email", value="")
+        assert ok_exp is True
+        assert "--value=" in seen_args[-1]
+        client.dev_convert(tmp_path / "Demo.xcodeproj", target="Demo App")
+        assert "Demo App" in seen_args[-1]
+
+    class CompactStub:
+        def __init__(self, **_kw: Any) -> None:
+            pass
+
+        def snapshot(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            return {"app": "SpringBoard", "elements": [{"ref": "@e1"}]}
+
+    with monkeypatch.context() as mp:
+        mp.setattr("simbox.cli.NativeTurboClient", CompactStub)
+        assert main(["turbo", "snapshot", "iphone18", "--compact"]) == 0
+    compact_out = capsys.readouterr().out.strip()
+    assert "\n" not in compact_out
+    assert json.loads(compact_out)["app"] == "SpringBoard"

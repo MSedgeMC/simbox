@@ -19,7 +19,7 @@ import subprocess
 import tempfile
 import time
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -64,9 +64,14 @@ _DEV_UDMABUF = Path("/dev/udmabuf")
 _ELF_MAGIC = b"\x7fELF"
 _ELFCLASS64 = 2
 _ELFDATA2LSB = 1
+_EV_CURRENT = 1
 _ET_EXEC = 2
 _ET_DYN = 3
 _EM_X86_64 = 62
+_ELF64_EHDR_SIZE = 64
+_ELF64_PHDR_MIN_SIZE = 56
+_ELF64_SHDR_MIN_SIZE = 64
+_MAX_RELEASE_PAGES = 5
 _MAX_TIMEOUT_SECONDS = 86_400.0
 _MAX_MIN_FREE_GB = 1_000_000.0
 _SAFE_INT_FORMAT_BITS = 14_000
@@ -720,6 +725,7 @@ class NativeBenchmarkResult:
             "screenshot_samples_ms": [round(x, 2) for x in self.screenshot_samples_ms],
             "screenshot_median_ms": round(self.screenshot_median_ms, 2),
             "fps": round(self.fps, 2) if self.fps is not None else None,
+            "peak_fps_1s": round(self.fps, 2) if self.fps is not None else None,
         }
 
 
@@ -885,24 +891,49 @@ def _run_x86sim(
 
 
 def _verify_elf64_x86_64(file_path: Path) -> None:
-    """Verify downloaded AppImage starts with a valid 64-bit little-endian x86-64 ELF header."""
+    """Verify downloaded AppImage has a complete, structurally valid 64-bit x86-64 ELF header."""
     try:
         with file_path.open("rb") as handle:
-            hdr = handle.read(20)
+            st = os.fstat(handle.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                raise EngineInstallError(
+                    f"Downloaded file {file_path.name} is not a regular file",
+                    hint="Verify the release asset is a Linux x86-64 AppImage.",
+                )
+            hdr = handle.read(_ELF64_EHDR_SIZE)
+    except EngineInstallError:
+        raise
     except OSError as exc:
         raise EngineInstallError(f"Failed to read downloaded binary header: {exc}") from exc
-    if len(hdr) < 20 or hdr[:4] != _ELF_MAGIC:
+
+    if st.st_size < _ELF64_EHDR_SIZE or len(hdr) < _ELF64_EHDR_SIZE or hdr[:4] != _ELF_MAGIC:
         raise EngineInstallError(
-            f"Downloaded file {file_path.name} is not a valid ELF executable",
-            hint="Verify the release asset is a Linux x86-64 AppImage.",
+            f"Downloaded file {file_path.name} is not a valid ELF64 executable "
+            "(complete 64-byte header required)",
+            hint="Verify the release asset is a complete Linux x86-64 AppImage.",
         )
     ei_class = hdr[4]
     ei_data = hdr[5]
-    if ei_class != _ELFCLASS64 or ei_data != _ELFDATA2LSB:
+    ei_version = hdr[6]
+    if ei_class != _ELFCLASS64 or ei_data != _ELFDATA2LSB or ei_version != _EV_CURRENT:
         raise EngineInstallError(
             f"Downloaded file {file_path.name} is not a 64-bit little-endian ELF binary"
         )
-    (e_type, e_machine) = struct.unpack_from("<HH", hdr, 16)
+    (
+        e_type,
+        e_machine,
+        e_version,
+        _e_entry,
+        e_phoff,
+        e_shoff,
+        _e_flags,
+        e_ehsize,
+        e_phentsize,
+        e_phnum,
+        e_shentsize,
+        e_shnum,
+        _e_shstrndx,
+    ) = struct.unpack_from("<HHIQQQIHHHHHH", hdr, 16)
     if e_type not in (_ET_EXEC, _ET_DYN):
         raise EngineInstallError(
             f"Downloaded file {file_path.name} has unexpected ELF type {e_type} "
@@ -912,6 +943,31 @@ def _verify_elf64_x86_64(file_path: Path) -> None:
         raise EngineInstallError(
             f"Downloaded file {file_path.name} has unexpected ELF machine {e_machine} "
             f"(expected x86-64 / {_EM_X86_64})"
+        )
+    if e_version != _EV_CURRENT:
+        raise EngineInstallError(
+            f"Downloaded file {file_path.name} has invalid ELF version {e_version}"
+        )
+    if e_ehsize < _ELF64_EHDR_SIZE or e_ehsize > st.st_size:
+        raise EngineInstallError(
+            f"Downloaded file {file_path.name} has truncated or invalid ELF header size {e_ehsize}"
+        )
+    if (
+        e_phnum == 0
+        or e_phentsize < _ELF64_PHDR_MIN_SIZE
+        or e_phoff < _ELF64_EHDR_SIZE
+        or e_phoff + e_phnum * e_phentsize > st.st_size
+    ):
+        raise EngineInstallError(
+            f"Downloaded file {file_path.name} has truncated or invalid ELF program header table"
+        )
+    if e_shnum > 0 and (
+        e_shentsize < _ELF64_SHDR_MIN_SIZE
+        or e_shoff < _ELF64_EHDR_SIZE
+        or e_shoff + e_shnum * e_shentsize > st.st_size
+    ):
+        raise EngineInstallError(
+            f"Downloaded file {file_path.name} has truncated or invalid ELF section header table"
         )
 
 
@@ -1018,6 +1074,7 @@ def _fetch_x86sim_releases(
     *,
     tag: str | None = None,
     timeout: float = 30.0,
+    include_prerelease: bool = False,
 ) -> list[dict[str, Any]]:
     import http.client
     import urllib.error
@@ -1035,62 +1092,86 @@ def _fetch_x86sim_releases(
     )
 
     clean_timeout = _validate_timeout(timeout)
+    opener = _build_url_opener(_ALLOWED_API_HOSTS)
+    deadline = time.monotonic() + clean_timeout
+
+    def _fetch_json(url: str) -> Any:
+        _validate_https_url(url, allowed_hosts=_ALLOWED_API_HOSTS)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise EngineInstallError(
+                f"Timed out querying x86sim GitHub releases after {clean_timeout:.1f}s",
+                hint="Retry or pass --tag <TAG>.",
+            )
+        req = urllib.request.Request(
+            url,
+            headers={
+                "Accept": "application/vnd.github+json",
+                "User-Agent": USER_AGENT,
+            },
+        )
+        try:
+            with opener.open(req, timeout=remaining) as resp:
+                raw = _read_bounded_stream(
+                    resp,
+                    max_bytes=MAX_RELEASES_JSON_BYTES,
+                    deadline=deadline,
+                    url=url,
+                )
+        except EngineInstallError:
+            raise
+        except urllib.error.HTTPError as exc:
+            raise EngineInstallError(
+                f"GitHub API request for x86sim failed with HTTP {exc.code}: {exc.reason}",
+                hint="Verify network connectivity or pass --tag <TAG>.",
+            ) from exc
+        except (
+            urllib.error.URLError,
+            http.client.HTTPException,
+            TimeoutError,
+            OSError,
+            UnicodeDecodeError,
+            ValueError,
+        ) as exc:
+            raise EngineInstallError(
+                f"Failed to query x86sim GitHub releases: {exc}",
+                hint="Check internet connectivity and TLS certificates.",
+            ) from exc
+        try:
+            return _strict_json_loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+            raise EngineInstallError(f"Invalid JSON returned by x86sim GitHub API: {exc}") from exc
+
     if tag is not None:
         clean_tag = _validate_safe_segment(tag, label="release tag")
         url = f"{X86SIM_RELEASES_API}/tags/{urllib.parse.quote(clean_tag, safe='')}"
-    else:
-        url = f"{X86SIM_RELEASES_API}?per_page=15"
-    _validate_https_url(url, allowed_hosts=_ALLOWED_API_HOSTS)
-
-    req = urllib.request.Request(
-        url,
-        headers={
-            "Accept": "application/vnd.github+json",
-            "User-Agent": USER_AGENT,
-        },
-    )
-    opener = _build_url_opener(_ALLOWED_API_HOSTS)
-    deadline = time.monotonic() + clean_timeout
-    try:
-        with opener.open(req, timeout=clean_timeout) as resp:
-            raw = _read_bounded_stream(
-                resp,
-                max_bytes=MAX_RELEASES_JSON_BYTES,
-                deadline=deadline,
-                url=url,
-            )
-    except EngineInstallError:
-        raise
-    except urllib.error.HTTPError as exc:
-        raise EngineInstallError(
-            f"GitHub API request for x86sim failed with HTTP {exc.code}: {exc.reason}",
-            hint="Verify network connectivity or pass --tag <TAG>.",
-        ) from exc
-    except (
-        urllib.error.URLError,
-        http.client.HTTPException,
-        TimeoutError,
-        OSError,
-        UnicodeDecodeError,
-        ValueError,
-    ) as exc:
-        raise EngineInstallError(
-            f"Failed to query x86sim GitHub releases: {exc}",
-            hint="Check internet connectivity and TLS certificates.",
-        ) from exc
-
-    try:
-        data = _strict_json_loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
-        raise EngineInstallError(f"Invalid JSON returned by x86sim GitHub API: {exc}") from exc
-
-    if tag is not None:
+        data = _fetch_json(url)
         if not isinstance(data, dict):
             raise EngineInstallError("Unexpected GitHub release object for pinned x86sim tag")
         return [data]
-    if not isinstance(data, list):
-        raise EngineInstallError("Unexpected GitHub releases list payload for x86sim")
-    return [entry for entry in data if isinstance(entry, dict)]
+
+    per_page = 30
+    collected: list[dict[str, Any]] = []
+    for page in range(1, _MAX_RELEASE_PAGES + 1):
+        url = f"{X86SIM_RELEASES_API}?per_page={per_page}&page={page}"
+        data = _fetch_json(url)
+        if not isinstance(data, list):
+            raise EngineInstallError("Unexpected GitHub releases list payload for x86sim")
+        page_entries = [entry for entry in data if isinstance(entry, dict)]
+        collected.extend(page_entries)
+        has_eligible = False
+        for rel in page_entries:
+            if rel.get("draft"):
+                continue
+            if not include_prerelease and rel.get("prerelease"):
+                continue
+            app_asset, sums_asset = _extract_x86sim_release_assets(rel)
+            if app_asset is not None and sums_asset is not None:
+                has_eligible = True
+                break
+        if has_eligible or len(data) < per_page:
+            break
+    return collected
 
 
 def _download_x86sim_file(
@@ -1257,10 +1338,6 @@ def get_x86sim_status(paths: SimboxPaths | None = None) -> X86SimInstallStatus:
 
     binary = find_x86sim_binary(resolved_paths)
     manifest_path = resolved_paths.x86sim_manifest_file
-    release_manifest_path = resolved_paths.x86sim_current_link / "install-manifest.json"
-    manifest = _read_bounded_manifest_json(release_manifest_path)
-    if not manifest:
-        manifest = _read_bounded_manifest_json(manifest_path)
 
     if binary is None:
         return X86SimInstallStatus(
@@ -1272,32 +1349,58 @@ def get_x86sim_status(paths: SimboxPaths | None = None) -> X86SimInstallStatus:
 
     managed_root = resolved_paths.x86sim_dir
     is_managed = False
+    resolved_binary: Path | None = None
     try:
-        is_managed = binary.resolve().is_relative_to(managed_root.resolve())
+        resolved_binary = binary.resolve(strict=True)
+        is_managed = resolved_binary.is_relative_to(managed_root.resolve())
     except (OSError, RuntimeError):
         is_managed = False
 
-    if is_managed and manifest:
-        return X86SimInstallStatus(
-            installed=True,
-            binary_path=binary,
-            version=str(manifest.get("version")) if manifest.get("version") else None,
-            tag=str(manifest.get("tag")) if manifest.get("tag") else None,
-            source=str(manifest.get("source")) if manifest.get("source") else "github-release",
-            sha256=str(manifest.get("sha256")) if manifest.get("sha256") else None,
-            installed_at=(
-                str(manifest.get("installed_at")) if manifest.get("installed_at") else None
-            ),
-            manifest_path=manifest_path if manifest_path.is_file() else release_manifest_path,
-            host_supported=supported,
-            host_note=note,
+    if is_managed and resolved_binary is not None:
+        # Bind metadata strictly to the resolved release directory of the selected binary.
+        selected_manifest_path = resolved_binary.parent / "install-manifest.json"
+        manifest = _read_bounded_manifest_json(selected_manifest_path)
+        effective_manifest_path: Path | None = (
+            selected_manifest_path if selected_manifest_path.is_file() else None
         )
+        is_current_target = False
+        try:
+            if resolved_paths.x86sim_current_link.exists():
+                is_current_target = (
+                    resolved_paths.x86sim_current_link.resolve(strict=True)
+                    == resolved_binary.parent
+                )
+        except (OSError, RuntimeError):
+            is_current_target = False
+
+        if not manifest and is_current_target:
+            manifest = _read_bounded_manifest_json(manifest_path)
+            if manifest and manifest_path.is_file():
+                effective_manifest_path = manifest_path
+        elif manifest and is_current_target and manifest_path.is_file():
+            effective_manifest_path = manifest_path
+
+        if manifest:
+            return X86SimInstallStatus(
+                installed=True,
+                binary_path=binary,
+                version=str(manifest.get("version")) if manifest.get("version") else None,
+                tag=str(manifest.get("tag")) if manifest.get("tag") else None,
+                source=str(manifest.get("source")) if manifest.get("source") else "github-release",
+                sha256=str(manifest.get("sha256")) if manifest.get("sha256") else None,
+                installed_at=(
+                    str(manifest.get("installed_at")) if manifest.get("installed_at") else None
+                ),
+                manifest_path=effective_manifest_path,
+                host_supported=supported,
+                host_note=note,
+            )
 
     return X86SimInstallStatus(
         installed=True,
         binary_path=binary,
         source="system",
-        manifest_path=manifest_path if manifest_path.is_file() else None,
+        manifest_path=None,
         host_supported=supported,
         host_note=note,
     )
@@ -1348,7 +1451,11 @@ def install_x86sim(
                 hint="Free at least 1 GiB in SIMBOX_HOME before installing x86sim.",
             )
 
-        releases = _fetch_x86sim_releases(tag=tag, timeout=min(clean_timeout, 60.0))
+        releases = _fetch_x86sim_releases(
+            tag=tag,
+            timeout=min(clean_timeout, 60.0),
+            include_prerelease=include_prerelease,
+        )
         selected = select_x86sim_release(releases, tag=tag, include_prerelease=include_prerelease)
 
         releases_root = paths.x86sim_releases_dir
@@ -1374,15 +1481,51 @@ def install_x86sim(
             ) from exc
 
         installed_appimage = release_dir / "x86sim.AppImage"
-        existing_status = get_x86sim_status(paths)
-        if (
-            not force
-            and existing_status.installed
-            and existing_status.tag == selected.tag
-            and installed_appimage.is_file()
-            and os.access(installed_appimage, os.X_OK)
-        ):
-            return existing_status
+        # Check reuse strictly against the managed `current` target, independent of
+        # SIMBOX_X86SIM_BIN or PATH discovery overrides.
+        if not force and installed_appimage.is_file() and os.access(installed_appimage, os.X_OK):
+            managed_current_points_here = False
+            try:
+                if paths.x86sim_current_link.exists():
+                    managed_current_points_here = paths.x86sim_current_link.resolve(
+                        strict=True
+                    ) == release_dir.resolve(strict=True)
+            except (OSError, RuntimeError):
+                managed_current_points_here = False
+            release_manifest = _read_bounded_manifest_json(release_dir / "install-manifest.json")
+            if managed_current_points_here and release_manifest.get("tag") == selected.tag:
+                return X86SimInstallStatus(
+                    installed=True,
+                    binary_path=paths.x86sim_current_link / "x86sim.AppImage",
+                    version=(
+                        str(release_manifest.get("version"))
+                        if release_manifest.get("version")
+                        else selected.version
+                    ),
+                    tag=selected.tag,
+                    source=(
+                        str(release_manifest.get("source"))
+                        if release_manifest.get("source")
+                        else "github-release"
+                    ),
+                    sha256=(
+                        str(release_manifest.get("sha256"))
+                        if release_manifest.get("sha256")
+                        else None
+                    ),
+                    installed_at=(
+                        str(release_manifest.get("installed_at"))
+                        if release_manifest.get("installed_at")
+                        else None
+                    ),
+                    manifest_path=(
+                        paths.x86sim_manifest_file
+                        if paths.x86sim_manifest_file.is_file()
+                        else release_dir / "install-manifest.json"
+                    ),
+                    host_supported=True,
+                    host_note=reason,
+                )
 
         try:
             stage_dir: Path | None = Path(
@@ -1478,7 +1621,9 @@ def install_x86sim(
                     stage_dir = None
                 _fsync_dir(releases_root)
 
-                _atomic_swap_symlink(paths.x86sim_current_link, release_dir)
+                # Publish a link-parent-relative target so relative SIMBOX_HOME paths work.
+                link_target = Path("releases") / release_dir.name
+                _atomic_swap_symlink(paths.x86sim_current_link, link_target)
                 link_updated = True
 
                 try:
@@ -1496,13 +1641,43 @@ def install_x86sim(
                     else:
                         with contextlib.suppress(OSError):
                             paths.x86sim_manifest_file.unlink(missing_ok=True)
+                link_restored = True
+                link_restore_err: Exception | None = None
                 if link_updated:
+                    link_restored = False
                     if prev_link_target is not None:
-                        with contextlib.suppress(EngineInstallError, OSError):
+                        try:
                             _atomic_swap_symlink(paths.x86sim_current_link, Path(prev_link_target))
+                            link_restored = True
+                        except (EngineInstallError, OSError) as restore_link_exc:
+                            link_restore_err = restore_link_exc
                     elif not had_prev_link:
-                        with contextlib.suppress(OSError):
+                        try:
                             paths.x86sim_current_link.unlink(missing_ok=True)
+                            link_restored = True
+                        except OSError as restore_link_exc:
+                            link_restore_err = restore_link_exc
+                    else:
+                        # Previous entry existed as a non-symlink; cannot safely restore it.
+                        link_restore_err = OSError("previous current entry was not a symlink")
+
+                if not link_restored:
+                    # Never remove release_dir while `current` still points to it; retain both.
+                    preserved_backup_path = backup_dir
+                    preserve_backup = True
+                    backup_dir = None
+                    if exchanged:
+                        stage_dir = None
+                    recovery_note = (
+                        f"previous release preserved at {preserved_backup_path}; "
+                        if preserved_backup_path is not None
+                        else ""
+                    )
+                    raise EngineInstallError(
+                        f"x86sim activation failed ({exc}) and restoring "
+                        f"{paths.x86sim_current_link} failed ({link_restore_err}); "
+                        f"{recovery_note}active link still points to {release_dir}"
+                    ) from exc
 
                 if backup_dir is not None and os.path.lexists(backup_dir):
                     restored = False
@@ -2029,12 +2204,12 @@ def probe_x86sim_gpu_report(
     timeout: float = DEFAULT_X86SIM_TIMEOUT,
     env_overrides: Mapping[str, str] | None = None,
 ) -> X86SimGpuReport:
-    """Run read-only `x86sim gpu [device] --json` and return structured GPU inventory."""
+    """Run read-only `x86sim [--phone device] gpu --json` and return structured GPU inventory."""
     resolved = resolve_x86sim_binary(binary_path, paths=paths)
-    args = ["gpu"]
+    args: list[str] = []
     if device is not None:
-        args.append(_validate_device_name(device))
-    args.append("--json")
+        args.extend(["--phone", _validate_device_name(device)])
+    args.extend(["gpu", "--json"])
     proc = _run_x86sim(
         resolved,
         args,
@@ -2105,15 +2280,25 @@ def probe_x86sim_runtimes(
     return parse_x86sim_runtimes(proc.stdout)
 
 
-def _x86sim_data_dir(env_overrides: Mapping[str, str] | None = None) -> Path:
+def _merged_x86sim_env(env_overrides: Mapping[str, str] | None = None) -> dict[str, str]:
+    merged = dict(os.environ)
     if env_overrides:
-        if env_overrides.get("X86SIM_DATA"):
-            return _validate_path(env_overrides["X86SIM_DATA"], "X86SIM_DATA")
-        if env_overrides.get("XDG_DATA_HOME"):
-            return _validate_path(env_overrides["XDG_DATA_HOME"], "XDG_DATA_HOME") / "x86sim"
-    env_data = os.environ.get("X86SIM_DATA", "").strip()
+        merged.update(env_overrides)
+    return merged
+
+
+def _x86sim_data_dir(env_overrides: Mapping[str, str] | None = None) -> Path:
+    """Resolve x86sim data dir using the merged child env and AppRun precedence rules."""
+    merged = _merged_x86sim_env(env_overrides)
+    env_data = merged.get("X86SIM_DATA", "").strip()
     if env_data:
         return _validate_path(env_data, "X86SIM_DATA")
+    env_xdg = merged.get("XDG_DATA_HOME", "").strip()
+    if env_xdg:
+        return _validate_path(env_xdg, "XDG_DATA_HOME") / "x86sim"
+    env_home = merged.get("HOME", "").strip()
+    if env_home:
+        return _validate_path(env_home, "HOME") / ".local" / "share" / "x86sim"
     try:
         return xdg_data_home() / "x86sim"
     except (RuntimeError, OSError) as exc:
@@ -2121,12 +2306,21 @@ def _x86sim_data_dir(env_overrides: Mapping[str, str] | None = None) -> Path:
 
 
 def _x86sim_devicemodels_dir(env_overrides: Mapping[str, str] | None = None) -> Path:
-    if env_overrides and env_overrides.get("X86SIM_DEVICEMODELS"):
-        return _validate_path(env_overrides["X86SIM_DEVICEMODELS"], "X86SIM_DEVICEMODELS")
-    env_dm = os.environ.get("X86SIM_DEVICEMODELS", "").strip()
+    """Resolve x86sim devicemodels dir independently of X86SIM_DATA (matching devicemodel.rs)."""
+    merged = _merged_x86sim_env(env_overrides)
+    env_dm = merged.get("X86SIM_DEVICEMODELS", "").strip()
     if env_dm:
         return _validate_path(env_dm, "X86SIM_DEVICEMODELS")
-    return _x86sim_data_dir(env_overrides) / "devicemodels"
+    env_xdg = merged.get("XDG_DATA_HOME", "").strip()
+    if env_xdg:
+        return _validate_path(env_xdg, "XDG_DATA_HOME") / "x86sim" / "devicemodels"
+    env_home = merged.get("HOME", "").strip()
+    if env_home:
+        return _validate_path(env_home, "HOME") / ".local" / "share" / "x86sim" / "devicemodels"
+    try:
+        return xdg_data_home() / "x86sim" / "devicemodels"
+    except (RuntimeError, OSError) as exc:
+        raise HostCheckError(f"Failed to resolve x86sim devicemodels directory: {exc}") from exc
 
 
 def _nearest_existing_ancestor(path: Path) -> Path:
@@ -2180,7 +2374,7 @@ def setup_x86sim_xcode_parts(
             models_extracted = [
                 line.strip() for line in dm_proc.stdout.splitlines() if line.strip()
             ]
-        except SubprocessError as exc:
+        except SimboxError as exc:
             models_warning = exc.message
 
     return {
@@ -2219,8 +2413,19 @@ def setup_x86sim_xcode_parts_from_vm(
         'PKG=$(CDPATH= cd -- "$XAPP/Contents/Resources/Packages" && pwd -P)'
         "/XcodeSystemResources.pkg; "
         'printf "PKG=%s\\n" "$PKG"; '
-        'V68=$(find "$XAPP/Contents" -maxdepth 8 -name "V68.usdz" '
+        'V68=""; '
+        "for CAND in "
+        '"$XAPP/Contents/Developer/Platforms/iPhoneOS.platform/Library/Developer/'
+        "CoreSimulator/Profiles/DeviceTypes/iPhone 18 Duo.simdevicetype/Contents/"
+        'Resources/V68.usdz" '
+        '"$XAPP/Contents/SharedFrameworks/DeviceKit.framework/Versions/A/Resources/'
+        'V68.usdz"; do '
+        'if [ -f "$CAND" ]; then V68="$CAND"; break; fi; '
+        "done; "
+        'if [ -z "$V68" ]; then '
+        'V68=$(find "$XAPP/Contents" -maxdepth 12 -name "V68.usdz" '
         "-type f 2>/dev/null | head -n 1 || true); "
+        "fi; "
         'if [ -n "$V68" ]; then printf "V68=%s\\n" "$V68"; fi'
     )
     probe_cmd = f"bash -c {shlex.quote(probe_script)}"
@@ -2388,11 +2593,24 @@ class NativeSimulatorClient:
     ) -> X86SimGpuReport:
         clean_dev = _validate_device_name(device)
         clean_gpu = _validate_gpu_selector(gpu_selector)
-        self._run(
-            ["gpu", clean_dev, "set", clean_gpu],
+        set_proc = self._run(
+            ["--phone", clean_dev, "gpu", "set", clean_gpu],
             timeout=timeout,
         )
-        return self.list_gpus(device=clean_dev, timeout=timeout)
+        # Future x86sim builds may emit structured JSON directly; otherwise preserve
+        # setter mutation/restart cues alongside the read-only inventory report.
+        stripped = set_proc.stdout.strip()
+        if stripped.startswith("{"):
+            with contextlib.suppress(HostCheckError):
+                return parse_x86sim_gpu_json(stripped)
+        report = self.list_gpus(device=clean_dev, timeout=timeout)
+        combined = f"{set_proc.stdout}\n{set_proc.stderr}".lower()
+        needs_restart = report.needs_restart or ("restart" in combined)
+        unchanged_cue = ("already" in combined) or ("unchanged" in combined)
+        changed = report.changed or needs_restart or (not unchanged_cue)
+        if changed != report.changed or needs_restart != report.needs_restart:
+            return replace(report, changed=changed, needs_restart=needs_restart)
+        return report
 
     def list_models(
         self,
@@ -2558,7 +2776,21 @@ class NativeSimulatorClient:
             reached_home = True
 
         elapsed = time.monotonic() - t0
-        dev_info = next((d for d in self.list_devices() if d.name == clean_name), None)
+        if not wait_home:
+            return NativeBootResult(
+                device=clean_name,
+                elapsed_seconds=elapsed,
+                reached_home=False,
+                state="running",
+                memory_mb=None,
+                gpu_name=None,
+                output=start_proc.stdout.strip(),
+            )
+        dev_info: X86SimDevice | None = None
+        try:
+            dev_info = next((d for d in self.list_devices() if d.name == clean_name), None)
+        except SimboxError:
+            dev_info = None
         return NativeBootResult(
             device=clean_name,
             elapsed_seconds=elapsed,

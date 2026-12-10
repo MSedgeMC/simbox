@@ -3,7 +3,7 @@
 **Open-source Linux-native Virtual iPhone & macOS 27 Simulator Engine** supporting **Intel, AMD, NVIDIA, and headless CPU (lavapipe)** Linux hosts with two complementary backends:
 
 1. **Fast Linux-Native iOS 27.2+ Simulator (`simbox native`, powered by [`x86sim`](https://github.com/x86sim/x86sim))**
-   - Runs Apple's unmodified ARM64 iOS 27.2 Simulator (`iPhone 18 Pro`, `iPhone 18 Pro Max`, `iPad Pro M5`, and dual-display **`iPhone Duo`**) directly on **x86-64 Linux** with **zero macOS VM** (~14s boot, ~1 GiB RAM/device, 60 fps hardware Metal-over-Vulkan).
+   - Runs Apple's unmodified ARM64 iOS 27.2 Simulator (`iPhone 18 Pro`, `iPhone 18 Pro Max`, `iPad Pro M5`, and dual-display **`iPhone Duo`**) directly on **x86-64 Linux** with **zero macOS VM** (measured on AMD Ryzen 7 PRO 5850U + RADV + shared AOT: **26.21s** hot-cache warm boot, **2.57–2.79 GiB** RSS for `iPhone 18 Pro`, **0.87s** app launch, 60 fps Metal-over-Vulkan; upstream `x86sim` targets/reports ~14s warm boot and ~1 GiB RSS with zram swap).
    - **Multi-GPU Vulkan support out of the box:**
      - **NVIDIA** (proprietary / NVK): zero-copy `VK_EXT_external_memory_host` (no `/dev/udmabuf` required).
      - **AMD** (`RADV` / Mesa): zero-copy `VK_EXT_external_memory_dma_buf` via `/dev/udmabuf` (with automatic copy fallback if unavailable).
@@ -21,11 +21,14 @@
 ## Quickstart: Fast Linux-Native iOS 27.2 Simulator (`x86_64` Linux)
 
 ```bash
-# 1. Check host readiness across Intel / AMD / NVIDIA / CPU
-simbox doctor
-
-# 2. Install SHA-256-verified x86sim engine into SIMBOX_HOME
+# 1. Install SHA-256-verified managed x86sim engine into SIMBOX_HOME (pin with --tag if desired)
 simbox engine install --backend x86sim
+
+# 2. Check native x86sim readiness (Darling userns/setuid, Vulkan GPU, limits)
+#    Note: On hosts that block unprivileged user namespaces, follow the x86sim Setup page
+#    to install setuid Darling if `simbox native status` reports Darling is missing.
+#    (Run `simbox doctor` separately when checking full macOS KVM VM prerequisites.)
+simbox native status
 
 # 3. Inspect detected Vulkan GPUs and zero-copy transport
 simbox native gpus
@@ -41,7 +44,7 @@ simbox native runtime list ios
 simbox native runtime fetch 24B8117        # iPhone 18 Pro / iPad Pro M5
 # simbox native runtime fetch 24B91016s    # iPhone Duo (dual-display foldable)
 
-# 6. Create, boot, screenshot, and benchmark (~14-26s boot, ~1-2.5 GiB RAM)
+# 6. Create, boot, screenshot, and benchmark (measured 26.21s warm AOT boot, ~2.6 GiB RSS)
 simbox native create iphone18 --model "iPhone 18 Pro" --gpu auto
 simbox native boot iphone18
 simbox native screenshot iphone18 --out /tmp/iphone18.png
@@ -81,6 +84,6 @@ simbox dev ship ./MyApp --upload
 
 ## Security, Licensing & Hygiene
 
-- `simbox` invokes external engines (`reims-ctl`, `x86sim`) strictly out-of-process over pinned, SHA-256-verified binaries stored under `SIMBOX_HOME` (default `~/.local/share/simbox`).
+- `simbox` invokes external engines (`reims-ctl`, `x86sim`) strictly out-of-process. Managed downloads installed via `simbox engine install` verify SHA-256 checksums (pass `--tag <TAG>` to pin an exact release; omitting `--tag` selects an eligible published release). If you supply an external binary via `SIMBOX_X86SIM_BIN`, `PATH`, or XDG data directories, verify its provenance and checksum yourself.
 - Never commit Apple credentials, tokens, macOS disk images, IPSWs, `Xcode.xip`, Apple simulator parts (`SimulatorHID`, `CoreSimulatorBridge`, `V68.usdz`), or third-party client data.
 - Keep all downloaded engines, IPSWs, runtimes, and VM disks outside git under `SIMBOX_HOME` / XDG data directories.

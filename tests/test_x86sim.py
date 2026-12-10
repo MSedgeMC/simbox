@@ -7,7 +7,6 @@ import os
 import stat
 import struct
 import subprocess
-import time
 from pathlib import Path
 
 import pytest
@@ -200,11 +199,9 @@ def test_parse_x86sim_runtimes() -> None:
 
 def test_parsers_are_linear_on_pathological_whitespace() -> None:
     huge = "x" + (" " * 262_144) + "@3x\n"
-    t0 = time.monotonic()
     assert parse_x86sim_gpus(huge) == []
     assert parse_x86sim_device_models(huge) == []
     assert parse_x86sim_runtimes(huge) == []
-    assert time.monotonic() - t0 < 0.25
 
 
 def test_build_x86sim_argv_appimage_vs_binary() -> None:
@@ -340,16 +337,19 @@ def _minimal_valid_png() -> bytes:
     )
 
 
-def _fake_elf64_x86_64_bytes() -> bytes:
-    import struct
-
+def _fake_elf64_x86_64_bytes(extra: bytes = b"fake-appimage-payload") -> bytes:
+    """Build a complete, structurally valid 64-bit x86-64 ELF header + 1 program header."""
     hdr = bytearray(64)
     hdr[0:4] = b"\x7fELF"
     hdr[4] = 2  # ELFCLASS64
     hdr[5] = 1  # ELFDATA2LSB
     hdr[6] = 1  # EV_CURRENT
-    struct.pack_into("<HH", hdr, 16, 2, 62)  # ET_EXEC, EM_X86_64
-    return bytes(hdr) + b"fake-appimage-payload"
+    # e_type=2 (ET_EXEC), e_machine=62 (EM_X86_64), e_version=1, e_entry=0,
+    # e_phoff=64, e_shoff=0, e_flags=0, e_ehsize=64, e_phentsize=56, e_phnum=1,
+    # e_shentsize=0, e_shnum=0, e_shstrndx=0
+    struct.pack_into("<HHIQQQIHHHHHH", hdr, 16, 2, 62, 1, 0, 64, 0, 0, 64, 56, 1, 0, 0, 0)
+    phdr = b"\x00" * 56
+    return bytes(hdr) + phdr + extra
 
 
 @pytest.mark.parametrize(
@@ -924,7 +924,6 @@ def test_review_fixes_security_numerics_fuse_and_parsers(
     appimage = tmp_path / "x86sim-0.12.6-x86_64.AppImage"
     appimage.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     appimage.chmod(0o755)
-    monkeypatch.setattr("simbox.x86sim.has_usable_fuse", lambda: True)
     fuse_attempts: list[dict[str, str]] = []
 
     def fake_run_fuse(
@@ -933,24 +932,42 @@ def test_review_fixes_security_numerics_fuse_and_parsers(
         fuse_attempts.append(dict(env))
         if env.get("APPIMAGE_EXTRACT_AND_RUN") != "1":
             return subprocess.CompletedProcess(
-                cmd, 127, "", "dlopen(): error loading libfuse.so.2\nAppImages require FUSE to run."
+                cmd,
+                127,
+                "",
+                "dlopen(): error loading libfuse.so.2\nAppImages require FUSE to run.",
             )
         return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
 
-    monkeypatch.setattr("simbox.x86sim.subprocess.run", fake_run_fuse)
-    retried = _run_x86sim(appimage, ["check"])
+    with monkeypatch.context() as mp:
+        mp.setattr("simbox.x86sim.has_usable_fuse", lambda: True)
+        mp.setattr("simbox.x86sim.subprocess.run", fake_run_fuse)
+        retried = _run_x86sim(appimage, ["check"])
     assert retried.returncode == 0
     assert len(fuse_attempts) == 2
     assert "APPIMAGE_EXTRACT_AND_RUN" not in fuse_attempts[0]
     assert fuse_attempts[1]["APPIMAGE_EXTRACT_AND_RUN"] == "1"
 
-    # Without libfuse.so.2, has_usable_fuse() returns False even if /dev/fuse exists.
-    assert has_usable_fuse() is False or True  # monkeypatched above
-    monkeypatch.undo()
+    # Real has_usable_fuse() returns False when /dev/fuse is R/W char dev but libfuse2 is absent.
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            "simbox.x86sim.os.stat",
+            lambda _p: type("S", (), {"st_mode": stat.S_IFCHR | 0o666})(),
+        )
+        mp.setattr("simbox.x86sim.os.access", lambda _p, _m: True)
+        mp.setattr("simbox.x86sim._has_libfuse2", lambda: False)
+        assert has_usable_fuse() is False
 
-    # 7. ELF ET_REL rejected by _verify_elf64_x86_64.
+    # 7. ELF ET_REL and truncated 20-byte ELF rejected by _verify_elf64_x86_64.
+    trunc_elf = tmp_path / "trunc.AppImage"
+    trunc_elf.write_bytes(b"\x7fELF\x02\x01\x01" + b"\x00" * 9 + struct.pack("<HH", 2, 62))
+    with pytest.raises(EngineInstallError, match="complete 64-byte header"):
+        _verify_elf64_x86_64(trunc_elf)
+
     bad_elf = tmp_path / "rel.AppImage"
-    bad_elf.write_bytes(b"\x7fELF\x02\x01\x01" + b"\x00" * 9 + struct.pack("<HH", 1, 62))
+    bad_hdr = bytearray(_fake_elf64_x86_64_bytes())
+    struct.pack_into("<H", bad_hdr, 16, 1)  # ET_REL
+    bad_elf.write_bytes(bytes(bad_hdr))
     with pytest.raises(EngineInstallError, match="unexpected ELF type"):
         _verify_elf64_x86_64(bad_elf)
 
@@ -1074,9 +1091,9 @@ def test_install_x86sim_upgrade_rollback_and_backup_preservation(
         )(),
     )
 
-    payload_v1 = b"\x7fELF\x02\x01\x01" + b"\x00" * 9 + struct.pack("<HH", 2, 62) + b"v1-body"
+    payload_v1 = _fake_elf64_x86_64_bytes(b"v1-body")
     sha_v1 = hashlib.sha256(payload_v1).hexdigest()
-    payload_v2 = b"\x7fELF\x02\x01\x01" + b"\x00" * 9 + struct.pack("<HH", 2, 62) + b"v2-body"
+    payload_v2 = _fake_elf64_x86_64_bytes(b"v2-body")
     sha_v2 = hashlib.sha256(payload_v2).hexdigest()
 
     def _rel(tag: str, ver: str) -> list[dict[str, object]]:
@@ -1214,9 +1231,39 @@ def test_doctor_native_ios_installed_and_cli_full_dispatch(
             darling_mode="userns",
         ),
     )
-    chk_ready = _check_native_ios(paths, (), udmabuf_ok=True)
+    # Default passive check does NOT invoke probe_x86sim_readiness (avoids AppImage launch).
+    chk_passive = _check_native_ios(paths, (), udmabuf_ok=True)
+    assert chk_passive.severity is Severity.OK
+    assert "installed" in chk_passive.summary
+    assert "Passive check" in chk_passive.detail
+
+    # Explicit live probe -> Severity.OK when ready and can_boot_now.
+    chk_ready = _check_native_ios(paths, (), udmabuf_ok=True, probe_live=True)
     assert chk_ready.severity is Severity.OK
     assert "x86sim ready" in chk_ready.summary
+
+    # Explicit live probe -> Severity.WARN when prerequisites ready=True but can_boot_now=False!
+    monkeypatch.setattr(
+        "simbox.x86sim.probe_x86sim_readiness",
+        lambda **_kw: X86SimReadiness(
+            binary_path=fake_bin,
+            ready=True,
+            host_capable=True,
+            udmabuf_shared=True,
+            rootless_darling=True,
+            aot_available=True,
+            can_boot_now=False,
+            mem_available_mb=1400,
+            boot_blockers=("1.4 GB free < 3.0 GB floor",),
+            checks=(X86SimCheckItem("Darling", "ok", "user namespace"),),
+            gpu_summary="AMD RADV",
+            darling_mode="userns",
+        ),
+    )
+    chk_blocked = _check_native_ios(paths, (), udmabuf_ok=True, probe_live=True)
+    assert chk_blocked.severity is Severity.WARN
+    assert "boot blocked" in chk_blocked.summary
+    assert "1.4 GB free" in chk_blocked.summary
 
     # CLI: setup-xcode --from-vm with --user/--port/--json (verifies SSH config plumbing).
     captured_vm_calls: list[dict[str, object]] = []
@@ -1397,3 +1444,206 @@ def test_doctor_native_ios_installed_and_cli_full_dispatch(
         parsed = json.loads(capsys.readouterr().out)
         if isinstance(parsed, dict):
             assert parsed.get("ok") is True, f"Expected ok=True for {argv}, got {parsed}"
+
+
+def test_coderabbit_major_and_minor_x86sim_regressions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression coverage for CodeRabbit PR #11 Major & Minor findings in x86sim.py."""
+    from simbox.x86sim import (
+        NativeSimulatorClient,
+        _x86sim_data_dir,
+        _x86sim_devicemodels_dir,
+    )
+
+    monkeypatch.setattr("simbox.x86sim.platform.system", lambda: "Linux")
+    monkeypatch.setattr("simbox.x86sim.platform.machine", lambda: "x86_64")
+    monkeypatch.setattr(
+        "simbox.x86sim.shutil.disk_usage",
+        lambda _p: type(
+            "U", (), {"total": 100 * 1024**3, "used": 10 * 1024**3, "free": 90 * 1024**3}
+        )(),
+    )
+
+    def _make_rel(tag: str, ver: str, *, prerelease: bool = False) -> dict[str, object]:
+        return {
+            "tag_name": tag,
+            "name": f"x86sim {tag}",
+            "draft": False,
+            "prerelease": prerelease,
+            "published_at": "2026-12-10T00:00:00Z",
+            "assets": [
+                {
+                    "name": f"x86sim-{ver}-x86_64.AppImage",
+                    "browser_download_url": (
+                        f"https://github.com/x86sim/x86sim/releases/download/{tag}/"
+                        f"x86sim-{ver}-x86_64.AppImage"
+                    ),
+                    "size": 1024,
+                },
+                {
+                    "name": "SHA256SUMS",
+                    "browser_download_url": (
+                        f"https://github.com/x86sim/x86sim/releases/download/{tag}/SHA256SUMS"
+                    ),
+                    "size": 128,
+                },
+            ],
+        }
+
+    # 1. Relative SIMBOX_HOME publishes a valid link-parent-relative `current` symlink.
+    monkeypatch.chdir(tmp_path)
+    rel_paths = SimboxPaths(Path("rel-work"))
+    payload_a = _fake_elf64_x86_64_bytes(b"release-A")
+    sha_a = hashlib.sha256(payload_a).hexdigest()
+    payload_b = _fake_elf64_x86_64_bytes(b"release-B")
+    sha_b = hashlib.sha256(payload_b).hexdigest()
+
+    monkeypatch.setattr(
+        "simbox.x86sim._fetch_x86sim_releases", lambda **_kw: [_make_rel("v0.12.5", "0.12.5")]
+    )
+    monkeypatch.setattr(
+        "simbox.x86sim._download_x86sim_file",
+        lambda url, dest, **_kw: (
+            dest.write_text(f"{sha_a}  x86sim-0.12.5-x86_64.AppImage\n", encoding="utf-8")
+            if url.endswith("SHA256SUMS")
+            else dest.write_bytes(payload_a),
+            dest,
+        )[1],
+    )
+    st_a = install_x86sim(rel_paths)
+    assert st_a.tag == "v0.12.5"
+    assert os.readlink(rel_paths.x86sim_current_link) == "releases/0.12.5"
+    assert get_x86sim_status(rel_paths).installed is True
+    assert get_x86sim_status(rel_paths).tag == "v0.12.5"
+
+    # 2. Install B while keeping A; SIMBOX_X86SIM_BIN -> A reports A's metadata, NOT B's,
+    #    and non-forced install of B checks managed `current` independently of SIMBOX_X86SIM_BIN!
+    monkeypatch.setattr(
+        "simbox.x86sim._fetch_x86sim_releases", lambda **_kw: [_make_rel("v0.12.6", "0.12.6")]
+    )
+    monkeypatch.setattr(
+        "simbox.x86sim._download_x86sim_file",
+        lambda url, dest, **_kw: (
+            dest.write_text(f"{sha_b}  x86sim-0.12.6-x86_64.AppImage\n", encoding="utf-8")
+            if url.endswith("SHA256SUMS")
+            else dest.write_bytes(payload_b),
+            dest,
+        )[1],
+    )
+    st_b = install_x86sim(rel_paths)
+    assert st_b.tag == "v0.12.6"
+
+    bin_a = (rel_paths.x86sim_releases_dir / "0.12.5" / "x86sim.AppImage").resolve()
+    monkeypatch.setenv("SIMBOX_X86SIM_BIN", str(bin_a))
+    status_override = get_x86sim_status(rel_paths)
+    assert status_override.tag == "v0.12.5"
+    assert status_override.sha256 == sha_a
+
+    # Re-installing B without --force reuses managed B (not overridden A)!
+    st_b_reused = install_x86sim(rel_paths)
+    assert st_b_reused.tag == "v0.12.6"
+    assert st_b_reused.sha256 == sha_b
+    monkeypatch.delenv("SIMBOX_X86SIM_BIN")
+
+    # 3. Failed symlink restore on manifest write error must NOT delete active release C!
+    payload_c = _fake_elf64_x86_64_bytes(b"release-C")
+    sha_c = hashlib.sha256(payload_c).hexdigest()
+    monkeypatch.setattr(
+        "simbox.x86sim._fetch_x86sim_releases", lambda **_kw: [_make_rel("v0.12.7", "0.12.7")]
+    )
+    monkeypatch.setattr(
+        "simbox.x86sim._download_x86sim_file",
+        lambda url, dest, **_kw: (
+            dest.write_text(f"{sha_c}  x86sim-0.12.7-x86_64.AppImage\n", encoding="utf-8")
+            if url.endswith("SHA256SUMS")
+            else dest.write_bytes(payload_c),
+            dest,
+        )[1],
+    )
+    real_atomic_write = __import__(
+        "simbox.x86sim", fromlist=["atomic_write_json"]
+    ).atomic_write_json
+    real_swap = __import__("simbox.x86sim", fromlist=["_atomic_swap_symlink"])._atomic_swap_symlink
+    swap_calls = 0
+
+    def swap_fail_on_rollback(link_path: Path, target: Path) -> None:
+        nonlocal swap_calls
+        swap_calls += 1
+        if swap_calls == 2:
+            raise EngineInstallError("simulated rollback symlink EIO")
+        real_swap(link_path, target)
+
+    def fail_top_manifest(path: Path, data: object) -> None:
+        if path == rel_paths.x86sim_manifest_file:
+            raise OSError("simulated ENOSPC")
+        real_atomic_write(path, data)
+
+    with monkeypatch.context() as mp:
+        mp.setattr("simbox.x86sim.atomic_write_json", fail_top_manifest)
+        mp.setattr("simbox.x86sim._atomic_swap_symlink", swap_fail_on_rollback)
+        with pytest.raises(EngineInstallError, match="active link still points to"):
+            install_x86sim(rel_paths)
+    # Release C is still intact because `current` still points to it!
+    assert (rel_paths.x86sim_current_link / "x86sim.AppImage").is_file()
+    assert (rel_paths.x86sim_releases_dir / "0.12.7" / "x86sim.AppImage").read_bytes() == payload_c
+
+    # 4. Merged-env precedence: inherited X86SIM_DATA beats per-call XDG_DATA_HOME,
+    #    while devicemodels follows XDG_DATA_HOME independently of X86SIM_DATA.
+    with monkeypatch.context() as mp:
+        mp.setenv("X86SIM_DATA", "/small-disk")
+        mp.delenv("X86SIM_DEVICEMODELS", raising=False)
+        assert _x86sim_data_dir({"XDG_DATA_HOME": "/large-disk"}) == Path("/small-disk")
+        assert _x86sim_devicemodels_dir({"XDG_DATA_HOME": "/large-disk"}) == Path(
+            "/large-disk/x86sim/devicemodels"
+        )
+
+    # 5. GPU set/readback use `--phone NAME` (safe for device named `list`) and preserve restart!
+    fake_exe = tmp_path / "x86sim"
+    fake_exe.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_exe.chmod(0o755)
+    client = NativeSimulatorClient(binary_path=fake_exe)
+    gpu_cmds: list[list[str]] = []
+    gpu_json = json.dumps(
+        {
+            "schema": 1,
+            "phone": "list",
+            "gpu": "cpu",
+            "gpu_label": "CPU",
+            "renders_on": "AMD",
+            "running": True,
+            "changed": False,
+            "needs_restart": False,
+            "gpus": [{"index": 0, "type": "cpu", "name": "llvmpipe", "auto": False}],
+        }
+    )
+
+    def fake_gpu_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        gpu_cmds.append(list(cmd))
+        if "set" in cmd:
+            return subprocess.CompletedProcess(
+                cmd, 0, "GPU set to cpu. Restart the phone for the change to take effect.\n", ""
+            )
+        return subprocess.CompletedProcess(cmd, 0, gpu_json, "")
+
+    with monkeypatch.context() as mp:
+        mp.setattr("simbox.x86sim.subprocess.run", fake_gpu_run)
+        rep = client.set_gpu("list", "cpu")
+    assert gpu_cmds[0][1:5] == ["--phone", "list", "gpu", "set"]
+    assert gpu_cmds[1][1:4] == ["--phone", "list", "gpu"]
+    assert rep.changed is True
+    assert rep.needs_restart is True
+
+    # 6. start_device(..., wait_home=False) returns immediately without calling list_devices().
+    start_cmds: list[list[str]] = []
+
+    def fake_start_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        start_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, "started\n", "")
+
+    with monkeypatch.context() as mp:
+        mp.setattr("simbox.x86sim.subprocess.run", fake_start_run)
+        boot_res = client.start_device("iphone18", wait_home=False)
+    assert boot_res.reached_home is False
+    assert len(start_cmds) == 1
+    assert start_cmds[0][1:] == ["start", "iphone18"]

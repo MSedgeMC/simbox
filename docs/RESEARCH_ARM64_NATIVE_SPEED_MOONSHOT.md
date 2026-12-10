@@ -10,17 +10,17 @@
 
 **The single highest-leverage moonshot is NOT patching `hao-runtime` into a KVM macOS 27 VM and NOT replacing QEMU TCG's system-mode JIT.**
 
-The breakthrough winner — **discovered, source-audited, and empirically verified live on this exact Ryzen 7 PRO 5850U + RADV + `/dev/udmabuf` host today** — is **Track C-1: Linux-Native Unmodified iOS 27.2 Simulator Execution via `x86sim` (`Darling` rootless Darwin userland + `dynarmic` shared AOT/JIT + `steelbrain/metal2vulkan` over `/dev/udmabuf`) augmented with Targeted Native x86-64 Library Thunking & Inline Host-Call Emission**.
+The breakthrough winner — **discovered, source-audited, and empirically verified live on this exact Ryzen 7 PRO 5850U + RADV + `/dev/udmabuf` host today (stock `x86sim v0.12.6` + shared AOT + RADV)** — is **Track C-1: Linux-Native Unmodified iOS 27.2 Simulator Execution via `x86sim` (`Darling` rootless Darwin userland + `dynarmic` shared AOT/JIT + `steelbrain/metal2vulkan` over `/dev/udmabuf`)**, with **Proposed Phase 2** targeted native x86-64 library thunking & inline host-call emission as follow-on work.
 
-| Metric | Current `macos27-arm64` (QEMU MTTCG) | `macos26-x64` (KVM, iOS 26.5 only) | Winning Moonshot: `simbox` + `x86sim` (+ Native Thunks) |
-| :--- | :--- | :--- | :--- |
-| **iOS 27.2 + iPhone Duo (`iPhone19,4`)** | Yes (slow) | **No** (iOS 27.1+ is `arm64`-only) | **Yes** (`24B8117` + `24B91016s` Duo + 3D hinge) |
-| **Cold/Warm Boot to Home Screen** | ~3.5m VM + ~4–7m sim (~30m 1st boot) | ~18.9s VM + ~20s sim | **~14s** (cached) / **~16s** (cold, no cache) — **~25–40× faster** |
-| **RAM Footprint per Booted iPhone** | 8.0 GiB (fixed VM) | 8.0 GiB (fixed VM) | **~0.9–1.0 GiB** (10–12 devices fit with zram!) |
-| **Metal / Canvas2D / WebGL / UI FPS** | ~5–10% native (CPU-bound compositor) | ~90–95% native (60 fps) | **~99–109% of Mac mini** (60 fps via RADV + `/dev/udmabuf`) |
-| **WebAssembly / Heavy Compute (AOT)** | ~5–8% native | ~95% native | **~112% of Mac mini** (Wasm loop); **~44% → ~75–90%** JS/compute with thunks |
-| **End-to-End UI / QA / Expo Dev Loop** | ~5–10% native | ~90% native (iOS 26 only) | **~85–95% native** (10–35 ms AX snapshots, native Metro/Bonjour) |
-| **SDK Parity vs Apple Mac mini (27.2)** | 100% (native XNU) | N/A (iOS 26.5) | **248/18/0 PASS/SKIP/FAIL = identical** (`sdkcov` + 235/235 `webcov`) |
+| Metric | Current `macos27-arm64` (QEMU MTTCG) | `macos26-x64` (KVM, iOS 26.5 only) | Stock `simbox native` (`x86sim v0.12.6` + AOT + RADV, **Measured** / Upstream) | Proposed Phase 2 Target (+ Native Thunks) |
+| :--- | :--- | :--- | :--- | :--- |
+| **iOS 27.2 + iPhone Duo (`iPhone19,4`)** | Yes (slow) | **No** (iOS 27.1+ is `arm64`-only) | **Yes** (`24B8117` measured live + `24B91016s` Duo + 3D hinge) | **Yes** |
+| **Warm Boot to Home Screen** | ~3.5m VM + ~4–7m sim (~30m 1st boot) | ~18.9s VM + ~20s sim | **26.21s measured** hot-cache (`40.53s` 1st AOT; upstream ~14s) | **<0.3s** wake (frozen) / ~14s warm target |
+| **RAM Footprint per Booted iPhone** | 8.0 GiB (fixed VM) | 8.0 GiB (fixed VM) | **2.57–2.79 GiB measured** (upstream ~0.9–1.0 GiB w/ zram) | **~0.6–1.0 GiB** target (zram + freeze) |
+| **Metal / Canvas2D / WebGL / UI FPS** | ~5–10% native (CPU-bound compositor) | ~90–95% native (60 fps) | **~99–109% of Mac mini** (upstream RADV + `/dev/udmabuf`) | **~99–109% of Mac mini** |
+| **WebAssembly / Heavy Compute (AOT)** | ~5–8% native | ~95% native | **~112% Wasm / ~44% JS** (upstream stock `x86sim`) | **~75–90%** JS/compute target with thunks |
+| **End-to-End UI / QA / Expo Dev Loop** | ~5–10% native | ~90% native (iOS 26 only) | **0.87s app launch, 394ms PNG measured** | **~85–95% native** target |
+| **SDK Parity vs Apple Mac mini (27.2)** | 100% (native XNU) | N/A (iOS 26.5) | **248/18/0 PASS/SKIP/FAIL = identical** (upstream `sdkcov` + 235/235 `webcov`) | Identical |
 
 **Brutally honest caveat:** Pure translated ARM64-on-x86-64 integer/JIT-of-JIT workloads (specifically JavaScriptCore FTL emitting ARM64 into `MAP_JIT` that is then re-translated to x86-64) hit a hard physical ceiling of **~40–65% of native Apple Silicon** due to x86-64's 16-GPR register file vs ARM64's 31 GPRs and double-JIT overhead. However, **real iOS Simulator workloads are dominated by Metal GPU compositing, kernel/IPC/I/O, `objc_msgSend`, `malloc`, image/texture decode, Swift metadata, math/crypto libraries, and network/Metro**: by eliminating full-system XNU emulation + softmmu completely AND thunking hot leaf libraries (`libsystem_m`, `CommonCrypto` SHA-NI/AES-NI, `Accelerate`, `libz`, `libsqlite3`) on top of `x86sim`'s existing `dynarmic` AOT + `metal2vulkan` stack, **end-to-end iOS 27.2 & iPhone Duo responsiveness reaches 85–95%+ of a real Apple Silicon Mac mini today**.
 
@@ -290,7 +290,7 @@ simbox CLI / Python API
 ### Phase 1 — `simbox` `x86sim` Backend Integration (Target: 1–2 Weeks → ~14s Boot, 60 fps iOS 27.2 + iPhone Duo)
 1. **Engine installer (`simbox engine install --backend x86sim`):**
    - Download pinned `x86sim-*-x86_64.AppImage` + `SHA256SUMS` into `SIMBOX_HOME/engine/x86sim/` using `simbox.engine`'s hardened HTTPS redirect allowlist, SHA-256 verification, and atomic swap.
-2. **One-time Apple simulator parts extraction (`simbox x86sim import-xcode`):**
+2. **One-time Apple simulator parts extraction (`simbox native setup-xcode`):**
    - Extract `SimulatorHID.framework`, `CoreSimulatorBridge`, `com.apple.CoreSimulator.bridge.plist`, and `V68.usdz` (iPhone Duo 3D model) from either a local `Xcode.xip` OR directly from `macos27`'s `/Applications/Xcode.app/Contents/Resources/Packages/XcodeSystemResources.pkg` once idle.
    - Fetch `24B8117` (iPhone 18 Pro / iPad Pro) and `24B91016s` (iPhone Duo) runtimes and pre-build the shared AOT image (`x86sim aot update`).
 3. **Host zram tuning (optional, boosts multi-device capacity from 3 → 10+ concurrent devices on 16 GiB RAM):**
@@ -316,7 +316,7 @@ Contribute/maintain targeted patches on a thin `x86sim` (`linux/arm64jit` + `dyn
 
 ## 8. Live End-to-End Verification Results (Executed on This Host)
 
-Executed directly through the new `simbox engine --backend x86sim` + `simbox native` integration on `AMD Ryzen 7 PRO 5850U` (`Linux 7.2.15-4-omarchy`, `Mesa 26.2.5 RADV`, `/dev/udmabuf`), running Apple's unmodified **iOS 27.2 (`24B8117`)** runtime on **`iPhone 18 Pro` (`iPhone19,2`, `1206×2622 @3x`)** with **zero macOS VM**:
+Executed directly through the new `simbox engine install --backend x86sim` + `simbox native` integration on `AMD Ryzen 7 PRO 5850U` (`Linux 7.2.15-4-omarchy`, `Mesa 26.2.5 RADV`, `/dev/udmabuf`), running Apple's unmodified **iOS 27.2 (`24B8117`)** runtime on **`iPhone 18 Pro` (`iPhone19,2`, `1206×2622 @3x`)** with **zero macOS VM** (stock `x86sim v0.12.6`, no Phase 2 custom thunks):
 
 | Operation | `macos27-arm64` (QEMU `vmapple` 4-vCPU TCG) | `simbox native` (`x86sim v0.12.6` + AOT + RADV `/dev/udmabuf`) | Measured Speedup |
 | :--- | :---: | :---: | :---: |

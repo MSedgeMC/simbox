@@ -535,7 +535,11 @@ def register_turbo_parsers(subparsers: argparse._SubParsersAction[argparse.Argum
     env_p.add_argument("--language", default=None, help="Language list (e.g. en-US,fr-CA).")
     env_p.add_argument("--locale", default=None, help="Locale identifier (e.g. en_US).")
     env_p.add_argument("--timezone", default=None, help="IANA timezone or 'host'.")
-    env_p.add_argument("--location", default=None, help="GPS coordinates LAT,LON.")
+    env_p.add_argument(
+        "--location",
+        default=None,
+        help="GPS coordinates LAT,LON (use --location=LAT,LON for negative latitudes).",
+    )
     env_p.add_argument(
         "--grant",
         action="append",
@@ -670,8 +674,16 @@ def handle_host_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
     from simbox.doctor import _check_vulkan
 
     if args.host_cmd == "tune":
-        _, gpus = _check_vulkan()
-        report = _resolve_attr("audit_host_turbo")(paths, gpus=gpus, apply_userspace=args.apply)
+        from simbox.doctor import Severity
+
+        vulkan_check, gpus = _check_vulkan()
+        vulkan_probe_ok = (vulkan_check is None) or (vulkan_check.severity is not Severity.FAIL)
+        report = _resolve_attr("audit_host_turbo")(
+            paths,
+            gpus=gpus,
+            apply_userspace=args.apply,
+            vulkan_probe_ok=vulkan_probe_ok,
+        )
         if args.json:
             _print_json({**report.to_dict(), "ok": True})
         else:
@@ -746,6 +758,17 @@ def handle_turbo_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
         res = client.thaw_device(args.device)
         if args.json:
             _print_json({**res, "ok": True})
+        elif res.get("method") == "cgroup_v2":
+            if res.get("stale_record_retired"):
+                print(
+                    f"Cleared stale freeze record for {res['device']} "
+                    f"(recorded cgroup no longer exists; {res['recorded_pids']} recorded PIDs)"
+                )
+            else:
+                print(
+                    f"Unfroze cgroup for native device {res['device']} in "
+                    f"{res['wake_ms']:.1f} ms ({res['recorded_pids']} recorded PIDs)"
+                )
         else:
             print(
                 f"Woke native device {res['device']} via {res['method']} in "
@@ -817,12 +840,20 @@ def handle_turbo_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
             as_json=as_json,
         )
         if args.json:
-            if isinstance(snap, dict):
-                _print_json({**snap, "ok": True})
+            payload = (
+                {**snap, "ok": True}
+                if isinstance(snap, dict)
+                else {"ok": True, "device": args.device, "snapshot": snap}
+            )
+            if args.compact:
+                print(json.dumps(payload, separators=(",", ":"), sort_keys=True, allow_nan=False))
             else:
-                _print_json({"ok": True, "device": args.device, "snapshot": snap})
+                _print_json(payload)
         elif isinstance(snap, dict):
-            _print_json(snap)
+            if args.compact:
+                print(json.dumps(snap, separators=(",", ":"), sort_keys=True, allow_nan=False))
+            else:
+                _print_json(snap)
         else:
             _print_output(snap)
         return 0
@@ -1067,6 +1098,8 @@ def handle_turbo_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
                 print(f"Skipped reinstall on {args.device}: app bundle Mach-O slices unchanged.")
             else:
                 _print_output(res.get("output") or f"Installed {args.app_path} on {args.device}")
+                if res.get("cache_warning"):
+                    print(f"warning: {res['cache_warning']}")
             return 0
         if sub == "clear":
             removed = clear_app_bundle_cache(paths, device=args.device)

@@ -1782,6 +1782,7 @@ def _check_native_ios(
     gpus: tuple[dict[str, str], ...],
     *,
     udmabuf_ok: bool,
+    probe_live: bool = False,
 ) -> CheckResult:
     """Inspect Linux-native x86sim iOS 27.2 Simulator backend readiness across Intel/AMD/NVIDIA."""
     from simbox.x86sim import (
@@ -1841,9 +1842,19 @@ def _check_native_ios(
             summary="x86sim not installed (optional VM-free Linux-native iOS 27.2 backend)",
             detail=f"Detected GPU transport: {transport_note}.",
             fix_hint=(
-                "Run 'simbox engine install --backend x86sim' for fast (~14s boot, ~1 GiB RAM) "
+                "Run 'simbox engine install --backend x86sim' for fast Linux-native "
                 "iOS 27.2 Simulator execution."
             ),
+        )
+
+    if not probe_live:
+        ver_label = f" {status.version}" if status.version else ""
+        return CheckResult(
+            name="native_ios",
+            severity=Severity.OK,
+            summary=f"x86sim{ver_label} installed ({status.binary_path})",
+            detail=f"Detected GPU transport: {transport_note}. Passive check (no AppImage launch).",
+            fix_hint="Run 'simbox native status' to run active Darling/runtime readiness checks.",
         )
 
     try:
@@ -1863,6 +1874,26 @@ def _check_native_ios(
 
     gpu_part = readiness.gpu_summary or transport_note
     if readiness.ready:
+        if not readiness.can_boot_now:
+            blocker = (
+                "; ".join(readiness.boot_blockers)
+                if readiness.boot_blockers
+                else "host limits currently block boot"
+            )
+            return CheckResult(
+                name="native_ios",
+                severity=Severity.WARN,
+                summary=(
+                    f"x86sim prerequisites ready ({readiness.darling_mode}), "
+                    f"boot blocked: {blocker}"
+                ),
+                detail=(
+                    f"Binary: {status.binary_path} | GPU: {gpu_part} | Transport: {transport_note}"
+                ),
+                fix_hint=(
+                    "Free memory or adjust host limits, then re-check with 'simbox native status'."
+                ),
+            )
         return CheckResult(
             name="native_ios",
             severity=Severity.OK,
@@ -1958,6 +1989,7 @@ def run_doctor(paths: SimboxPaths, profile_name: str | None = None) -> DoctorRep
         paths,
         gpus,
         udmabuf_ok=(udmabuf_check.severity is Severity.OK),
+        probe_live=False,
     )
 
     host_info = HostInfo(

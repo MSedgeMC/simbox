@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 import hashlib
 import json
@@ -8,6 +9,7 @@ import logging
 import math
 import os
 import platform
+import plistlib
 import re
 import secrets
 import shlex
@@ -16,6 +18,7 @@ import stat
 import struct
 import time
 import uuid
+import xml.parsers.expat
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -192,6 +195,26 @@ def _validate_filter_text(value: str, label: str) -> str:
     return value
 
 
+def _validate_value_text(value: str, label: str) -> str:
+    """Validate an exact-match UI value string (allows empty string to match cleared fields)."""
+    if not isinstance(value, str) or len(value) > 1024 or _has_control_chars(value):
+        raise IphoneBridgeError(f"Invalid {label}: {value!r}")
+    return value
+
+
+def _validate_xcode_target_name(value: str, label: str = "target") -> str:
+    """Validate a nonblank Xcode target name (allows spaces, forbids flags & control chars)."""
+    if (
+        not isinstance(value, str)
+        or not value.strip()
+        or len(value) > 256
+        or _has_control_chars(value)
+        or value.lstrip().startswith("-")
+    ):
+        raise IphoneBridgeError(f"Invalid {label}: {value!r}")
+    return value
+
+
 def _validate_non_flag_text(value: str, label: str) -> str:
     clean = _validate_filter_text(value, label)
     if clean.lstrip().startswith("-"):
@@ -355,15 +378,21 @@ class FrozenDeviceRecord:
     frozen_at: str
     cgroup_freeze_file: str | None = None
     pids: tuple[tuple[int, int], ...] = ()  # (pid, starttime_ticks)
+    cgroup_dev: int | None = None
+    cgroup_ino: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "device": self.device,
             "method": self.method,
             "frozen_at": self.frozen_at,
             "cgroup_freeze_file": self.cgroup_freeze_file,
             "pids": [{"pid": p, "starttime": st} for p, st in self.pids],
         }
+        if self.cgroup_dev is not None and self.cgroup_ino is not None:
+            payload["cgroup_dev"] = self.cgroup_dev
+            payload["cgroup_ino"] = self.cgroup_ino
+        return payload
 
     @classmethod
     def from_dict(cls, doc: Mapping[str, Any]) -> FrozenDeviceRecord | None:
@@ -373,6 +402,7 @@ class FrozenDeviceRecord:
         if (
             not isinstance(device, str)
             or not _SAFE_NAME_RE.match(device)
+            or not isinstance(method, str)
             or method not in {"cgroup_v2", "sigstop"}
             or not isinstance(frozen_at, str)
         ):
@@ -387,6 +417,20 @@ class FrozenDeviceRecord:
             and not _has_control_chars(raw_cg)
         ):
             cg_file = raw_cg
+        raw_dev = doc.get("cgroup_dev")
+        raw_ino = doc.get("cgroup_ino")
+        cg_dev: int | None = None
+        cg_ino: int | None = None
+        if (
+            isinstance(raw_dev, int)
+            and not isinstance(raw_dev, bool)
+            and raw_dev >= 0
+            and isinstance(raw_ino, int)
+            and not isinstance(raw_ino, bool)
+            and raw_ino >= 0
+        ):
+            cg_dev = raw_dev
+            cg_ino = raw_ino
         parsed_pids: list[tuple[int, int]] = []
         raw_pids = doc.get("pids")
         if isinstance(raw_pids, list):
@@ -410,7 +454,57 @@ class FrozenDeviceRecord:
             frozen_at=frozen_at,
             cgroup_freeze_file=cg_file,
             pids=tuple(parsed_pids),
+            cgroup_dev=cg_dev,
+            cgroup_ino=cg_ino,
         )
+
+
+def _read_pidfd_pid(pidfd: int, *, proc_root: Path | None = None) -> int | None:
+    """Read the numeric PID bound to an open pidfd via procfs fdinfo, or None if reaped/absent."""
+    root = proc_root if proc_root is not None else _PROC_ROOT
+    fdinfo_path = root / "self" / "fdinfo" / str(pidfd)
+    text = _read_bounded_sysfs_text(fdinfo_path, max_bytes=4096)
+    if text is None:
+        return None
+    for line in text.splitlines():
+        if line.startswith("Pid:"):
+            tok = line.partition(":")[2].strip()
+            return _parse_bounded_ascii_int(tok, min_val=1, max_val=_MAX_LINUX_PID)
+    return None
+
+
+def _open_verified_pidfd(
+    pid: int,
+    expected_uid: int,
+    expected_starttime: int,
+    *,
+    proc_root: Path | None = None,
+) -> int | None:
+    """Open a pidfd and verify UID + start-time against that handle (PID-reuse safe)."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or not (1 < pid <= _MAX_LINUX_PID):
+        return None
+    pidfd = -1
+    try:
+        try:
+            pidfd = os.pidfd_open(pid, 0)
+        except ProcessLookupError:
+            return None
+        cur = _read_proc_uid_and_starttime(pid, proc_root=proc_root)
+        if cur is None or cur[0] != expected_uid or cur[1] != expected_starttime:
+            return None
+        # Verify the open pidfd is still attached to the same live PID (not reaped/reused).
+        # On real Linux (proc_root is None), require a matching /proc/self/fdinfo/<pidfd>.
+        # In synthetic proc_root unit tests, enforce it whenever self/fdinfo/<pidfd> exists.
+        if proc_root is None or (proc_root / "self" / "fdinfo" / str(pidfd)).exists():
+            bound_pid = _read_pidfd_pid(pidfd, proc_root=proc_root)
+            if bound_pid != pid:
+                return None
+        out_fd, pidfd = pidfd, -1
+        return out_fd
+    finally:
+        if pidfd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(pidfd)
 
 
 def _read_proc_uid_and_starttime(
@@ -600,19 +694,35 @@ def _cgroup_leaf_matches_device(leaf_name: str, device_name: str) -> bool:
     return False
 
 
-def _open_dedicated_cgroup_freeze_fd(
+class _CgroupGoneError(IphoneBridgeError):
+    """Internal signal that a previously recorded cgroup v2 directory no longer exists."""
+
+
+class _CgroupFreezeUncertainError(IphoneBridgeError):
+    """Internal signal that freeze write happened but waiting and undo both failed."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        cgroup_dev: int,
+        cgroup_ino: int,
+    ) -> None:
+        super().__init__(message)
+        self.cgroup_dev = cgroup_dev
+        self.cgroup_ino = cgroup_ino
+
+
+def _open_dedicated_cgroup_handles(
     freeze_file: Path,
     device_name: str,
     *,
     cgroup_root: Path | None = None,
     open_mode: int = os.O_WRONLY,
     allowed_pids: frozenset[int] | None = None,
-) -> int:
-    """Validate and open a dedicated device cgroup.freeze file via zero-symlink traversal.
-
-    Refuses any symlink along the path, any non-device leaf directory, non-regular files,
-    or (when ``allowed_pids`` is provided) any cgroup containing self/parent/unrelated PIDs.
-    """
+    expected_identity: tuple[int, int] | None = None,
+) -> tuple[int, int, int, int]:
+    """Validate and open ``(freeze_fd, cg_dir_fd, st_dev, st_ino)`` via zero-symlink traversal."""
     raw = str(freeze_file)
     if not raw.startswith("/") or ".." in freeze_file.parts or _has_control_chars(raw):
         raise IphoneBridgeError(f"Refusing invalid cgroup.freeze path: {freeze_file}")
@@ -662,6 +772,16 @@ def _open_dedicated_cgroup_freeze_fd(
             next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
             prev_fd, cur_fd, next_fd = cur_fd, next_fd, -1
             os.close(prev_fd)
+
+        cg_dir_st = os.fstat(cur_fd)
+        if (
+            expected_identity is not None
+            and (cg_dir_st.st_dev, cg_dir_st.st_ino) != expected_identity
+        ):
+            raise _CgroupGoneError(
+                f"Recorded cgroup {freeze_file.parent} identity changed "
+                f"(expected {expected_identity}, found {(cg_dir_st.st_dev, cg_dir_st.st_ino)})"
+            )
 
         if allowed_pids is not None:
             # Refuse cgroups with descendant sub-cgroups (cgroup.freeze is recursive in v2).
@@ -733,11 +853,16 @@ def _open_dedicated_cgroup_freeze_fd(
         st = os.fstat(file_fd)
         if not stat.S_ISREG(st.st_mode):
             raise IphoneBridgeError(f"cgroup.freeze is not a regular file: {freeze_file}")
-        out_fd, file_fd = file_fd, -1
-        return out_fd
+        out_file_fd, file_fd = file_fd, -1
+        out_dir_fd, cur_fd = cur_fd, -1
+        return out_file_fd, out_dir_fd, cg_dir_st.st_dev, cg_dir_st.st_ino
     except IphoneBridgeError:
         raise
+    except FileNotFoundError as exc:
+        raise _CgroupGoneError(f"cgroup.freeze no longer exists: {freeze_file}") from exc
     except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            raise _CgroupGoneError(f"cgroup.freeze no longer exists: {freeze_file}") from exc
         raise IphoneBridgeError(
             f"Failed to open dedicated cgroup.freeze {freeze_file}: {exc}"
         ) from exc
@@ -746,6 +871,70 @@ def _open_dedicated_cgroup_freeze_fd(
             if fd_to_close >= 0:
                 with contextlib.suppress(OSError):
                     os.close(fd_to_close)
+
+
+def _open_dedicated_cgroup_freeze_fd(
+    freeze_file: Path,
+    device_name: str,
+    *,
+    cgroup_root: Path | None = None,
+    open_mode: int = os.O_WRONLY,
+    allowed_pids: frozenset[int] | None = None,
+) -> int:
+    """Validate and open a dedicated device cgroup.freeze file via zero-symlink traversal."""
+    freeze_fd, dir_fd, _dev, _ino = _open_dedicated_cgroup_handles(
+        freeze_file,
+        device_name,
+        cgroup_root=cgroup_root,
+        open_mode=open_mode,
+        allowed_pids=allowed_pids,
+    )
+    with contextlib.suppress(OSError):
+        os.close(dir_fd)
+    return freeze_fd
+
+
+def _read_cgroup_events_frozen(cg_dir_fd: int) -> bool | None:
+    """Read ``frozen`` state from ``cgroup.events`` anchored to ``cg_dir_fd``."""
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = -1
+    try:
+        fd = os.open("cgroup.events", flags, dir_fd=cg_dir_fd)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        raw = os.read(fd, 4096).decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+    for line in raw.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0] == "frozen":
+            if parts[1] == "1":
+                return True
+            if parts[1] == "0":
+                return False
+    return None
+
+
+def _wait_cgroup_frozen(cg_dir_fd: int, *, timeout: float = 5.0) -> bool:
+    """Wait until ``cgroup.events`` reports ``frozen 1`` within ``timeout`` seconds."""
+    deadline = time.monotonic() + max(0.05, timeout)
+    while True:
+        state = _read_cgroup_events_frozen(cg_dir_fd)
+        if state is True:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.02)
 
 
 def _find_dedicated_cgroup_freeze_file(
@@ -800,23 +989,56 @@ def _write_cgroup_freeze_value(
     device_name: str,
     cgroup_root: Path | None = None,
     allowed_pids: frozenset[int] | None = None,
-) -> None:
+    wait_frozen_timeout: float | None = None,
+    expected_identity: tuple[int, int] | None = None,
+) -> tuple[int, int]:
     if value not in {"0", "1"}:
         raise HostCheckError(f"Invalid cgroup.freeze value: {value!r}")
-    fd = _open_dedicated_cgroup_freeze_fd(
+    fd, cg_dir_fd, cg_dev, cg_ino = _open_dedicated_cgroup_handles(
         freeze_file,
         device_name,
         cgroup_root=cgroup_root,
         open_mode=os.O_WRONLY,
         allowed_pids=allowed_pids,
+        expected_identity=expected_identity,
     )
     try:
-        os.write(fd, f"{value}\n".encode("ascii"))
-    except OSError as exc:
-        raise IphoneBridgeError(f"Failed to write {value!r} to {freeze_file}: {exc}") from exc
+        try:
+            os.write(fd, f"{value}\n".encode("ascii"))
+        except OSError as exc:
+            raise IphoneBridgeError(f"Failed to write {value!r} to {freeze_file}: {exc}") from exc
+
+        if (
+            value == "1"
+            and wait_frozen_timeout is not None
+            and not _wait_cgroup_frozen(cg_dir_fd, timeout=wait_frozen_timeout)
+        ):
+            undo_ok = False
+            with contextlib.suppress(OSError):
+                os.lseek(fd, 0, os.SEEK_SET)
+            try:
+                os.write(fd, b"0\n")
+                undo_ok = True
+            except OSError:
+                undo_ok = False
+            if undo_ok:
+                raise IphoneBridgeError(
+                    f"Timed out waiting for cgroup {freeze_file.parent} to reach frozen=1 "
+                    f"within {wait_frozen_timeout:.1f}s; freeze request was reverted"
+                )
+            raise _CgroupFreezeUncertainError(
+                f"Timed out waiting for cgroup {freeze_file.parent} to reach frozen=1 "
+                "and failed to revert cgroup.freeze to 0; freeze state was recorded so "
+                f"you can recover with 'simbox turbo thaw {device_name}'",
+                cgroup_dev=cg_dev,
+                cgroup_ino=cg_ino,
+            )
+        return cg_dev, cg_ino
     finally:
         with contextlib.suppress(OSError):
             os.close(fd)
+        with contextlib.suppress(OSError):
+            os.close(cg_dir_fd)
 
 
 # ---------------------------------------------------------------------------
@@ -844,6 +1066,10 @@ class MachOBinarySlice:
         }
 
 
+class _BundleScanLimitError(IphoneBridgeError):
+    """Internal marker indicating an app bundle exceeded AOT cache inspection scan limits."""
+
+
 @dataclass(frozen=True)
 class AppBundleFingerprint:
     """Deterministic fingerprint of an `.app` bundle's Mach-O slices and resources."""
@@ -856,11 +1082,13 @@ class AppBundleFingerprint:
     resources_sha256: str = ""
     total_resource_bytes: int = 0
     resource_file_count: int = 0
+    bundle_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "app_path": self.app_path,
             "bundle_name": self.bundle_name,
+            "bundle_id": self.bundle_id,
             "bundle_sha256": self.bundle_sha256,
             "resources_sha256": self.resources_sha256,
             "total_macho_bytes": self.total_macho_bytes,
@@ -958,6 +1186,65 @@ def _parse_single_macho_uuids(buf: bytes, offset: int) -> tuple[bool, list[str]]
     return True, uuids
 
 
+def _parse_macho_uuids_fd(fd: int, file_size: int) -> tuple[bool, tuple[str, ...]]:
+    """Parse Mach-O / Fat Mach-O LC_UUID commands from an open regular-file fd."""
+    if file_size < 28:
+        return False, ()
+    try:
+        hdr = _pread_exact(fd, min(file_size, _MAX_MACHO_HEADER_BYTES), 0)
+    except OSError:
+        return False, ()
+    if len(hdr) < 28:
+        return False, ()
+    (magic_be,) = struct.unpack_from(">I", hdr, 0)
+    if magic_be in {_MH_MAGIC, _MH_CIGAM, _MH_MAGIC_64, _MH_CIGAM_64}:
+        ok, found_uuids = _parse_single_macho_uuids(hdr, 0)
+        return ok, tuple(dict.fromkeys(found_uuids))
+
+    if magic_be in {_FAT_MAGIC, _FAT_CIGAM, _FAT_MAGIC_64, _FAT_CIGAM_64}:
+        is_fat64 = magic_be in {_FAT_MAGIC_64, _FAT_CIGAM_64}
+        endian = ">" if magic_be in {_FAT_MAGIC, _FAT_MAGIC_64} else "<"
+        nfat = struct.unpack_from(f"{endian}I", hdr, 4)[0]
+        if nfat == 0 or nfat > _MAX_FAT_SLICES:
+            return False, ()
+        arch_entry_size = 32 if is_fat64 else 20
+        fat_header_end = 8 + nfat * arch_entry_size
+        if fat_header_end > len(hdr):
+            return False, ()
+        uuids: list[str] = []
+        any_valid_slice = False
+        for idx in range(nfat):
+            ent_off = 8 + idx * arch_entry_size
+            if is_fat64:
+                slice_off, slice_size = struct.unpack_from(f"{endian}QQ", hdr, ent_off + 8)
+            else:
+                slice_off, slice_size = struct.unpack_from(f"{endian}II", hdr, ent_off + 8)
+            if (
+                slice_off < fat_header_end
+                or slice_size < 28
+                or slice_off > file_size
+                or slice_size > file_size - slice_off
+            ):
+                continue
+            want = min(slice_size, _MAX_MACHO_HEADER_BYTES)
+            if slice_off + want <= len(hdr):
+                # Limit in-memory parser strictly to the declared slice bytes.
+                ok, slice_uuids = _parse_single_macho_uuids(hdr[slice_off : slice_off + want], 0)
+            else:
+                try:
+                    slice_buf = _pread_exact(fd, want, slice_off)
+                except OSError:
+                    continue
+                ok, slice_uuids = _parse_single_macho_uuids(slice_buf, 0)
+            if ok:
+                any_valid_slice = True
+                uuids.extend(slice_uuids)
+        if not any_valid_slice:
+            return False, ()
+        return True, tuple(dict.fromkeys(uuids))
+    return False, ()
+
+
 def parse_macho_uuids(file_path: Path) -> tuple[bool, tuple[str, ...]]:
     """Inspect a regular file safely and return ``(is_macho, uuids)`` using stdlib struct."""
     open_flags = (
@@ -970,60 +1257,76 @@ def parse_macho_uuids(file_path: Path) -> tuple[bool, tuple[str, ...]]:
     try:
         fd = os.open(file_path, open_flags)
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_size < 28:
+        if not stat.S_ISREG(st.st_mode):
             return False, ()
-        hdr = _pread_exact(fd, min(st.st_size, _MAX_MACHO_HEADER_BYTES), 0)
-        if len(hdr) < 28:
-            return False, ()
-        (magic_be,) = struct.unpack_from(">I", hdr, 0)
-        if magic_be in {_MH_MAGIC, _MH_CIGAM, _MH_MAGIC_64, _MH_CIGAM_64}:
-            ok, found_uuids = _parse_single_macho_uuids(hdr, 0)
-            return ok, tuple(dict.fromkeys(found_uuids))
-
-        if magic_be in {_FAT_MAGIC, _FAT_CIGAM, _FAT_MAGIC_64, _FAT_CIGAM_64}:
-            is_fat64 = magic_be in {_FAT_MAGIC_64, _FAT_CIGAM_64}
-            endian = ">" if magic_be in {_FAT_MAGIC, _FAT_MAGIC_64} else "<"
-            nfat = struct.unpack_from(f"{endian}I", hdr, 4)[0]
-            if nfat == 0 or nfat > _MAX_FAT_SLICES:
-                return False, ()
-            arch_entry_size = 32 if is_fat64 else 20
-            fat_header_end = 8 + nfat * arch_entry_size
-            if fat_header_end > len(hdr):
-                return False, ()
-            uuids: list[str] = []
-            any_valid_slice = False
-            for idx in range(nfat):
-                ent_off = 8 + idx * arch_entry_size
-                if is_fat64:
-                    slice_off, slice_size = struct.unpack_from(f"{endian}QQ", hdr, ent_off + 8)
-                else:
-                    slice_off, slice_size = struct.unpack_from(f"{endian}II", hdr, ent_off + 8)
-                if (
-                    slice_off < fat_header_end
-                    or slice_size < 28
-                    or slice_off > st.st_size
-                    or slice_size > st.st_size - slice_off
-                ):
-                    continue
-                want = min(slice_size, _MAX_MACHO_HEADER_BYTES)
-                if slice_off + want <= len(hdr):
-                    ok, slice_uuids = _parse_single_macho_uuids(hdr, slice_off)
-                else:
-                    slice_buf = _pread_exact(fd, want, slice_off)
-                    ok, slice_uuids = _parse_single_macho_uuids(slice_buf, 0)
-                if ok:
-                    any_valid_slice = True
-                    uuids.extend(slice_uuids)
-            if not any_valid_slice:
-                return False, ()
-            return True, tuple(dict.fromkeys(uuids))
-        return False, ()
+        return _parse_macho_uuids_fd(fd, st.st_size)
     except OSError:
         return False, ()
     finally:
         if fd >= 0:
             with contextlib.suppress(OSError):
                 os.close(fd)
+
+
+def _hash_fd_bounded(fd: int, display_name: str, *, max_bytes: int) -> tuple[int, str]:
+    """Hash an already-opened regular-file fd from offset 0 with a strict byte cap."""
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise IphoneBridgeError(f"Expected regular file inside app bundle: {display_name}")
+        if st.st_size > max_bytes:
+            raise _BundleScanLimitError(
+                f"App bundle file {display_name} exceeds scan cap ({max_bytes} bytes)"
+            )
+        hasher = hashlib.sha256()
+        total = 0
+        pos = 0
+        while True:
+            chunk = os.pread(fd, 256 * 1024, pos)
+            if not chunk:
+                break
+            pos += len(chunk)
+            total += len(chunk)
+            if total > max_bytes:
+                raise _BundleScanLimitError(
+                    f"App bundle file {display_name} grew past scan cap ({max_bytes} bytes)"
+                )
+            hasher.update(chunk)
+        return total, hasher.hexdigest()
+    except IphoneBridgeError:
+        raise
+    except OSError as exc:
+        raise IphoneBridgeError(f"Failed to hash {display_name}: {exc}") from exc
+
+
+def _extract_bundle_id_from_plist_fd(fd: int, file_size: int) -> str | None:
+    """Safely extract CFBundleIdentifier from an open Info.plist fd."""
+    max_plist_bytes = 1024 * 1024
+    if file_size <= 0 or file_size > max_plist_bytes:
+        return None
+    try:
+        raw = _pread_exact(fd, file_size, 0)
+        doc = plistlib.loads(raw)
+    except (
+        OSError,
+        plistlib.InvalidFileException,
+        ValueError,
+        TypeError,
+        AttributeError,
+        IndexError,
+        LookupError,
+        xml.parsers.expat.ExpatError,
+    ):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    raw_id = doc.get("CFBundleIdentifier")
+    if not isinstance(raw_id, str):
+        return None
+    try:
+        return _validate_bundle_id(raw_id.strip())
+    except SimboxError:
+        return None
 
 
 def _hash_regular_file_bounded(file_path: Path, *, max_bytes: int) -> tuple[int, str]:
@@ -1036,26 +1339,9 @@ def _hash_regular_file_bounded(file_path: Path, *, max_bytes: int) -> tuple[int,
     fd = -1
     try:
         fd = os.open(file_path, open_flags)
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise IphoneBridgeError(f"Expected regular file inside app bundle: {file_path}")
-        if st.st_size > max_bytes:
-            raise IphoneBridgeError(
-                f"App bundle binary {file_path.name} exceeds scan cap ({max_bytes} bytes)"
-            )
-        hasher = hashlib.sha256()
-        total = 0
-        while True:
-            chunk = os.read(fd, 256 * 1024)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > max_bytes:
-                raise IphoneBridgeError(
-                    f"App bundle binary {file_path.name} grew past scan cap ({max_bytes} bytes)"
-                )
-            hasher.update(chunk)
-        return total, hasher.hexdigest()
+        return _hash_fd_bounded(fd, file_path.name, max_bytes=max_bytes)
+    except IphoneBridgeError:
+        raise
     except OSError as exc:
         raise IphoneBridgeError(f"Failed to hash {file_path}: {exc}") from exc
     finally:
@@ -1078,50 +1364,103 @@ def _classify_macho_slice(rel_path: str) -> str:
 
 
 def inspect_app_bundle(app_path: Path | str) -> AppBundleFingerprint:
-    """Fingerprint every Mach-O slice and regular resource inside an unpacked `.app` bundle."""
+    """Fingerprint every Mach-O slice and regular resource inside an unpacked `.app` bundle.
+
+    Uses ``dir_fd``-anchored ``O_DIRECTORY | O_NOFOLLOW`` traversal and inspects each file
+    through a single verified file descriptor (zero TOCTOU between UUID parsing and hashing).
+    """
     validated = _validate_path(app_path, "app bundle")
     try:
         resolved = validated.resolve(strict=True)
     except (OSError, RuntimeError) as exc:
         raise IphoneBridgeError(f"App bundle not found: {validated}") from exc
-    if not resolved.is_dir():
+
+    dir_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    root_dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+    file_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+
+    try:
+        root_fd = os.open(resolved, root_dir_flags)
+    except NotADirectoryError as exc:
         raise IphoneBridgeError(
             f"Incremental AOT fingerprinting requires an unpacked .app directory: {resolved}"
-        )
-
-    def _on_walk_error(err: OSError) -> None:
-        raise IphoneBridgeError(f"Failed to scan app bundle directory: {err}") from err
+        ) from exc
+    except OSError as exc:
+        raise IphoneBridgeError(f"Failed to open app bundle directory {resolved}: {exc}") from exc
 
     slices: list[MachOBinarySlice] = []
     resource_records: list[tuple[str, str]] = []
+    bundle_id: str | None = None
     files_seen = 0
     total_macho_bytes = 0
     total_resource_bytes = 0
     total_scanned_bytes = 0
-    for root, dirs, files in os.walk(resolved, followlinks=False, onerror=_on_walk_error):
-        dirs.sort()
-        files.sort()
-        root_path = Path(root)
-        # Skip symlinked directories so bundle inspection never escapes resolved root.
-        dirs[:] = [d for d in dirs if not (root_path / d).is_symlink()]
-        for fname in files:
+
+    def _walk_dir_fd(cur_fd: int, rel_prefix: str) -> None:
+        nonlocal bundle_id, files_seen, total_macho_bytes, total_resource_bytes, total_scanned_bytes
+        try:
+            names = sorted(os.listdir(cur_fd))
+        except OSError as exc:
+            raise IphoneBridgeError(f"Failed to scan app bundle directory: {exc}") from exc
+        sub_dirs: list[str] = []
+        reg_files: list[str] = []
+        for name in names:
+            try:
+                st = os.lstat(name, dir_fd=cur_fd)
+            except OSError as exc:
+                raise IphoneBridgeError(f"Failed to stat {name!r} in app bundle: {exc}") from exc
+            if stat.S_ISLNK(st.st_mode):
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                sub_dirs.append(name)
+            elif stat.S_ISREG(st.st_mode):
+                reg_files.append(name)
+
+        for fname in reg_files:
             files_seen += 1
             if files_seen > _MAX_BUNDLE_WALK_FILES:
-                raise IphoneBridgeError(
+                raise _BundleScanLimitError(
                     f"App bundle {resolved.name} exceeded {_MAX_BUNDLE_WALK_FILES} file entries"
                 )
-            fpath = root_path / fname
-            if fpath.is_symlink():
-                continue
             remaining = _MAX_BUNDLE_HASH_BYTES - total_scanned_bytes
             if remaining <= 0:
-                raise IphoneBridgeError(
+                raise _BundleScanLimitError(
                     f"App bundle {resolved.name} exceeded {_MAX_BUNDLE_HASH_BYTES} byte scan cap"
                 )
-            is_macho, uuids = parse_macho_uuids(fpath)
-            size_bytes, digest = _hash_regular_file_bounded(fpath, max_bytes=remaining)
+            rel_path = f"{rel_prefix}/{fname}" if rel_prefix else fname
+            ffd = -1
+            try:
+                try:
+                    ffd = os.open(fname, file_flags, dir_fd=cur_fd)
+                except OSError as exc:
+                    if exc.errno == errno.ELOOP:
+                        continue
+                    raise IphoneBridgeError(
+                        f"Failed to open {rel_path} inside app bundle: {exc}"
+                    ) from exc
+                fst = os.fstat(ffd)
+                if not stat.S_ISREG(fst.st_mode):
+                    continue
+                if rel_path == "Info.plist" and bundle_id is None:
+                    bundle_id = _extract_bundle_id_from_plist_fd(ffd, fst.st_size)
+                is_macho, uuids = _parse_macho_uuids_fd(ffd, fst.st_size)
+                size_bytes, digest = _hash_fd_bounded(ffd, rel_path, max_bytes=remaining)
+            finally:
+                if ffd >= 0:
+                    with contextlib.suppress(OSError):
+                        os.close(ffd)
+
             total_scanned_bytes += size_bytes
-            rel_path = fpath.relative_to(resolved).as_posix()
             if is_macho:
                 total_macho_bytes += size_bytes
                 slices.append(
@@ -1136,6 +1475,30 @@ def inspect_app_bundle(app_path: Path | str) -> AppBundleFingerprint:
             else:
                 total_resource_bytes += size_bytes
                 resource_records.append((rel_path, digest))
+
+        for dname in sub_dirs:
+            sub_fd = -1
+            try:
+                try:
+                    sub_fd = os.open(dname, dir_flags, dir_fd=cur_fd)
+                except OSError as exc:
+                    if exc.errno in {errno.ELOOP, errno.ENOTDIR}:
+                        continue
+                    raise IphoneBridgeError(
+                        f"Failed to descend into {dname!r} inside app bundle: {exc}"
+                    ) from exc
+                next_prefix = f"{rel_prefix}/{dname}" if rel_prefix else dname
+                _walk_dir_fd(sub_fd, next_prefix)
+            finally:
+                if sub_fd >= 0:
+                    with contextlib.suppress(OSError):
+                        os.close(sub_fd)
+
+    try:
+        _walk_dir_fd(root_fd, "")
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(root_fd)
 
     slices.sort(key=lambda item: item.rel_path)
     resource_records.sort(key=lambda item: item[0])
@@ -1164,6 +1527,7 @@ def inspect_app_bundle(app_path: Path | str) -> AppBundleFingerprint:
         resources_sha256=resources_sha256,
         total_resource_bytes=total_resource_bytes,
         resource_file_count=len(resource_records),
+        bundle_id=bundle_id,
     )
 
 
@@ -1247,46 +1611,92 @@ def diff_app_bundle_cache(
     )
 
 
+def _serialized_index_size(entries: Mapping[str, Any]) -> int:
+    payload = json.dumps(
+        {"schema": 1, "entries": entries}, indent=2, sort_keys=True, allow_nan=False
+    )
+    return len(payload.encode("utf-8")) + 1
+
+
 def record_app_bundle_cache(
     paths: SimboxPaths,
     device: str,
     fingerprint: AppBundleFingerprint,
 ) -> None:
-    """Persist an installed `.app` bundle fingerprint with true LRU eviction."""
+    """Persist an installed `.app` bundle fingerprint with LRU count & serialized byte-size caps."""
     clean_dev = _validate_device_name(device)
     cache_key = f"{clean_dev}:{fingerprint.bundle_name}"
     index_path = paths.app_aot_cache_dir / "index.json"
     now_iso = datetime.now(UTC).isoformat()
+    new_entry: dict[str, Any] = {
+        "device": clean_dev,
+        "bundle_name": fingerprint.bundle_name,
+        "bundle_id": fingerprint.bundle_id,
+        "bundle_sha256": fingerprint.bundle_sha256,
+        "resources_sha256": fingerprint.resources_sha256,
+        "total_macho_bytes": fingerprint.total_macho_bytes,
+        "installed_at": now_iso,
+        "last_used_at": now_iso,
+        "slices": {sl.rel_path: sl.sha256 for sl in fingerprint.slices},
+    }
     with _dir_advisory_lock(paths.app_aot_cache_dir, ".cache.lock"):
         index = _read_bounded_json_file(index_path, max_bytes=_MAX_AOT_CACHE_INDEX_BYTES)
-        entries = index.get("entries")
-        if not isinstance(entries, dict):
-            entries = {}
-        entries[cache_key] = {
-            "device": clean_dev,
-            "bundle_name": fingerprint.bundle_name,
-            "bundle_sha256": fingerprint.bundle_sha256,
-            "resources_sha256": fingerprint.resources_sha256,
-            "total_macho_bytes": fingerprint.total_macho_bytes,
-            "installed_at": now_iso,
-            "last_used_at": now_iso,
-            "slices": {sl.rel_path: sl.sha256 for sl in fingerprint.slices},
-        }
-        if len(entries) > _MAX_AOT_CACHE_ENTRIES:
-            ordered = sorted(
-                entries.items(),
-                key=lambda kv: str(
-                    (kv[1].get("last_used_at") or kv[1].get("installed_at") or "")
-                    if isinstance(kv[1], dict)
-                    else ""
-                ),
-                reverse=True,
+        raw_entries = index.get("entries")
+        existing_entries: dict[str, Any] = (
+            dict(raw_entries) if isinstance(raw_entries, dict) else {}
+        )
+
+        def _entry_lru_key(kv: tuple[str, Any]) -> str:
+            val = kv[1]
+            if not isinstance(val, dict):
+                return ""
+            return str(val.get("last_used_at") or val.get("installed_at") or "")
+
+        # If the single new entry alone exceeds the index reader cap, omit it without
+        # discarding existing valid entries (while still removing any stale entry for cache_key).
+        if _serialized_index_size({cache_key: new_entry}) > _MAX_AOT_CACHE_INDEX_BYTES:
+            entries = {k: v for k, v in existing_entries.items() if k != cache_key}
+        else:
+            entries = dict(existing_entries)
+            entries[cache_key] = new_entry
+            if len(entries) > _MAX_AOT_CACHE_ENTRIES:
+                ordered = sorted(entries.items(), key=_entry_lru_key, reverse=True)
+                entries = dict(ordered[:_MAX_AOT_CACHE_ENTRIES])
+
+        # Enforce the serialized byte limit by evicting least-recently-used entries.
+        if _serialized_index_size(entries) > _MAX_AOT_CACHE_INDEX_BYTES:
+            evict_order = sorted(
+                (kv for kv in entries.items() if kv[0] != cache_key),
+                key=_entry_lru_key,
             )
-            entries = dict(ordered[:_MAX_AOT_CACHE_ENTRIES])
+            for old_key, _ in evict_order:
+                entries.pop(old_key, None)
+                if _serialized_index_size(entries) <= _MAX_AOT_CACHE_INDEX_BYTES:
+                    break
+            if _serialized_index_size(entries) > _MAX_AOT_CACHE_INDEX_BYTES:
+                entries.pop(cache_key, None)
+
         try:
             atomic_write_json(index_path, {"schema": 1, "entries": entries})
         except OSError as exc:
             raise HostCheckError(f"Failed to save app AOT cache index: {exc}") from exc
+
+
+def _invalidate_app_bundle_cache_entry(paths: SimboxPaths, device: str, bundle_name: str) -> None:
+    """Best-effort removal of one cache entry after a cache-update failure."""
+    cache_key = f"{device}:{bundle_name}"
+    index_path = paths.app_aot_cache_dir / "index.json"
+    if not paths.app_aot_cache_dir.is_dir():
+        return
+    with (
+        contextlib.suppress(SimboxError, OSError),
+        _dir_advisory_lock(paths.app_aot_cache_dir, ".cache.lock"),
+    ):
+        index = _read_bounded_json_file(index_path, max_bytes=_MAX_AOT_CACHE_INDEX_BYTES)
+        entries = index.get("entries")
+        if isinstance(entries, dict) and cache_key in entries:
+            entries.pop(cache_key, None)
+            atomic_write_json(index_path, {"schema": 1, "entries": entries})
 
 
 def _touch_app_bundle_cache_lru(paths: SimboxPaths, device: str, bundle_name: str) -> None:
@@ -1614,6 +2024,7 @@ def audit_host_turbo(
     *,
     gpus: Sequence[Mapping[str, str]] = (),
     apply_userspace: bool = False,
+    vulkan_probe_ok: bool = True,
 ) -> HostTurboReport:
     """Audit host performance across Intel, AMD, NVIDIA, x86_64, and ARM64 Linux."""
     from simbox.doctor import _is_software_vulkan_gpu
@@ -1638,6 +2049,10 @@ def audit_host_turbo(
             driver=driver_name,
             gpu_type=gpu_type_arg,
         )
+    elif gpus:
+        gpu_vendor = "cpu"
+    elif not vulkan_probe_ok:
+        gpu_vendor = "unknown"
     else:
         gpu_vendor = "cpu"
 
@@ -1649,12 +2064,12 @@ def audit_host_turbo(
 
     items: list[HostTuneItem] = []
 
-    # 1. Persistent Vulkan / Metal shader pipeline cache (vendor-matched check)
+    # 1. Persistent Vulkan / Metal shader pipeline cache (vendor-matched + effective env check)
     env_script = paths.shader_cache_dir / "env.sh"
     use_nv_cache = "__GL_SHADER_DISK_CACHE_PATH" in shader_env
     vendor_cache_dir = paths.shader_cache_dir / ("nvidia" if use_nv_cache else "mesa")
     vendor_env_key = "__GL_SHADER_DISK_CACHE_PATH" if use_nv_cache else "MESA_SHADER_CACHE_DIR"
-    simbox_cache_ready = (
+    simbox_cache_prepared = (
         not paths.shader_cache_dir.is_symlink()
         and env_script.is_file()
         and not env_script.is_symlink()
@@ -1662,28 +2077,48 @@ def audit_host_turbo(
         and not vendor_cache_dir.is_symlink()
     )
     host_env_cache_ready = bool(os.environ.get(vendor_env_key, "").strip())
-    cache_ready = simbox_cache_ready or host_env_cache_ready
+    if use_nv_cache:
+        explicit_disable_var = (
+            "__GL_SHADER_DISK_CACHE=0"
+            if os.environ.get("__GL_SHADER_DISK_CACHE", "").strip() == "0"
+            else ""
+        )
+    else:
+        mesa_disable_val = os.environ.get("MESA_SHADER_CACHE_DISABLE", "").strip().lower()
+        explicit_disable_var = (
+            f"MESA_SHADER_CACHE_DISABLE={os.environ.get('MESA_SHADER_CACHE_DISABLE', '').strip()}"
+            if mesa_disable_val in {"1", "true", "yes"}
+            else ""
+        )
+
+    cache_enabled = (simbox_cache_prepared or host_env_cache_ready) and not explicit_disable_var
+    if explicit_disable_var:
+        cache_summary = (
+            f"Shader cache prepared ({env_script}) but disabled by {explicit_disable_var}"
+            if simbox_cache_prepared
+            else f"Shader cache explicitly disabled by {explicit_disable_var}"
+        )
+        cache_remediation = f"Unset {explicit_disable_var.split('=', 1)[0]} to enable caching."
+    elif simbox_cache_prepared:
+        cache_summary = f"Persistent shader cache enabled ({env_script})"
+        cache_remediation = ""
+    elif host_env_cache_ready:
+        cache_summary = f"Host {vendor_env_key} configured"
+        cache_remediation = ""
+    else:
+        cache_summary = (
+            f"Default ephemeral cache ({gpu_vendor.upper()}); first-launch Metal shaders recompile"
+        )
+        cache_remediation = "Run 'simbox host tune --apply' (no root required)."
+
     items.append(
         HostTuneItem(
             key="shader_cache",
             title=f"Vulkan Shader Pipeline Cache ({gpu_vendor.upper()})",
-            status="optimal" if cache_ready else "tunable",
-            summary=(
-                f"Persistent shader cache active ({env_script})"
-                if simbox_cache_ready
-                else (
-                    f"Host {vendor_env_key} configured"
-                    if host_env_cache_ready
-                    else (
-                        f"Default ephemeral cache ({gpu_vendor.upper()}); "
-                        "first-launch Metal shaders recompile"
-                    )
-                )
-            ),
+            status="optimal" if cache_enabled else "tunable",
+            summary=cache_summary,
             impact="Eliminates Metal->SPIR-V pipeline compilation stutters across boots",
-            remediation=(
-                "" if cache_ready else "Run 'simbox host tune --apply' (no root required)."
-            ),
+            remediation=cache_remediation,
             weight=15,
         )
     )
@@ -1732,6 +2167,18 @@ def audit_host_turbo(
                 status="info",
                 summary=f"Hardware/virtualized Vulkan GPU detected ({driver_name or gpu_vendor})",
                 impact="Vulkan Metal acceleration active via host driver",
+                weight=10,
+            )
+        )
+    elif gpu_vendor == "unknown":
+        items.append(
+            HostTuneItem(
+                key="gpu_zero_copy",
+                title="GPU Rendering Mode (Vulkan Probe Unavailable)",
+                status="tunable",
+                summary="Vulkan GPU detection unavailable (install vulkan-tools / vulkaninfo)",
+                impact="Cannot verify hardware GPU zero-copy transport until Vulkan is detected",
+                remediation="Install vulkan-tools (vulkaninfo) and GPU Vulkan ICD drivers.",
                 weight=10,
             )
         )
@@ -2250,12 +2697,18 @@ class NativeTurboClient:
         *,
         proc_root: Path | None = None,
         cgroup_root: Path | None = None,
+        exclusive_cgroup: bool | None = None,
         timeout: float = 30.0,
     ) -> FrozenDeviceRecord:
         """Freeze a running Linux-native device at 0% CPU for instant <300ms wake."""
         clean_dev = _validate_device_name(device)
         clean_timeout = _validate_timeout(timeout)
         state_file = self._paths.native_freeze_dir / f"{clean_dev}.json"
+        allow_cgroup_freeze = (
+            exclusive_cgroup
+            if exclusive_cgroup is not None
+            else os.environ.get("SIMBOX_CGROUP_FREEZE_EXCLUSIVE", "").strip() == "1"
+        )
 
         with _dir_advisory_lock(self._paths.native_freeze_dir, ".freeze.lock"):
             existing_doc = _read_bounded_json_file(state_file, max_bytes=_MAX_FREEZE_STATE_BYTES)
@@ -2291,50 +2744,87 @@ class NativeTurboClient:
                     hint=f"Boot it first with 'simbox native boot {clean_dev}'.",
                 )
 
-            cg_file = _find_dedicated_cgroup_freeze_file(
-                pids, clean_dev, proc_root=proc_root, cgroup_root=cgroup_root
+            # Only use cgroup.freeze when the cgroup manager explicitly guarantees
+            # exclusive device ownership across the write; otherwise use race-free pidfd handles.
+            cg_file = (
+                _find_dedicated_cgroup_freeze_file(
+                    pids, clean_dev, proc_root=proc_root, cgroup_root=cgroup_root
+                )
+                if allow_cgroup_freeze
+                else None
             )
             now_iso = datetime.now(UTC).isoformat()
             allowed_pid_set = frozenset(p for p, _ in pids)
 
             if cg_file is not None:
-                _write_cgroup_freeze_value(
-                    cg_file,
-                    "1",
-                    device_name=clean_dev,
-                    cgroup_root=cgroup_root,
-                    allowed_pids=allowed_pid_set,
-                )
+                try:
+                    cg_dev, cg_ino = _write_cgroup_freeze_value(
+                        cg_file,
+                        "1",
+                        device_name=clean_dev,
+                        cgroup_root=cgroup_root,
+                        allowed_pids=allowed_pid_set,
+                        wait_frozen_timeout=min(clean_timeout, 5.0),
+                    )
+                except _CgroupFreezeUncertainError as exc:
+                    # Persist an actionable record so the operator can still thaw the cgroup.
+                    uncertain_record = FrozenDeviceRecord(
+                        device=clean_dev,
+                        method="cgroup_v2",
+                        frozen_at=now_iso,
+                        cgroup_freeze_file=str(cg_file),
+                        pids=tuple(pids),
+                        cgroup_dev=exc.cgroup_dev,
+                        cgroup_ino=exc.cgroup_ino,
+                    )
+                    with contextlib.suppress(OSError):
+                        atomic_write_json(state_file, uncertain_record.to_dict())
+                    raise IphoneBridgeError(exc.message) from exc
                 record = FrozenDeviceRecord(
                     device=clean_dev,
                     method="cgroup_v2",
                     frozen_at=now_iso,
                     cgroup_freeze_file=str(cg_file),
                     pids=tuple(pids),
+                    cgroup_dev=cg_dev,
+                    cgroup_ino=cg_ino,
                 )
             else:
-                stopped: list[tuple[int, int]] = []
+                my_uid = os.geteuid()
+                stopped_handles: list[tuple[int, int, int]] = []
                 try:
-                    for pid, starttime in pids:
-                        cur = _read_proc_uid_and_starttime(pid, proc_root=proc_root)
-                        if cur is None or cur[0] != os.geteuid() or cur[1] != starttime:
-                            continue
-                        try:
-                            os.kill(pid, signal.SIGSTOP)
-                            stopped.append((pid, starttime))
-                        except ProcessLookupError:
-                            continue
-                except BaseException as exc:
-                    for spid, stime in stopped:
-                        cur = _read_proc_uid_and_starttime(spid, proc_root=proc_root)
-                        if cur is not None and cur[0] == os.geteuid() and cur[1] == stime:
+                    try:
+                        for pid, starttime in pids:
+                            pidfd = _open_verified_pidfd(
+                                pid, my_uid, starttime, proc_root=proc_root
+                            )
+                            if pidfd is None:
+                                continue
+                            try:
+                                signal.pidfd_send_signal(pidfd, signal.SIGSTOP)
+                            except ProcessLookupError:
+                                with contextlib.suppress(OSError):
+                                    os.close(pidfd)
+                                continue
+                            except BaseException:
+                                with contextlib.suppress(OSError):
+                                    os.close(pidfd)
+                                raise
+                            stopped_handles.append((pid, starttime, pidfd))
+                    except BaseException as exc:
+                        for _spid, _stime, spidfd in stopped_handles:
                             with contextlib.suppress(OSError):
-                                os.kill(spid, signal.SIGCONT)
-                    if isinstance(exc, OSError):
-                        raise IphoneBridgeError(
-                            f"Failed to freeze native device {clean_dev!r}: {exc}"
-                        ) from exc
-                    raise
+                                signal.pidfd_send_signal(spidfd, signal.SIGCONT)
+                        if isinstance(exc, OSError):
+                            raise IphoneBridgeError(
+                                f"Failed to freeze native device {clean_dev!r}: {exc}"
+                            ) from exc
+                        raise
+                    stopped = [(p, st) for p, st, _fd in stopped_handles]
+                finally:
+                    for _spid, _stime, spidfd in stopped_handles:
+                        with contextlib.suppress(OSError):
+                            os.close(spidfd)
                 if not stopped:
                     raise IphoneBridgeError(
                         f"All processes for native device {clean_dev!r} exited before freeze"
@@ -2366,23 +2856,36 @@ class NativeTurboClient:
     ) -> int:
         resumed = 0
         if record.method == "cgroup_v2" and record.cgroup_freeze_file:
+            expected_id = (
+                (record.cgroup_dev, record.cgroup_ino)
+                if record.cgroup_dev is not None and record.cgroup_ino is not None
+                else None
+            )
             with contextlib.suppress(IphoneBridgeError, OSError):
                 _write_cgroup_freeze_value(
                     Path(record.cgroup_freeze_file),
                     "0",
                     device_name=record.device,
                     cgroup_root=cgroup_root,
+                    expected_identity=expected_id,
                 )
-                resumed = max(1, len(record.pids))
-            return resumed
+            return 0
         my_uid = os.geteuid()
         for pid, starttime in record.pids:
-            cur = _read_proc_uid_and_starttime(pid, proc_root=proc_root)
-            if cur is None or cur[0] != my_uid or cur[1] != starttime:
+            pidfd: int | None = None
+            try:
+                pidfd = _open_verified_pidfd(pid, my_uid, starttime, proc_root=proc_root)
+                if pidfd is None:
+                    continue
+                with contextlib.suppress(OSError):
+                    signal.pidfd_send_signal(pidfd, signal.SIGCONT)
+                    resumed += 1
+            except OSError:
                 continue
-            with contextlib.suppress(OSError):
-                os.kill(pid, signal.SIGCONT)
-                resumed += 1
+            finally:
+                if pidfd is not None and pidfd >= 0:
+                    with contextlib.suppress(OSError):
+                        os.close(pidfd)
         return resumed
 
     def thaw_device(
@@ -2396,6 +2899,9 @@ class NativeTurboClient:
         clean_dev = _validate_device_name(device)
         t0 = time.monotonic()
         state_file = self._paths.native_freeze_dir / f"{clean_dev}.json"
+        cgroup_unfrozen: bool | None = None
+        stale_record_retired = False
+        resumed: int | None = None
         with _dir_advisory_lock(self._paths.native_freeze_dir, ".freeze.lock"):
             doc = _read_bounded_json_file(state_file, max_bytes=_MAX_FREEZE_STATE_BYTES)
             record = FrozenDeviceRecord.from_dict(doc)
@@ -2409,40 +2915,67 @@ class NativeTurboClient:
                     raise IphoneBridgeError(
                         f"Corrupted cgroup freeze state for {clean_dev!r}: missing cgroup path"
                     )
-                _write_cgroup_freeze_value(
-                    Path(record.cgroup_freeze_file),
-                    "0",
-                    device_name=clean_dev,
-                    cgroup_root=cgroup_root,
+                expected_id = (
+                    (record.cgroup_dev, record.cgroup_ino)
+                    if record.cgroup_dev is not None and record.cgroup_ino is not None
+                    else None
                 )
-                resumed = max(1, len(record.pids))
+                try:
+                    _write_cgroup_freeze_value(
+                        Path(record.cgroup_freeze_file),
+                        "0",
+                        device_name=clean_dev,
+                        cgroup_root=cgroup_root,
+                        expected_identity=expected_id,
+                    )
+                    cgroup_unfrozen = True
+                except _CgroupGoneError:
+                    # Confirmed gone (host rebooted or empty frozen cgroup removed): retire record.
+                    cgroup_unfrozen = False
+                    stale_record_retired = True
             else:
-                resumed = 0
+                resumed_count = 0
                 my_uid = os.geteuid()
                 for pid, starttime in record.pids:
-                    cur = _read_proc_uid_and_starttime(pid, proc_root=proc_root)
-                    if cur is None or cur[0] != my_uid or cur[1] != starttime:
-                        continue
+                    pidfd: int | None = None
                     try:
-                        os.kill(pid, signal.SIGCONT)
-                        resumed += 1
-                    except ProcessLookupError:
-                        continue
+                        pidfd = _open_verified_pidfd(pid, my_uid, starttime, proc_root=proc_root)
+                        if pidfd is None:
+                            continue
+                        try:
+                            signal.pidfd_send_signal(pidfd, signal.SIGCONT)
+                            resumed_count += 1
+                        except ProcessLookupError:
+                            continue
+                        except OSError as exc:
+                            raise IphoneBridgeError(
+                                f"Failed to resume PID {pid} for {clean_dev!r}: {exc}"
+                            ) from exc
                     except OSError as exc:
                         raise IphoneBridgeError(
-                            f"Failed to resume PID {pid} for {clean_dev!r}: {exc}"
+                            f"Failed to open handle for PID {pid} ({clean_dev!r}): {exc}"
                         ) from exc
+                    finally:
+                        if pidfd is not None and pidfd >= 0:
+                            with contextlib.suppress(OSError):
+                                os.close(pidfd)
+                resumed = resumed_count
             try:
                 state_file.unlink(missing_ok=True)
             except OSError as exc:
                 logger.warning("Failed to remove freeze state file %s: %s", state_file, exc)
         elapsed_ms = (time.monotonic() - t0) * 1000.0
-        return {
+        result: dict[str, Any] = {
             "device": clean_dev,
             "method": record.method,
+            "recorded_pids": len(record.pids),
             "resumed_processes": resumed,
             "wake_ms": round(elapsed_ms, 2),
         }
+        if record.method == "cgroup_v2":
+            result["cgroup_unfrozen"] = bool(cgroup_unfrozen)
+            result["stale_record_retired"] = stale_record_retired
+        return result
 
     def list_frozen_devices(self) -> list[FrozenDeviceRecord]:
         """List all currently recorded frozen native simulator devices."""
@@ -2673,7 +3206,7 @@ class NativeTurboClient:
         if gone:
             args.append("--gone")
         if value is not None:
-            args.append(f"--value={_validate_filter_text(value, 'expected value')}")
+            args.append(f"--value={_validate_value_text(value, 'expected value')}")
         return self._run(args, timeout=clean_wait + 15.0).strip()
 
     def expect(
@@ -2702,7 +3235,7 @@ class NativeTurboClient:
         if contains is not None:
             args.append(f"--contains={_validate_filter_text(contains, 'contains')}")
         if value is not None:
-            args.append(f"--value={_validate_filter_text(value, 'value')}")
+            args.append(f"--value={_validate_value_text(value, 'value')}")
         proc = _run_x86sim(
             self.binary,
             args,
@@ -3068,6 +3601,60 @@ class NativeTurboClient:
 
     # --- Tier 2: Incremental App Install with Mach-O AOT Cache Fingerprinting ---
 
+    def _is_app_installed_on_device(
+        self,
+        device: str,
+        bundle_id: str | None,
+        *,
+        timeout: float = 15.0,
+    ) -> bool:
+        """Positively verify ``bundle_id`` is currently installed on ``device`` (fail-closed)."""
+        if not bundle_id:
+            return False
+        try:
+            proc = _run_x86sim(
+                self.binary,
+                ["--phone", device, "app-state", bundle_id],
+                timeout=min(timeout, 30.0),
+                env_overrides=self._effective_env(),
+            )
+        except SimboxError:
+            return False
+        raw = proc.stdout.strip()
+        if not raw:
+            return False
+        if raw.startswith("{"):
+            try:
+                doc = _strict_json_loads(raw)
+                if isinstance(doc, dict):
+                    return doc.get("installed") is True
+            except (json.JSONDecodeError, ValueError):
+                return False
+        lower = raw.lower()
+        if any(
+            neg in lower
+            for neg in (
+                "not installed",
+                "installed: no",
+                "installed: false",
+                "installed=false",
+                "installed=no",
+                "not found",
+                "no such",
+            )
+        ):
+            return False
+        return any(
+            pos in lower
+            for pos in (
+                "installed: yes",
+                "installed: true",
+                "installed=true",
+                "installed=yes",
+                "installed",
+            )
+        )
+
     def install_app_smart(
         self,
         device: str,
@@ -3086,16 +3673,32 @@ class NativeTurboClient:
 
         fp: AppBundleFingerprint | None = None
         diff: AppCacheDiff | None = None
+        cache_skipped_reason: str | None = None
         if resolved_app.is_dir():
-            fp = inspect_app_bundle(resolved_app)
-            diff = diff_app_bundle_cache(self._paths, clean_dev, fp)
-            if if_changed and diff.identical:
+            try:
+                fp = inspect_app_bundle(resolved_app)
+                diff = diff_app_bundle_cache(self._paths, clean_dev, fp)
+            except _BundleScanLimitError as exc:
+                # Never let cache scan limits block an ordinary app installation.
+                fp = None
+                diff = None
+                cache_skipped_reason = exc.message
+
+            if (
+                if_changed
+                and fp is not None
+                and diff is not None
+                and diff.identical
+                and self._is_app_installed_on_device(clean_dev, fp.bundle_id, timeout=timeout)
+            ):
                 _touch_app_bundle_cache_lru(self._paths, clean_dev, fp.bundle_name)
                 return {
                     "device": clean_dev,
                     "app_path": str(resolved_app),
+                    "installed": True,
                     "skipped": True,
                     "reason": "bundle_unchanged",
+                    "cache_updated": True,
                     "fingerprint": fp.to_dict(),
                     "diff": diff.to_dict(),
                     "output": "",
@@ -3105,16 +3708,28 @@ class NativeTurboClient:
             ["--phone", clean_dev, "install", str(resolved_app)],
             timeout=timeout,
         ).strip()
+        cache_updated = False
+        cache_warning: str | None = cache_skipped_reason
         if fp is not None:
-            record_app_bundle_cache(self._paths, clean_dev, fp)
-        return {
+            try:
+                record_app_bundle_cache(self._paths, clean_dev, fp)
+                cache_updated = True
+            except (SimboxError, OSError) as exc:
+                _invalidate_app_bundle_cache_entry(self._paths, clean_dev, fp.bundle_name)
+                cache_warning = f"App installed, but cache index update failed: {exc}"
+        result: dict[str, Any] = {
             "device": clean_dev,
             "app_path": str(resolved_app),
+            "installed": True,
             "skipped": False,
+            "cache_updated": cache_updated,
             "fingerprint": fp.to_dict() if fp is not None else None,
             "diff": diff.to_dict() if diff is not None else None,
             "output": out,
         }
+        if cache_warning:
+            result["cache_warning"] = cache_warning
+        return result
 
     # --- Tier 3: Complete Mac-Free Dev Toolchain, XCTest, Network Mocking & Test Env ---
 
@@ -3254,7 +3869,7 @@ class NativeTurboClient:
     ) -> str:
         args = ["dev", "convert", _validate_abs_path_arg(xcodeproj, "xcodeproj")]
         if target is not None:
-            args.extend(["--target", _validate_safe_name(target, "target")])
+            args.extend(["--target", _validate_xcode_target_name(target, "target")])
         if out_dir is not None:
             args.extend(["--out", _validate_abs_path_arg(out_dir, "output directory")])
         if bundle_id is not None:

@@ -5,6 +5,7 @@ import contextlib
 import importlib
 import json
 import math
+import os
 import re
 import sys
 from collections.abc import Iterator, Sequence
@@ -416,7 +417,7 @@ def _format_native_benchmark(result: NativeBenchmarkResult) -> str:
         f"  GPU Memory:        {result.gpu_memory_mb:.1f} MiB",
         f"  Screenshot Median: {result.screenshot_median_ms:.1f} ms "
         f"(samples: {', '.join(f'{s:.1f}ms' for s in result.screenshot_samples_ms)})",
-        f"  Measured FPS:      {fps_str}",
+        f"  Peak 1s FPS:       {fps_str}",
     ]
     return "\n".join(lines)
 
@@ -3022,39 +3023,57 @@ def _handle_command(args: argparse.Namespace) -> int:
     raise SimboxError(f"Unhandled command: {args.command!r}")
 
 
+def _silence_broken_stdout() -> None:
+    """Redirect stdout fd to /dev/null so interpreter shutdown flush never exits 120."""
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        finally:
+            os.close(devnull)
+    except (OSError, ValueError):
+        pass
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     want_json = bool(getattr(args, "json", False))
 
     try:
-        return _handle_command(args)
-    except SimboxError as exc:
-        if want_json:
-            payload: dict[str, Any] = {
-                "ok": False,
-                "error": exc.message,
-                "type": type(exc).__name__,
-            }
-            if exc.hint:
-                payload["hint"] = exc.hint
-            _print_json(payload)
-        else:
-            print(f"error: {exc.message}", file=sys.stderr)
-            if exc.hint:
-                print(f"hint: {exc.hint}", file=sys.stderr)
-        return 1
-    except BrokenPipeError:
-        return 141
-    except OSError as exc:
-        if want_json:
-            _print_json(
-                {
+        try:
+            rc = _handle_command(args)
+        except SimboxError as exc:
+            if want_json:
+                payload: dict[str, Any] = {
                     "ok": False,
-                    "error": str(exc),
+                    "error": exc.message,
                     "type": type(exc).__name__,
                 }
-            )
-        else:
-            print(f"error: {exc}", file=sys.stderr)
-        return 1
+                if exc.hint:
+                    payload["hint"] = exc.hint
+                _print_json(payload)
+            else:
+                print(f"error: {exc.message}", file=sys.stderr)
+                if exc.hint:
+                    print(f"hint: {exc.hint}", file=sys.stderr)
+            rc = 1
+        except BrokenPipeError:
+            raise
+        except OSError as exc:
+            if want_json:
+                _print_json(
+                    {
+                        "ok": False,
+                        "error": str(exc),
+                        "type": type(exc).__name__,
+                    }
+                )
+            else:
+                print(f"error: {exc}", file=sys.stderr)
+            rc = 1
+        sys.stdout.flush()
+        return rc
+    except BrokenPipeError:
+        _silence_broken_stdout()
+        return 141
