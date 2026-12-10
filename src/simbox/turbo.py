@@ -9,6 +9,7 @@ import math
 import os
 import platform
 import re
+import secrets
 import shlex
 import signal
 import stat
@@ -22,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from simbox.errors import HostCheckError, IphoneBridgeError, SimboxError, SubprocessError
-from simbox.paths import SimboxPaths, atomic_write_json, atomic_write_text
+from simbox.paths import SimboxPaths, atomic_write_json
 from simbox.x86sim import (
     DEFAULT_X86SIM_TIMEOUT,
     _has_control_chars,
@@ -594,7 +595,7 @@ def _cgroup_leaf_matches_device(leaf_name: str, device_name: str) -> bool:
     leaf = leaf_name.lower()
     dev = device_name.lower()
     for tok in (f"x86sim-{dev}", f"device-a64-{dev}"):
-        if leaf == tok or leaf.startswith(f"{tok}."):
+        if leaf in {tok, f"{tok}.scope", f"{tok}.service"}:
             return True
     return False
 
@@ -663,6 +664,15 @@ def _open_dedicated_cgroup_freeze_fd(
             os.close(prev_fd)
 
         if allowed_pids is not None:
+            # Refuse cgroups with descendant sub-cgroups (cgroup.freeze is recursive in v2).
+            for child_name in os.listdir(cur_fd):
+                child_st = os.lstat(child_name, dir_fd=cur_fd)
+                if stat.S_ISDIR(child_st.st_mode):
+                    raise IphoneBridgeError(
+                        f"Refusing to freeze cgroup {leaf_dir_name!r}: "
+                        f"contains child sub-cgroup {child_name!r}"
+                    )
+
             procs_flags = (
                 os.O_RDONLY
                 | getattr(os, "O_NOFOLLOW", 0)
@@ -675,12 +685,28 @@ def _open_dedicated_cgroup_freeze_fd(
                 procs_st = os.fstat(procs_fd)
                 if not stat.S_ISREG(procs_st.st_mode):
                     raise IphoneBridgeError("cgroup.procs is not a regular file")
-                raw_procs = os.read(procs_fd, 65536).decode("utf-8", errors="replace")
+                # Loop reads until EOF (kernfs seq_file yields <= 1 PAGE_SIZE per read).
+                max_procs_bytes = 65536
+                chunks: list[bytes] = []
+                total_read = 0
+                while True:
+                    chunk = os.read(procs_fd, 4096)
+                    if not chunk:
+                        break
+                    total_read += len(chunk)
+                    if total_read > max_procs_bytes:
+                        raise IphoneBridgeError(
+                            f"Refusing to freeze cgroup {leaf_dir_name!r}: "
+                            f"cgroup.procs exceeded {max_procs_bytes} bytes"
+                        )
+                    chunks.append(chunk)
+                raw_procs = b"".join(chunks).decode("utf-8", errors="replace")
             finally:
                 if procs_fd >= 0:
                     with contextlib.suppress(OSError):
                         os.close(procs_fd)
             forbidden = {1, os.getpid(), os.getppid()}
+            seen_allowed = False
             for line in raw_procs.splitlines():
                 tok = line.strip()
                 if not tok:
@@ -691,6 +717,11 @@ def _open_dedicated_cgroup_freeze_fd(
                         f"Refusing to freeze cgroup {leaf_dir_name!r}: "
                         f"contains non-device PID {tok!r}"
                     )
+                seen_allowed = True
+            if not seen_allowed:
+                raise IphoneBridgeError(
+                    f"Refusing to freeze cgroup {leaf_dir_name!r}: cgroup.procs is empty"
+                )
 
         freeze_flags = (
             open_mode
@@ -1442,15 +1473,34 @@ def build_turbo_gpu_env(
     return env
 
 
-def _ensure_private_dir_no_follow(target: Path) -> None:
-    """Create or verify a non-symlink directory owned by current UID and chmod 0o700 via fd."""
-    if os.path.islink(target):
-        raise HostCheckError(f"Refusing symlinked shader cache directory: {target}")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    if os.path.islink(target.parent):
-        raise HostCheckError(f"Refusing symlinked shader cache parent: {target.parent}")
-    with contextlib.suppress(FileExistsError):
-        os.mkdir(target, 0o700)
+def _open_private_dir_no_follow(
+    target: Path | str,
+    *,
+    dir_fd: int | None = None,
+    display_path: Path | None = None,
+) -> int:
+    """Create or open a non-symlink directory owned by current UID, chmod 0o700, and return fd."""
+    label = display_path if display_path is not None else Path(target)
+    if dir_fd is None:
+        p = Path(target)
+        if os.path.islink(p):
+            raise HostCheckError(f"Refusing symlinked shader cache directory: {label}")
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(p, 0o700)
+        open_target: str | Path = p
+    else:
+        name = str(target)
+        try:
+            existing_st = os.lstat(name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            existing_st = None
+        if existing_st is not None and stat.S_ISLNK(existing_st.st_mode):
+            raise HostCheckError(f"Refusing symlinked shader cache directory: {label}")
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(name, 0o700, dir_fd=dir_fd)
+        open_target = name
+
     flags = (
         os.O_RDONLY
         | getattr(os, "O_DIRECTORY", 0)
@@ -1459,13 +1509,19 @@ def _ensure_private_dir_no_follow(target: Path) -> None:
     )
     fd = -1
     try:
-        fd = os.open(target, flags)
+        fd = (
+            os.open(open_target, flags)
+            if dir_fd is None
+            else os.open(open_target, flags, dir_fd=dir_fd)
+        )
         st = os.fstat(fd)
         if not stat.S_ISDIR(st.st_mode):
-            raise HostCheckError(f"Shader cache path is not a directory: {target}")
+            raise HostCheckError(f"Shader cache path is not a directory: {label}")
         if st.st_uid != os.geteuid():
-            raise HostCheckError(f"Shader cache directory not owned by current user: {target}")
+            raise HostCheckError(f"Shader cache directory not owned by current user: {label}")
         os.fchmod(fd, 0o700)
+        out_fd, fd = fd, -1
+        return out_fd
     finally:
         if fd >= 0:
             with contextlib.suppress(OSError):
@@ -1481,34 +1537,75 @@ def apply_host_shader_cache(
     """Create persistent 0o700 GPU shader cache directories and write `env.sh` atomically."""
     env = build_turbo_gpu_env(paths, gpu_vendor, driver_name=driver_name)
     applied: list[str] = []
+    root_fd = -1
     try:
-        _ensure_private_dir_no_follow(paths.shader_cache_dir)
+        root_fd = _open_private_dir_no_follow(paths.shader_cache_dir)
         for key in ("MESA_SHADER_CACHE_DIR", "__GL_SHADER_DISK_CACHE_PATH"):
             raw_dir = env.get(key)
             if raw_dir:
                 d = Path(raw_dir)
-                _ensure_private_dir_no_follow(d)
+                sub_fd = _open_private_dir_no_follow(d.name, dir_fd=root_fd, display_path=d)
+                with contextlib.suppress(OSError):
+                    os.close(sub_fd)
                 applied.append(f"Prepared persistent shader cache directory: {d}")
+
         lines = [
             "# Generated by simbox host tune --apply (persistent Vulkan/Metal shader cache)",
             *[f"export {k}={shlex.quote(v)}" for k, v in sorted(env.items())],
             "",
         ]
+        payload = ("\n".join(lines)).encode("utf-8")
         env_script = paths.shader_cache_dir / "env.sh"
         try:
-            st = os.lstat(env_script)
+            st = os.lstat("env.sh", dir_fd=root_fd)
         except FileNotFoundError:
             st = None
         if st is not None and not stat.S_ISREG(st.st_mode):
             raise HostCheckError(
                 f"Refusing to overwrite symlink or non-regular file at {env_script}"
             )
-        atomic_write_text(env_script, "\n".join(lines), mode=0o600)
+        tmp_name = f".env-{secrets.token_hex(6)}.tmp"
+        create_flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        tmp_fd = -1
+        published = False
+        try:
+            tmp_fd = os.open(tmp_name, create_flags, 0o600, dir_fd=root_fd)
+            view = memoryview(payload)
+            while view:
+                written = os.write(tmp_fd, view)
+                if written <= 0:
+                    raise OSError("Short write creating shader cache env.sh")
+                view = view[written:]
+            os.fchmod(tmp_fd, 0o600)
+            os.fsync(tmp_fd)
+            os.close(tmp_fd)
+            tmp_fd = -1
+            os.replace(tmp_name, "env.sh", src_dir_fd=root_fd, dst_dir_fd=root_fd)
+            published = True
+            with contextlib.suppress(OSError):
+                os.fsync(root_fd)
+        finally:
+            if tmp_fd >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(tmp_fd)
+            if not published:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_name, dir_fd=root_fd)
         applied.append(f"Wrote portable shader cache profile: {env_script}")
     except HostCheckError:
         raise
     except (OSError, UnicodeEncodeError) as exc:
         raise HostCheckError(f"Failed to configure persistent GPU shader cache: {exc}") from exc
+    finally:
+        if root_fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(root_fd)
     return env, applied
 
 

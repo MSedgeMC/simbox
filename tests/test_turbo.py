@@ -820,3 +820,73 @@ def test_adversarial_security_and_correctness_regressions(
         client.limits_device("iphone18", mem_max="")
     with pytest.raises(HostCheckError):
         client.limits_device("iphone18", cpu_weight=0)
+
+    # Round 2 #1: Dotted device-name collision, .slice rejection, child sub-cgroup,
+    # empty cgroup.procs, and oversized/multi-chunk cgroup.procs all fail closed!
+    from simbox.turbo import _cgroup_leaf_matches_device, _open_dedicated_cgroup_freeze_fd
+
+    assert _cgroup_leaf_matches_device("x86sim-pool.scope", "pool") is True
+    assert _cgroup_leaf_matches_device("x86sim-pool.service", "pool") is True
+    assert _cgroup_leaf_matches_device("x86sim-pool.1.scope", "pool") is False
+    assert _cgroup_leaf_matches_device("x86sim-pool.slice", "pool") is False
+
+    cg_r2 = tmp_path / "cg_r2"
+    leaf_r2 = cg_r2 / "user.slice" / "x86sim-pool.scope"
+    leaf_r2.mkdir(parents=True)
+    freeze_r2 = leaf_r2 / "cgroup.freeze"
+    freeze_r2.write_text("0\n", encoding="utf-8")
+    procs_r2 = leaf_r2 / "cgroup.procs"
+
+    # Empty cgroup.procs -> refused!
+    procs_r2.write_text("", encoding="utf-8")
+    with pytest.raises(IphoneBridgeError, match="empty"):
+        _open_dedicated_cgroup_freeze_fd(
+            freeze_r2, "pool", cgroup_root=cg_r2, allowed_pids=frozenset({50001})
+        )
+
+    # Multi-chunk (>4096 bytes) cgroup.procs with foreign PID at the very end -> refused!
+    many_pids = "\n".join(["50001"] * 900 + ["99999"]) + "\n"
+    assert len(many_pids) > 4096
+    procs_r2.write_text(many_pids, encoding="utf-8")
+    with pytest.raises(IphoneBridgeError, match="non-device PID '99999'"):
+        _open_dedicated_cgroup_freeze_fd(
+            freeze_r2, "pool", cgroup_root=cg_r2, allowed_pids=frozenset({50001})
+        )
+
+    # Oversized (>65536 bytes) cgroup.procs -> fails closed!
+    procs_r2.write_text("50001\n" * 12000, encoding="utf-8")
+    with pytest.raises(IphoneBridgeError, match="exceeded 65536 bytes"):
+        _open_dedicated_cgroup_freeze_fd(
+            freeze_r2, "pool", cgroup_root=cg_r2, allowed_pids=frozenset({50001})
+        )
+
+    # Child sub-cgroup directory inside leaf -> refused!
+    procs_r2.write_text("50001\n", encoding="utf-8")
+    (leaf_r2 / "child.scope").mkdir()
+    with pytest.raises(IphoneBridgeError, match="child sub-cgroup"):
+        _open_dedicated_cgroup_freeze_fd(
+            freeze_r2, "pool", cgroup_root=cg_r2, allowed_pids=frozenset({50001})
+        )
+
+    # Round 2 #2: Symlinked SIMBOX_HOME works cleanly, while symlinked mesa or env.sh fails closed!
+    real_home = tmp_path / "nvme-simbox"
+    real_home.mkdir()
+    link_home = tmp_path / "symlink-simbox"
+    link_home.symlink_to(real_home)
+    link_paths = SimboxPaths(link_home)
+    env_ok, _ = apply_host_shader_cache(link_paths, "amd")
+    assert "MESA_SHADER_CACHE_DIR" in env_ok
+    assert (link_paths.shader_cache_dir / "env.sh").is_file()
+
+    # Symlinked mesa subdir inside real shader-cache -> refused!
+    (link_paths.shader_cache_dir / "mesa").rmdir()
+    (link_paths.shader_cache_dir / "mesa").symlink_to(outside_dir)
+    with pytest.raises(HostCheckError, match="symlinked"):
+        apply_host_shader_cache(link_paths, "amd")
+
+    # Symlinked env.sh -> refused!
+    (link_paths.shader_cache_dir / "mesa").unlink()
+    (link_paths.shader_cache_dir / "env.sh").unlink()
+    (link_paths.shader_cache_dir / "env.sh").symlink_to(victim)
+    with pytest.raises(HostCheckError, match="symlink or non-regular"):
+        apply_host_shader_cache(link_paths, "amd")
