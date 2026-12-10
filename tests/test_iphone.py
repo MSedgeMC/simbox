@@ -93,6 +93,7 @@ def _controlled_bash_env(bin_dir: Path | None = None) -> dict[str, str]:
             "SIMBOX_GUEST_STATE_DIR",
             str(Path(tempfile.gettempdir()) / "_isolated_guest_state"),
         ),
+        "SIMBOX_DISABLE_DIRECT_SIMCTL": "1",
     }
     if "HOME" in os.environ:
         env["HOME"] = os.environ["HOME"]
@@ -593,10 +594,25 @@ class TestIphoneBridge:
                 }
             }
         )
+        booted_devices_json = json.dumps(
+            {
+                "devices": {
+                    "com.apple.CoreSimulator.SimRuntime.iOS-27-2": [
+                        {
+                            "udid": SAMPLE_UDID,
+                            "name": "simbox-iphone",
+                            "state": "Booted",
+                            "isAvailable": True,
+                        }
+                    ]
+                }
+            }
+        )
         ssh.run.side_effect = [
             _completed(devices_json),
             _completed(""),
             _completed("com.x10x.app: 4242\n"),
+            _completed(booted_devices_json),
             _completed(""),
             _completed(""),
         ]
@@ -613,10 +629,10 @@ class TestIphoneBridge:
         assert "exit 124" in cmds[1]
         assert f"xcrun simctl launch {SAMPLE_UDID} com.x10x.app --env staging" in cmds[2]
         assert "exit 124" in cmds[2]
-        assert "xcrun simctl openurl booted exp://127.0.0.1:8081" in cmds[3]
-        assert "exit 124" in cmds[3]
-        assert "xcrun simctl shutdown booted" in cmds[4]
+        assert f"xcrun simctl openurl {SAMPLE_UDID} exp://127.0.0.1:8081" in cmds[4]
         assert "exit 124" in cmds[4]
+        assert "xcrun simctl shutdown booted" in cmds[5]
+        assert "exit 124" in cmds[5]
 
     def test_install_app_rejects_ipa_and_nul_and_uploads_validated_tar_preserving_symlinks(
         self, tmp_path: Path
@@ -1037,7 +1053,8 @@ class TestSshConfigRenderAndGuestScripts:
         assert "IdentitiesOnly yes" in stanza
         assert f'    UserKnownHostsFile "{tmp_path / "known_hosts"}"' in stanza
         assert f'    IdentityFile "{tmp_path / "id_ed25519"}"' in stanza
-        assert "RemoteForward 8081" in stanza
+        assert "RemoteForward 127.0.0.1:8081 127.0.0.1:8081" in stanza
+        assert "RemoteForward [::1]:8081 127.0.0.1:8081" in stanza
         assert "LocalForward 8081" in stanza
 
     @pytest.mark.parametrize("script_name", ["debloat-macos.sh", "bootstrap-simulator.sh"])
@@ -2059,19 +2076,19 @@ class TestControlMasterMultiplexing:
         )
         bridge.check_environment()
         assert ssh_mock.run.call_args.kwargs.get("retry_on_stale_mux") is True
-        assert ssh_mock.run.call_args.kwargs.get("timeout") == _SIMCTL_LIST_TIMEOUT
+        assert ssh_mock.run.call_args.kwargs.get("timeout") == _SIMCTL_LIST_TIMEOUT + 10.0
 
         ssh_mock.run.return_value = _completed(stdout=json.dumps({"devices": {}}))
         bridge.list_devices()
         assert ssh_mock.run.call_args.kwargs.get("retry_on_stale_mux") is True
-        assert ssh_mock.run.call_args.kwargs.get("timeout") == _SIMCTL_LIST_TIMEOUT
+        assert ssh_mock.run.call_args.kwargs.get("timeout") == _SIMCTL_LIST_TIMEOUT + 10.0
 
         ssh_mock.run.return_value = _completed(
             stdout="MACOS_VERSION=27.2\nARCH=arm64\nSIMCTL_AVAILABLE=0\n"
         )
         bridge.probe_environment_and_devices()
         assert ssh_mock.run.call_args.kwargs.get("retry_on_stale_mux") is True
-        assert ssh_mock.run.call_args.kwargs.get("timeout") == _SIMCTL_LIST_TIMEOUT
+        assert ssh_mock.run.call_args.kwargs.get("timeout") == _SIMCTL_LIST_TIMEOUT + 10.0
 
         ssh_mock.run.return_value = _completed(stdout="ok\n")
         bridge.boot(SAMPLE_UDID)
@@ -5944,25 +5961,32 @@ Connected Ports:
         with pytest.raises(IphoneBridgeError, match="power must be a boolean"):
             bridge.set_display_power(SAMPLE_UDID, "1", "on")  # type: ignore[arg-type]
 
-        # 2. set_posture ('unfolded' turns inner ON before cover OFF!)
+        # 2. set_posture ('unfolded' waits for bootstatus, then turns inner ON before cover OFF!)
         ssh.reset_mock()
         ssh.run.side_effect = [
+            _completed(""),
             _completed(self.SAMPLE_DUO_ENUMERATE),
             _completed(""),
             _completed(""),
         ]
-        posture_msg = bridge.set_posture(SAMPLE_UDID, "unfolded")
+        with patch("simbox.iphone._sleep") as mock_sleep:
+            posture_msg = bridge.set_posture(SAMPLE_UDID, "unfolded")
         assert "unfolded" in posture_msg
-        assert "screenConfig --display=3 power on" in ssh.run.call_args_list[1].args[0]
-        assert "screenConfig --display=1 power off" in ssh.run.call_args_list[2].args[0]
+        assert f"bootstatus {SAMPLE_UDID} -b" in ssh.run.call_args_list[0].args[0]
+        assert "screenConfig --display=3 power on" in ssh.run.call_args_list[2].args[0]
+        assert "screenConfig --display=1 power off" in ssh.run.call_args_list[3].args[0]
+        mock_sleep.assert_called_once_with(1.0)
 
         # set_posture rejects invalid posture and single-display simulators.
         with pytest.raises(IphoneBridgeError, match="Invalid posture"):
             bridge.set_posture(SAMPLE_UDID, "half")
         ssh.reset_mock(side_effect=True)
-        ssh.run.return_value = _completed(
-            "Connected Screens:\n(1) LCD:\n    Screen ID: 1\n    Screen Type: Integrated\n"
-        )
+        ssh.run.side_effect = [
+            _completed(""),
+            _completed(
+                "Connected Screens:\n(1) LCD:\n    Screen ID: 1\n    Screen Type: Integrated\n"
+            ),
+        ]
         with pytest.raises(IphoneBridgeError, match="does not expose both 'cover' and 'inner'"):
             bridge.set_posture(SAMPLE_UDID, "folded")
 
@@ -6217,14 +6241,26 @@ Connected Ports:
         assert proc1.returncode == 0, proc1.stderr
         assert "sim:daemons (simctl list devices booted timed out)" in proc1.stdout
         calls1 = log_headless.read_text(encoding="utf-8")
+        calls1_lines = calls1.splitlines()
+        cur_uid = os.getuid()
         for svc in (
             "com.apple.spotlightknowledged",
             "com.apple.visualintelligenced",
             "com.apple.tipsd",
-            "com.apple.adprivacyd",
+            "com.apple.ap.adprivacyd",
+            "com.apple.corespeechd",
+            "com.apple.intelligenceplatformd",
+            "com.apple.financed",
         ):
-            assert "launchctl disable gui/" in calls1 and svc in calls1
-        assert "launchctl disable system/com.apple.audiomxd" in calls1
+            assert f"launchctl disable user/{cur_uid}/{svc}" in calls1_lines
+        for sys_svc in (
+            "com.apple.SubmitDiagInfo",
+            "com.apple.corespeechd_system",
+            "com.apple.modelcatalogd",
+            "com.apple.triald.system",
+            "com.apple.audiomxd",
+        ):
+            assert f"launchctl disable system/{sys_svc}" in calls1_lines
         assert "  + macos:disable:com.apple.audiomxd" in proc1.stdout
 
         # Case 2: Audio hardware present -> audiomxd MUST stay 100% untouched!
@@ -7827,7 +7863,7 @@ Port:
         ssh.reset_mock(side_effect=True)
         ssh.run.side_effect = [_completed(devices_json_90), _completed("Opened Simulator.app\n")]
         bridge.open_ui("iPhone Duo")
-        assert ssh.run.call_args_list[0].kwargs["timeout"] == pytest.approx(90.0)
+        assert ssh.run.call_args_list[0].kwargs["timeout"] == pytest.approx(100.0)
         assert ssh.run.call_args_list[1].kwargs["timeout"] == pytest.approx(40.0)
 
         custom_bin = tmp_path / "custom_xcode_bin"
@@ -7964,8 +8000,8 @@ Port:
 
         ssh.run_stdout_to_file.side_effect = write_png
         bridge.screenshot("iPhone Duo", tmp_path / "cover_t180.png", display="cover", timeout=180.0)
-        assert ssh.run.call_args_list[0].kwargs["timeout"] == pytest.approx(180.0)
-        assert ssh.run.call_args_list[1].kwargs["timeout"] == pytest.approx(180.0)
+        assert ssh.run.call_args_list[0].kwargs["timeout"] == pytest.approx(190.0)
+        assert ssh.run.call_args_list[1].kwargs["timeout"] == pytest.approx(190.0)
 
         ssh.reset_mock(side_effect=True)
         ssh.run.side_effect = [
@@ -7974,20 +8010,23 @@ Port:
         ]
         ssh.run_stdout_to_file.side_effect = write_png
         bridge.screenshot_all("iPhone Duo", tmp_path / "all_t180.png", timeout=180.0)
-        assert ssh.run.call_args_list[0].kwargs["timeout"] == pytest.approx(180.0)
-        assert ssh.run.call_args_list[1].kwargs["timeout"] == pytest.approx(180.0)
+        assert ssh.run.call_args_list[0].kwargs["timeout"] == pytest.approx(190.0)
+        assert ssh.run.call_args_list[1].kwargs["timeout"] == pytest.approx(190.0)
 
         # 5. set_posture / set_display_power / list_displays / boot forward custom timeout.
         ssh.reset_mock(side_effect=True)
         ssh.run.side_effect = [
+            _completed(""),
             _completed(self.SAMPLE_DUO_ENUMERATE),
             _completed(""),
             _completed(""),
         ]
-        bridge.set_posture(SAMPLE_UDID, "folded", timeout=150.0)
-        assert ssh.run.call_args_list[0].kwargs["timeout"] == pytest.approx(150.0)
+        with patch("simbox.iphone._sleep"):
+            bridge.set_posture(SAMPLE_UDID, "folded", timeout=150.0)
+        assert ssh.run.call_args_list[0].kwargs["timeout"] == pytest.approx(160.0)
         assert ssh.run.call_args_list[1].kwargs["timeout"] == pytest.approx(160.0)
         assert ssh.run.call_args_list[2].kwargs["timeout"] == pytest.approx(160.0)
+        assert ssh.run.call_args_list[3].kwargs["timeout"] == pytest.approx(160.0)
 
         # 6. install_app accounts for tar elapsed time via SECONDS=0 / _sbx_rem, wraps
         #    xcrun simctl install in _wrap_guest_timeout, and cleans up remote_tmp under compat32.
@@ -8191,3 +8230,978 @@ Port:
                 bridge.install_app(SAMPLE_UDID, app_dir, timeout=bad_to)  # type: ignore[arg-type]
             with pytest.raises(SshError):
                 bridge.open_ui(SAMPLE_UDID, timeout=bad_to)  # type: ignore[arg-type]
+
+
+class TestWave6SixDeviceMatrixOptimizationsAndUnwedge:
+    def test_resolve_simulator_device_six_device_matrix_aliases(self) -> None:
+        from simbox.iphone import SimulatorDevice, resolve_simulator_device
+
+        devices = [
+            SimulatorDevice(
+                udid="11111111-1111-1111-1111-111111111111",
+                name="iPhone 17",
+                state="Shutdown",
+                runtime="com.apple.CoreSimulator.SimRuntime.iOS-26-5",
+                is_available=True,
+            ),
+            SimulatorDevice(
+                udid="22222222-2222-2222-2222-222222222222",
+                name="iPhone 18 Pro",
+                state="Shutdown",
+                runtime="com.apple.CoreSimulator.SimRuntime.iOS-27-2",
+                is_available=True,
+            ),
+            SimulatorDevice(
+                udid="33333333-3333-3333-3333-333333333333",
+                name="iPhone 18 Pro Max",
+                state="Shutdown",
+                runtime="com.apple.CoreSimulator.SimRuntime.iOS-27-2",
+                is_available=True,
+            ),
+            SimulatorDevice(
+                udid="44444444-4444-4444-4444-444444444444",
+                name="iPad Pro 13-inch (M5)",
+                state="Shutdown",
+                runtime="com.apple.CoreSimulator.SimRuntime.iOS-27-2",
+                is_available=True,
+            ),
+            SimulatorDevice(
+                udid="55555555-5555-5555-5555-555555555555",
+                name="iPad Air 13-inch (M4)",
+                state="Shutdown",
+                runtime="com.apple.CoreSimulator.SimRuntime.iOS-27-2",
+                is_available=True,
+            ),
+            SimulatorDevice(
+                udid="66666666-6666-6666-6666-666666666666",
+                name="iPad Pro 11-inch (M5)",
+                state="Shutdown",
+                runtime="com.apple.CoreSimulator.SimRuntime.iOS-27-2",
+                is_available=True,
+            ),
+            SimulatorDevice(
+                udid="77777777-7777-7777-7777-777777777777",
+                name="iPad Air 11-inch (M4)",
+                state="Shutdown",
+                runtime="com.apple.CoreSimulator.SimRuntime.iOS-27-2",
+                is_available=True,
+            ),
+            SimulatorDevice(
+                udid="88888888-8888-8888-8888-888888888888",
+                name="iPhone Duo",
+                state="Shutdown",
+                runtime="com.apple.CoreSimulator.SimRuntime.iOS-27-2-iPhone19-4",
+                is_available=True,
+            ),
+            SimulatorDevice(
+                udid="99999999-9999-9999-9999-999999999999",
+                name="iPad Pro 13-inch (M5) (16GB)",
+                state="Shutdown",
+                runtime="com.apple.CoreSimulator.SimRuntime.iOS-27-2",
+                is_available=True,
+            ),
+        ]
+
+        assert resolve_simulator_device(devices, "iphone-17").name == "iPhone 17"
+        assert resolve_simulator_device(devices, "iphone 18 pro").name == "iPhone 18 Pro"
+        assert resolve_simulator_device(devices, "iphone-18-pro-max").name == "iPhone 18 Pro Max"
+        assert resolve_simulator_device(devices, "duo").name == "iPhone Duo"
+        assert resolve_simulator_device(devices, "iphone-duo").name == "iPhone Duo"
+        assert resolve_simulator_device(devices, "ipad 13").name == "iPad Pro 13-inch (M5)"
+        assert resolve_simulator_device(devices, "13-inch ipad").name == "iPad Pro 13-inch (M5)"
+        assert resolve_simulator_device(devices, "ipad-13").name == "iPad Pro 13-inch (M5)"
+        assert resolve_simulator_device(devices, "ipad 11").name == "iPad Pro 11-inch (M5)"
+        assert resolve_simulator_device(devices, "11-inch ipad").name == "iPad Pro 11-inch (M5)"
+        assert resolve_simulator_device(devices, "ipad-11").name == "iPad Pro 11-inch (M5)"
+
+        # Falls back to iPad Air when Pro is absent.
+        air_only = [d for d in devices if "iPad Pro" not in d.name]
+        assert resolve_simulator_device(air_only, "ipad-13").name == "iPad Air 13-inch (M4)"
+        assert resolve_simulator_device(air_only, "ipad-11").name == "iPad Air 11-inch (M4)"
+
+        # Unknown name gives helpful error.
+        with pytest.raises(IphoneBridgeError, match="No available iOS Simulator named"):
+            resolve_simulator_device(devices, "iPhone 99 Ultra")
+
+    def test_unwedge_shell_script_reaps_only_wedged_in_scope_launchers_under_compat32(
+        self, tmp_path: Path
+    ) -> None:
+        from simbox.iphone import _build_unwedge_shell_script, parse_unwedge_output
+
+        target_udid = "321C7A4F-A29B-4152-A194-3EE04F3AA3B6"
+        other_udid = "D72D96CC-C1D4-4E2B-8F4D-35C1B51525D4"
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        kill_log = tmp_path / "kill.log"
+        kill_log.write_text("", encoding="utf-8")
+
+        (bin_dir / "id").write_text("#!/bin/sh\necho 501\n", encoding="utf-8")
+        (bin_dir / "id").chmod(0o755)
+        (bin_dir / "kill").write_text(
+            f'#!/bin/sh\necho "kill $*" >> {shlex.quote(str(kill_log))}\nexit 0\n',
+            encoding="utf-8",
+        )
+        (bin_dir / "kill").chmod(0o755)
+        ps_comm_lines = "\n".join(
+            [
+                "805 1 501 24000 05:00 /Library/Developer/launchd_sim",
+                "905 1 501 24000 05:00 /Library/Developer/launchd_sim",
+                "1035 805 501 352 05:06 xpcproxy_sim",
+                "824 805 501 1184 01:09:24 xpcproxy_sim",
+                "1099 805 501 400 00:05 xpcproxy_sim",
+                "1100 805 501 8192 05:00 xpcproxy_sim",
+                "1101 805 0 352 05:00 xpcproxy_sim",
+                "1102 905 501 352 05:00 xpcproxy_sim",
+                "1103 1 501 352 05:00 xpcproxy_sim",
+            ]
+        )
+        ps_args_lines = "\n".join(
+            [
+                (
+                    f"805 1 501 /Library/Developer/launchd_sim "
+                    f"/Users/simbox/Devices/{target_udid}/data/var/run/launchd_bootstrap.plist"
+                ),
+                (
+                    f"905 1 501 /Library/Developer/launchd_sim "
+                    f"/Users/simbox/Devices/{other_udid}/data/var/run/launchd_bootstrap.plist"
+                ),
+                # Wedged UIKitApplication on target simulator (should be killed in BOTH modes!)
+                ("1035 805 501 xpcproxy_sim UIKitApplication:com.apple.Spotlight[f589][rb-legacy]"),
+                # Wedged daemon on target simulator (killed ONLY when include_daemons=True)
+                "824 805 501 xpcproxy_sim com.apple.parsecd",
+                # Fresh UIKitApplication (< 15s old) -> MUST NOT be killed!
+                "1099 805 501 xpcproxy_sim UIKitApplication:com.x10x.app",
+                # High-RSS process (> 4096 KB) -> MUST NOT be killed!
+                "1100 805 501 xpcproxy_sim UIKitApplication:com.apple.Big",
+                # Different UID (0) -> MUST NOT be killed!
+                "1101 805 0 xpcproxy_sim UIKitApplication:com.apple.Root",
+                # Different simulator (ppid 905) -> MUST NOT be killed when scoped to target_udid!
+                "1102 905 501 xpcproxy_sim UIKitApplication:com.apple.OtherSim",
+                # Non-launchd_sim parent (ppid 1) -> MUST NOT be killed!
+                "1103 1 501 xpcproxy_sim UIKitApplication:com.apple.Orphan",
+            ]
+        )
+        (bin_dir / "ps").write_text(
+            "#!/bin/sh\n"
+            'case "$*" in\n'
+            f"  *comm=*) cat <<'EOF'\n{ps_comm_lines}\nEOF\n  ;;\n"
+            f"  *args=*) cat <<'EOF'\n{ps_args_lines}\nEOF\n  ;;\n"
+            "  *) exit 2 ;;\n"
+            "esac\n",
+            encoding="utf-8",
+        )
+        (bin_dir / "ps").chmod(0o755)
+        env = _controlled_bash_env(bin_dir)
+
+        # Note: bash built-in `kill` takes precedence unless overridden or invoked as env;
+        # wrap script with a shell function logging kill invocations for deterministic verification.
+        log_fn = f'kill() {{ echo "kill $*" >> {shlex.quote(str(kill_log))}; return 0; }}; '
+
+        # Mode 1: UIKitApplication only, scoped to target_udid
+        script_uikit = log_fn + _build_unwedge_shell_script(
+            min_age_seconds=15,
+            max_rss_kb=4096,
+            include_daemons=False,
+            udid=target_udid,
+        )
+        proc1 = subprocess.run(
+            _bash_compat32_argv("-c", script_uikit),
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=10,
+            check=False,
+        )
+        assert proc1.returncode == 0, proc1.stderr
+        res1 = parse_unwedge_output(proc1.stdout, target_udid)
+        assert res1.killed_pids == (1035,)
+        assert res1.killed_labels == ("UIKitApplication:com.apple.Spotlight[f589][rb-legacy]",)
+        assert res1.scanned == 4
+        kills1 = kill_log.read_text(encoding="utf-8").splitlines()
+        assert kills1 == ["kill -KILL 1035", "kill -CONT 1035"]
+
+        # Mode 2: include_daemons=True, scoped to target_udid -> kills 1035 AND 824 (not 1102)
+        kill_log.write_text("", encoding="utf-8")
+        script_all = log_fn + _build_unwedge_shell_script(
+            min_age_seconds=15,
+            max_rss_kb=4096,
+            include_daemons=True,
+            udid=target_udid,
+        )
+        proc2 = subprocess.run(
+            _bash_compat32_argv("-c", script_all),
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=10,
+            check=False,
+        )
+        assert proc2.returncode == 0, proc2.stderr
+        res2 = parse_unwedge_output(proc2.stdout, target_udid)
+        assert res2.killed_pids == (1035, 824)
+        kills2 = kill_log.read_text(encoding="utf-8").splitlines()
+        assert kills2 == [
+            "kill -KILL 1035",
+            "kill -CONT 1035",
+            "kill -KILL 824",
+            "kill -CONT 824",
+        ]
+
+        # Mode 3: Unknown UDID when launchd_sim exposes UDIDs -> fails closed (kills 0!)
+        kill_log.write_text("", encoding="utf-8")
+        missing_udid = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"
+        script_missing = log_fn + _build_unwedge_shell_script(
+            min_age_seconds=15,
+            max_rss_kb=4096,
+            include_daemons=True,
+            udid=missing_udid,
+        )
+        proc3 = subprocess.run(
+            _bash_compat32_argv("-c", script_missing),
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=10,
+            check=False,
+        )
+        assert proc3.returncode == 0, proc3.stderr
+        res3 = parse_unwedge_output(proc3.stdout, missing_udid)
+        assert res3.killed_pids == ()
+        assert res3.scanned == 0
+        assert kill_log.read_text(encoding="utf-8") == ""
+
+    def test_launch_app_and_open_url_auto_unwedge_retry_on_timeout(self) -> None:
+        ssh = MagicMock(spec=GuestSshClient)
+        bridge = IphoneBridge(ssh)
+
+        # 1. Timeout on launch_app -> unwedge finds wedged PID -> retries once and succeeds!
+        ssh.run.side_effect = [
+            SshError("SSH command failed (exit 124): simbox: guest command timed out after 60s"),
+            _completed("KILLED\t1035\tUIKitApplication:com.apple.Spotlight\nSCANNED\t3\n"),
+            _completed("com.x10x.app: 5555\n"),
+        ]
+        out = bridge.launch_app(SAMPLE_UDID, "com.x10x.app")
+        assert out == "com.x10x.app: 5555"
+        assert ssh.run.call_count == 3
+        assert "xpcproxy_sim" in ssh.run.call_args_list[0].args[0]
+        assert "xpcproxy_sim" in ssh.run.call_args_list[1].args[0]
+
+        # 2. Timeout when nothing was wedged -> does NOT waste a retry; raises original error.
+        ssh.reset_mock(side_effect=True)
+        ssh.run.side_effect = [
+            SshError("SSH command failed (exit 124): simbox: guest command timed out after 60s"),
+            _completed("SCANNED\t0\n"),
+        ]
+        with pytest.raises(SshError, match="exit 124"):
+            bridge.open_url(SAMPLE_UDID, "https://example.com")
+        assert ssh.run.call_count == 2
+
+        # 3. auto_unwedge=False skips pre-launch unwedge AND skips retry.
+        ssh.reset_mock(side_effect=True)
+        ssh.run.side_effect = [
+            SshError("SSH command failed (exit 124): timed out"),
+        ]
+        with pytest.raises(SshError, match="exit 124"):
+            bridge.launch_app(SAMPLE_UDID, "com.x10x.app", auto_unwedge=False)
+        assert ssh.run.call_count == 1
+        assert "xpcproxy_sim" not in ssh.run.call_args_list[0].args[0]
+
+        # Validation rejects bool for auto_unwedge / min_age / max_rss / include_daemons.
+        with pytest.raises(IphoneBridgeError, match="auto_unwedge"):
+            bridge.launch_app(SAMPLE_UDID, "com.x10x.app", auto_unwedge="yes")  # type: ignore[arg-type]
+        with pytest.raises(IphoneBridgeError, match="min_age_seconds"):
+            bridge.unwedge_launchers(SAMPLE_UDID, min_age_seconds=True)  # type: ignore[arg-type]
+        with pytest.raises(IphoneBridgeError, match="max_rss_kb"):
+            bridge.unwedge_launchers(SAMPLE_UDID, max_rss_kb=0)
+
+    def test_set_posture_wait_booted_flag_settle_validation_and_timeout_no_clamp(self) -> None:
+        ssh = MagicMock(spec=GuestSshClient)
+        bridge = IphoneBridge(ssh)
+        duo_enum = TestWave4IphoneDuoTimeoutAndDebloatHardening.SAMPLE_DUO_ENUMERATE
+
+        # wait_booted=True respects caller timeout=25.0 (no upward clamping to 120s).
+        ssh.run.side_effect = [_completed(""), _completed(duo_enum), _completed(""), _completed("")]
+        with patch("simbox.iphone._sleep") as mock_sleep:
+            bridge.set_posture(SAMPLE_UDID, "folded", timeout=25.0, settle_seconds=0.5)
+        assert ssh.run.call_args_list[0].kwargs["timeout"] == pytest.approx(35.0)
+        assert f"bootstatus {SAMPLE_UDID} -b" in ssh.run.call_args_list[0].args[0]
+        mock_sleep.assert_called_once_with(0.5)
+
+        # wait_booted=False skips bootstatus entirely.
+        ssh.reset_mock(side_effect=True)
+        ssh.run.side_effect = [_completed(duo_enum), _completed(""), _completed("")]
+        with patch("simbox.iphone._sleep") as mock_sleep:
+            bridge.set_posture(SAMPLE_UDID, "folded", wait_booted=False, settle_seconds=0.0)
+        assert ssh.run.call_count == 3
+        mock_sleep.assert_not_called()
+
+        for bad_settle in (True, -1.0, 31.0, float("nan"), float("inf"), 10**400):
+            with pytest.raises(IphoneBridgeError, match="settle_seconds"):
+                bridge.set_posture(SAMPLE_UDID, "folded", settle_seconds=bad_settle)  # type: ignore[arg-type]
+        with pytest.raises(IphoneBridgeError, match="wait_booted"):
+            bridge.set_posture(SAMPLE_UDID, "folded", wait_booted="yes")  # type: ignore[arg-type]
+
+    def test_wait_ready_fails_fast_on_repeated_permission_denied(self, tmp_path: Path) -> None:
+        client = GuestSshClient(SshConfig(port=2222, known_hosts_file=tmp_path / "known_hosts"))
+        with (
+            patch.object(
+                client,
+                "run",
+                side_effect=SshError(
+                    "SSH command failed (exit 255): "
+                    "simbox@127.0.0.1: Permission denied (publickey)."
+                ),
+            ) as mock_run,
+            pytest.raises(SshError, match="rejected authentication"),
+        ):
+            client.wait_ready(timeout_seconds=120.0, poll_interval=0.0)
+        assert mock_run.call_count == 3
+
+        # Non-auth errors keep retrying and reset auth counter.
+        with patch.object(
+            client,
+            "run",
+            side_effect=[
+                SshError("Permission denied (publickey)"),
+                SshError("Connection refused"),
+                SshError("Permission denied (publickey)"),
+                _completed(""),
+            ],
+        ) as mock_run2:
+            assert client.wait_ready(timeout_seconds=10.0, poll_interval=0.0) is True
+        assert mock_run2.call_count == 4
+
+    def test_reverse_tunnel_argv_dual_stack_and_validation(self, tmp_path: Path) -> None:
+        from simbox.iphone import parse_tunnel_port_spec
+
+        assert parse_tunnel_port_spec("8081") == (8081, 8081)
+        assert parse_tunnel_port_spec("8000:8001") == (8000, 8001)
+        for bad in ("", "-R", "0", "70000", "8081:bad", "8081:8082:8083", "8081\n"):
+            with pytest.raises(SshError):
+                parse_tunnel_port_spec(bad)
+
+        client = GuestSshClient(
+            SshConfig(
+                port=2222,
+                identity_file=tmp_path / "id_ed25519",
+                known_hosts_file=tmp_path / "known_hosts",
+            )
+        )
+        argv = client.build_reverse_tunnel_argv(["8081", "8000"])
+        assert "-N" in argv
+        assert "ExitOnForwardFailure=yes" in argv
+        assert "127.0.0.1:8081:127.0.0.1:8081" in argv
+        assert "[::1]:8081:127.0.0.1:8081" in argv
+        assert "127.0.0.1:8000:127.0.0.1:8000" in argv
+        assert "[::1]:8000:127.0.0.1:8000" in argv
+        # Must not enable ControlMaster on a dedicated -N tunnel process.
+        assert not any(tok.startswith("ControlMaster=") for tok in argv)
+
+        argv_v4 = client.build_reverse_tunnel_argv(["8081"], dual_stack=False)
+        assert "127.0.0.1:8081:127.0.0.1:8081" in argv_v4
+        assert "[::1]:8081:127.0.0.1:8081" not in argv_v4
+
+        with pytest.raises(SshError, match="Duplicate guest"):
+            client.build_reverse_tunnel_argv(["8081:8081", "9000:8081"])
+
+    def test_debloat_script_user_domain_gui_fallback_direct_simctl_and_reboot_note(
+        self, tmp_path: Path
+    ) -> None:
+        resource = importlib.resources.files("simbox.guest").joinpath("debloat-macos.sh")
+        with importlib.resources.as_file(resource) as script_path:
+            script_text = script_path.read_text(encoding="utf-8")
+
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        call_log = tmp_path / "calls.log"
+        call_log.write_text("", encoding="utf-8")
+
+        # launchctl fails on user/ domain to verify automatic gui/ fallback.
+        (bin_dir / "launchctl").write_text(
+            f'#!/bin/sh\necho "launchctl $*" >> {shlex.quote(str(call_log))}\n'
+            'case "$2" in user/*) exit 125 ;; esac\nexit 0\n',
+            encoding="utf-8",
+        )
+        (bin_dir / "launchctl").chmod(0o755)
+        (bin_dir / "sudo").write_text(
+            '#!/bin/sh\nif [ "$1" = "-n" ]; then shift; fi\n'
+            'if [ "$1" = "true" ]; then exit 0; fi\nexec "$@"\n',
+            encoding="utf-8",
+        )
+        (bin_dir / "sudo").chmod(0o755)
+        (bin_dir / "system_profiler").write_text(
+            "#!/bin/sh\nprintf 'Audio:\\n\\n    Devices:\\n'\nexit 0\n",
+            encoding="utf-8",
+        )
+        (bin_dir / "system_profiler").chmod(0o755)
+        # Stub pgrep -x to report audiomxd still running (SIP) -> triggers reboot note!
+        (bin_dir / "pgrep").write_text(
+            '#!/bin/sh\nif [ "$1" = "-x" ] && [ "$2" = "audiomxd" ]; then\n'
+            "  echo 378\n  exit 0\nfi\nexit 1\n",
+            encoding="utf-8",
+        )
+        (bin_dir / "pgrep").chmod(0o755)
+        for tool in ("mdutil", "defaults", "pmset"):
+            p = bin_dir / tool
+            p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            p.chmod(0o755)
+        (bin_dir / "sysctl").write_text("#!/bin/sh\necho 4\n", encoding="utf-8")
+        (bin_dir / "sysctl").chmod(0o755)
+
+        direct_simctl = tmp_path / "direct-simctl"
+        direct_simctl.write_text(
+            f'#!/bin/sh\necho "direct-simctl $*" >> {shlex.quote(str(call_log))}\n'
+            'if [ "$1" = "list" ]; then\n'
+            '  printf "== Devices ==\\n-- iOS 27.2 --\\n'
+            '    iPhone 18 Pro (321C7A4F-A29B-4152-A194-3EE04F3AA3B6) (Booted)\\n"\n'
+            "fi\nexit 0\n",
+            encoding="utf-8",
+        )
+        direct_simctl.chmod(0o755)
+
+        env = _controlled_bash_env(bin_dir)
+        env.pop("SIMBOX_DISABLE_DIRECT_SIMCTL", None)
+        env["SIMBOX_SIMCTL_BIN"] = str(direct_simctl)
+        env["SIMBOX_SSHD_ETC_DIR"] = str(tmp_path / "etc_ssh")
+        env["SIMBOX_GUEST_STATE_DIR"] = str(tmp_path / "state")
+
+        proc = subprocess.run(
+            _bash_compat32_argv("-s", "--"),
+            input=script_text,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=20,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        calls = call_log.read_text(encoding="utf-8")
+        sim_u = "321C7A4F-A29B-4152-A194-3EE04F3AA3B6"
+        assert "direct-simctl list devices booted" in calls
+        assert (
+            f"direct-simctl spawn {sim_u} launchctl disable user/foreground/com.apple.corespeechd"
+        ) in calls
+        assert (
+            f"direct-simctl spawn {sim_u} launchctl disable "
+            "user/foreground/com.apple.intelligenceplatformd"
+        ) in calls
+        assert "launchctl disable gui/" in calls
+        assert "Reboot note: still-running disabled system daemon(s) under SIP" in proc.stdout
+        assert "  ! com.apple.audiomxd" in proc.stdout
+
+    def test_unwedge_script_handles_spaced_runtime_path_spoofs_malformed_ps_and_failed_kill(
+        self, tmp_path: Path
+    ) -> None:
+        from simbox.iphone import _build_unwedge_shell_script, parse_unwedge_output
+
+        target_udid = "321C7A4F-A29B-4152-A194-3EE04F3AA3B6"
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        kill_log = tmp_path / "kill.log"
+        kill_log.write_text("", encoding="utf-8")
+
+        (bin_dir / "id").write_text("#!/bin/sh\necho 501\n", encoding="utf-8")
+        (bin_dir / "id").chmod(0o755)
+        ps_comm_lines = "\n".join(
+            [
+                # Real macOS launchd_sim path WITH spaces AND a hyphen token in Xcode path
+                (
+                    "805 1 501 24000 05:00 "
+                    "/Applications/Xcode - Beta.app/Contents/Developer/Platforms/"
+                    "iPhoneOS.platform/Library/Developer/CoreSimulator/Profiles/Runtimes/"
+                    "iOS 27.2.simruntime/Contents/Resources/RuntimeRoot/sbin/launchd_sim"
+                ),
+                # Spoofed non-launchd_sim process mentioning launchd_sim in an argument
+                "850 1 501 24000 05:00 /usr/bin/python3",
+                # Spoofed process with flag before launchd_sim
+                "851 1 501 12000 05:00 /usr/bin/grep",
+                # Real wedged child of 805 -> MUST be killed
+                (
+                    "1035 805 501 352 05:06 "
+                    "/Applications/Xcode - Beta.app/Contents/Developer/Platforms/"
+                    "iPhoneOS.platform/Library/Developer/CoreSimulator/Profiles/Runtimes/"
+                    "iOS 27.2.simruntime/Contents/Resources/RuntimeRoot/usr/libexec/xpcproxy_sim"
+                ),
+                # Real wedged child of 805 where kill fails (simulates already-exited PID)
+                "1036 805 501 352 05:06 xpcproxy_sim",
+                # Spoofed child of real launchd_sim whose comm is /bin/sh (NOT xpcproxy_sim)
+                "1039 805 501 352 05:06 /bin/sh",
+                # Child of spoofed parent 850 -> MUST NOT be killed
+                "1040 850 501 352 05:06 xpcproxy_sim",
+                # Malformed ps rows (pid=0, rss=-, malformed etime) -> MUST NOT be killed
+                "0 805 501 352 05:06 xpcproxy_sim",
+                "1041 805 501 - 05:06 xpcproxy_sim",
+                "1042 805 501 352 bad-time xpcproxy_sim",
+                "1043 805 501 352 1-2-3 xpcproxy_sim",
+            ]
+        )
+        ps_args_lines = "\n".join(
+            [
+                (
+                    "805 1 501 "
+                    "/Applications/Xcode - Beta.app/Contents/Developer/Platforms/"
+                    "iPhoneOS.platform/Library/Developer/CoreSimulator/Profiles/Runtimes/"
+                    "iOS 27.2.simruntime/Contents/Resources/RuntimeRoot/sbin/launchd_sim "
+                    f"/Users/simbox/Devices/{target_udid}/data/var/run/launchd_bootstrap.plist"
+                ),
+                (
+                    "850 1 501 /usr/bin/python3 helper.py "
+                    "iOS 27.2.simruntime/Contents/Resources/RuntimeRoot/sbin/launchd_sim "
+                    f"{target_udid}"
+                ),
+                "851 1 501 /usr/bin/grep -F /sbin/launchd_sim /tmp/log",
+                "1035 805 501 xpcproxy_sim UIKitApplication:com.apple.Spotlight",
+                "1036 805 501 xpcproxy_sim UIKitApplication:com.apple.Gone",
+                "1039 805 501 /bin/sh foo.app/xpcproxy_sim UIKitApplication:com.apple.Spoofed",
+                "1040 850 501 xpcproxy_sim UIKitApplication:com.apple.SpoofedParent",
+                "0 805 501 xpcproxy_sim UIKitApplication:com.apple.ZeroPid",
+                "1041 805 501 xpcproxy_sim UIKitApplication:com.apple.DashRss",
+                "1042 805 501 xpcproxy_sim UIKitApplication:com.apple.BadTime",
+                "1043 805 501 xpcproxy_sim UIKitApplication:com.apple.BadDash",
+            ]
+        )
+        (bin_dir / "ps").write_text(
+            "#!/bin/sh\n"
+            'case "$*" in\n'
+            f"  *comm=*) cat <<'EOF'\n{ps_comm_lines}\nEOF\n  ;;\n"
+            f"  *args=*) cat <<'EOF'\n{ps_args_lines}\nEOF\n  ;;\n"
+            "  *) exit 2 ;;\n"
+            "esac\n",
+            encoding="utf-8",
+        )
+        (bin_dir / "ps").chmod(0o755)
+        env = _controlled_bash_env(bin_dir)
+
+        # Simulate kill failing on PID 1036 (e.g. ESRCH) while succeeding on 1035.
+        log_fn = (
+            'kill() { echo "kill $*" >> '
+            f"{shlex.quote(str(kill_log))}; "
+            'if [ "$2" = "1036" ]; then return 1; fi; return 0; }; '
+        )
+        script = log_fn + _build_unwedge_shell_script(
+            min_age_seconds=15,
+            max_rss_kb=4096,
+            include_daemons=False,
+            udid=target_udid,
+        )
+        proc = subprocess.run(
+            _bash_compat32_argv("-c", script),
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=10,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        res = parse_unwedge_output(proc.stdout, target_udid)
+        # Only 1035 succeeded; 1036 failed kill so must NOT be reported in killed_pids.
+        assert res.killed_pids == (1035,)
+        assert res.killed_labels == ("UIKitApplication:com.apple.Spotlight",)
+        kills = kill_log.read_text(encoding="utf-8").splitlines()
+        assert "kill -KILL 1035" in kills
+        assert "kill -CONT 1035" in kills
+        assert not any("1039" in line for line in kills)
+        assert not any("1040" in line for line in kills)
+        assert not any(" 0" in line for line in kills)
+        assert not any("1041" in line for line in kills)
+        assert not any("1042" in line for line in kills)
+        assert not any("1043" in line for line in kills)
+
+        # Failing ps (either comm= or args=) must fail closed with non-zero exit code.
+        (bin_dir / "ps").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        (bin_dir / "ps").chmod(0o755)
+        proc_fail = subprocess.run(
+            _bash_compat32_argv("-c", _build_unwedge_shell_script(udid=target_udid)),
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=10,
+            check=False,
+        )
+        assert proc_fail.returncode != 0
+
+        (bin_dir / "ps").write_text(
+            '#!/bin/sh\ncase "$*" in *args=*) exit 1 ;; *) echo "" ;; esac\n',
+            encoding="utf-8",
+        )
+        (bin_dir / "ps").chmod(0o755)
+        proc_fail_args = subprocess.run(
+            _bash_compat32_argv("-c", _build_unwedge_shell_script(udid=target_udid)),
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=10,
+            check=False,
+        )
+        assert proc_fail_args.returncode != 0
+
+    def test_debloat_user_and_gui_sigterm_and_direct_simctl_dir_isolation(
+        self, tmp_path: Path
+    ) -> None:
+        resource = importlib.resources.files("simbox.guest").joinpath("debloat-macos.sh")
+        with importlib.resources.as_file(resource) as script_path:
+            script_text = script_path.read_text(encoding="utf-8")
+
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        call_log = tmp_path / "calls.log"
+        call_log.write_text("", encoding="utf-8")
+
+        (bin_dir / "launchctl").write_text(
+            f'#!/bin/sh\necho "launchctl $*" >> {shlex.quote(str(call_log))}\nexit 0\n',
+            encoding="utf-8",
+        )
+        (bin_dir / "launchctl").chmod(0o755)
+        (bin_dir / "xcrun").write_text(
+            f'#!/bin/sh\necho "xcrun $*" >> {shlex.quote(str(call_log))}\nexit 0\n',
+            encoding="utf-8",
+        )
+        (bin_dir / "xcrun").chmod(0o755)
+        (bin_dir / "sudo").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        (bin_dir / "sudo").chmod(0o755)
+        (bin_dir / "sysctl").write_text("#!/bin/sh\necho 4\n", encoding="utf-8")
+        (bin_dir / "sysctl").chmod(0o755)
+        for tool in ("mdutil", "defaults", "pmset"):
+            p = bin_dir / tool
+            p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            p.chmod(0o755)
+
+        # Point SIMBOX_SIMCTL_BIN to a directory (executable bit set) -> must be rejected
+        # and fall back to xcrun simctl!
+        fake_dir = tmp_path / "not-a-file-simctl"
+        fake_dir.mkdir()
+        env = _controlled_bash_env(bin_dir)
+        env["SIMBOX_SIMCTL_BIN"] = str(fake_dir)
+        env["SIMBOX_SSHD_ETC_DIR"] = str(tmp_path / "etc_ssh")
+        env["SIMBOX_GUEST_STATE_DIR"] = str(tmp_path / "state")
+
+        proc = subprocess.run(
+            _bash_compat32_argv("-s", "--"),
+            input=script_text,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=20,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        calls = call_log.read_text(encoding="utf-8")
+        assert "xcrun simctl list devices booted" in calls
+        # When user/ disable succeeds, SIGTERM is sent to BOTH user/ and gui/ domains.
+        assert "launchctl kill SIGTERM user/" in calls
+        assert "launchctl kill SIGTERM gui/" in calls
+
+    def test_wave6_round1_validation_and_timeout_classifier_edge_cases(
+        self, tmp_path: Path
+    ) -> None:
+        from simbox.iphone import (
+            SimulatorDevice,
+            _is_guest_timeout_error,
+            resolve_simulator_device,
+        )
+
+        # 1. resolve_simulator_device honors prefer_booted=False on iPad alias & rejects non-str
+        devices = [
+            SimulatorDevice(
+                udid="11111111-1111-1111-1111-111111111111",
+                name="iPad Pro 13-inch (M5)",
+                state="Shutdown",
+                runtime="com.apple.CoreSimulator.SimRuntime.iOS-27-2",
+                is_available=True,
+            ),
+            SimulatorDevice(
+                udid="22222222-2222-2222-2222-222222222222",
+                name="iPad Pro 13-inch (M5) (16GB)",
+                state="Booted",
+                runtime="com.apple.CoreSimulator.SimRuntime.iOS-27-2",
+                is_available=True,
+            ),
+        ]
+        assert (
+            resolve_simulator_device(devices, "ipad-13", prefer_booted=True).name
+            == "iPad Pro 13-inch (M5) (16GB)"
+        )
+        assert (
+            resolve_simulator_device(devices, "ipad-13", prefer_booted=False).name
+            == "iPad Pro 13-inch (M5)"
+        )
+        with pytest.raises(IphoneBridgeError, match="non-empty UDID"):
+            resolve_simulator_device(devices, 123)  # type: ignore[arg-type]
+
+        # 2. _is_guest_timeout_error matches ONLY anchored exit-124 / guest timeout errors
+        assert _is_guest_timeout_error("SSH command failed (exit 124): timed out")
+        assert _is_guest_timeout_error("SSH command failed (exit 124)")
+        assert _is_guest_timeout_error("simbox: guest command timed out after 60s")
+        assert not _is_guest_timeout_error("SSH command timed out after 70s")
+        assert not _is_guest_timeout_error("SSH streaming command timed out after 70s")
+        assert not _is_guest_timeout_error("SSH command failed (exit 255): connection timed out")
+        assert not _is_guest_timeout_error("SSH command failed (exit 1): stderr mentioned exit 124")
+        assert not _is_guest_timeout_error(
+            "SSH command failed (exit 1): helper reported (exit 124): something"
+        )
+        assert not _is_guest_timeout_error(
+            "SSH command failed (exit 1): An error was encountered processing the command "
+            "(domain=NSPOSIXErrorDomain, code=60): Operation timed out"
+        )
+        assert not _is_guest_timeout_error(
+            "SSH command failed (exit 60): launch timed out waiting for app"
+        )
+        assert not _is_guest_timeout_error(
+            "SSH command failed (exit 1): simbox: guest command timed out"
+        )
+
+        # 2b. _simctl_cmd honors SIMBOX_DISABLE_DIRECT_SIMCTL=1 and SIMBOX_SIMCTL_BIN=xcrun
+        from simbox.iphone import _simctl_cmd
+
+        simctl_snippet = _simctl_cmd("help")
+        assert "SIMBOX_DISABLE_DIRECT_SIMCTL:-0" in simctl_snippet
+        assert "SIMBOX_SIMCTL_BIN:-" in simctl_snippet
+        bin_dir = tmp_path / "simctl_bin"
+        bin_dir.mkdir()
+        (bin_dir / "xcrun").write_text("#!/bin/sh\necho STUB_XCRUN_$*\n", encoding="utf-8")
+        (bin_dir / "xcrun").chmod(0o755)
+        proc_simctl = subprocess.run(
+            _bash_compat32_argv("-c", simctl_snippet),
+            capture_output=True,
+            text=True,
+            env=_controlled_bash_env(bin_dir),
+            timeout=10,
+            check=False,
+        )
+        assert proc_simctl.returncode == 0
+        assert proc_simctl.stdout.strip() == "STUB_XCRUN_simctl help"
+
+        # 3. launch_app does NOT unwedge or retry on SSH transport timeout (exit 255 / host timeout)
+        ssh = MagicMock(spec=GuestSshClient)
+        bridge = IphoneBridge(ssh)
+        ssh.run.side_effect = [SshError("SSH command timed out after 70s")]
+        with pytest.raises(SshError, match="timed out after 70s"):
+            bridge.launch_app(SAMPLE_UDID, "com.x10x.app")
+        assert ssh.run.call_count == 1
+
+        # 4. unwedge_launchers validates oversized ints & bools upfront before ssh.run
+        ssh.reset_mock(side_effect=True)
+        for bad_min in (True, -1, 10**5000):
+            with pytest.raises(IphoneBridgeError, match="min_age_seconds"):
+                bridge.unwedge_launchers(SAMPLE_UDID, min_age_seconds=bad_min)  # type: ignore[arg-type]
+        for bad_rss in (True, 0, -5, 10**5000):
+            with pytest.raises(IphoneBridgeError, match="max_rss_kb"):
+                bridge.unwedge_launchers(SAMPLE_UDID, max_rss_kb=bad_rss)  # type: ignore[arg-type]
+        with pytest.raises(IphoneBridgeError, match="include_daemons"):
+            bridge.unwedge_launchers(SAMPLE_UDID, include_daemons="yes")  # type: ignore[arg-type]
+        ssh.run.assert_not_called()
+
+        # 5. build_reverse_tunnel_argv rejects str/non-iterable port_specs cleanly
+        client = GuestSshClient(SshConfig(port=2222, known_hosts_file=tmp_path / "known_hosts"))
+        for bad_specs in ("8081", 123, b"8081"):
+            with pytest.raises(SshError, match="port specification"):
+                client.build_reverse_tunnel_argv(bad_specs)  # type: ignore[arg-type]
+
+        # 6. wait_ready fails fast on "Too many authentication failures"
+        with (
+            patch.object(
+                client,
+                "run",
+                side_effect=SshError(
+                    "SSH command failed (exit 255): Received disconnect: "
+                    "Too many authentication failures"
+                ),
+            ) as mock_run,
+            pytest.raises(SshError, match="rejected authentication"),
+        ):
+            client.wait_ready(timeout_seconds=120.0, poll_interval=0.0)
+        assert mock_run.call_count == 3
+
+    def test_coderabbit_fixes_booted_ambiguity_lone_udid_preflight_budget_and_bootstrap_timeout(
+        self, tmp_path: Path
+    ) -> None:
+        from simbox.iphone import _build_unwedge_shell_script, parse_unwedge_output
+
+        # 1. _build_unwedge_shell_script refuses unresolved "booted"
+        with pytest.raises(IphoneBridgeError, match="Resolve 'booted'"):
+            _build_unwedge_shell_script(udid="booted")
+
+        # 2. Two booted simulators -> launch_app("booted"), open_url("booted"),
+        # and unwedge_launchers("booted") fail BEFORE sending any kill signals.
+        two_booted_json = json.dumps(
+            {
+                "devices": {
+                    "com.apple.CoreSimulator.SimRuntime.iOS-27-2": [
+                        {
+                            "udid": SAMPLE_UDID,
+                            "name": "iPhone 18 Pro",
+                            "state": "Booted",
+                            "isAvailable": True,
+                        },
+                        {
+                            "udid": SAMPLE_UDID_2,
+                            "name": "iPhone Duo",
+                            "state": "Booted",
+                            "isAvailable": True,
+                        },
+                    ]
+                }
+            }
+        )
+        ssh = MagicMock(spec=GuestSshClient)
+        bridge = IphoneBridge(ssh)
+        for fn in (
+            lambda: bridge.launch_app("booted", "com.x10x.app"),
+            lambda: bridge.open_url("booted", "https://example.com"),
+            lambda: bridge.unwedge_launchers("booted"),
+        ):
+            ssh.reset_mock(side_effect=True)
+            ssh.run.side_effect = [_completed(two_booted_json)]
+            with pytest.raises(IphoneBridgeError, match="Multiple booted"):
+                fn()
+            # Only list_devices ran; zero unwedge/simctl commands were sent!
+            assert ssh.run.call_count == 1
+            assert "list devices --json" in ssh.run.call_args.args[0]
+
+        # 3. Explicit UDID unwedge skips cleanup when lone launchd_sim has NO UUID in argv
+        bin_dir = tmp_path / "lone_bin"
+        bin_dir.mkdir()
+        kill_log = tmp_path / "lone_kill.log"
+        kill_log.write_text("", encoding="utf-8")
+        (bin_dir / "id").write_text("#!/bin/sh\necho 501\n", encoding="utf-8")
+        (bin_dir / "id").chmod(0o755)
+        (bin_dir / "ps").write_text(
+            "#!/bin/sh\n"
+            'case "$*" in\n'
+            "  *comm=*) printf '805 1 501 24000 05:00 /Library/Developer/launchd_sim\\n"
+            "1035 805 501 352 05:06 xpcproxy_sim\\n' ;;\n"
+            "  *args=*) printf '805 1 501 /Library/Developer/launchd_sim\\n"
+            "1035 805 501 xpcproxy_sim UIKitApplication:com.apple.OtherSim\\n' ;;\n"
+            "esac\n",
+            encoding="utf-8",
+        )
+        (bin_dir / "ps").chmod(0o755)
+        log_fn = f'kill() {{ echo "kill $*" >> {shlex.quote(str(kill_log))}; return 0; }}; '
+        proc_lone = subprocess.run(
+            _bash_compat32_argv(
+                "-c",
+                log_fn + _build_unwedge_shell_script(udid=SAMPLE_UDID, include_daemons=True),
+            ),
+            capture_output=True,
+            text=True,
+            env=_controlled_bash_env(bin_dir),
+            timeout=10,
+            check=False,
+        )
+        assert proc_lone.returncode == 0, proc_lone.stderr
+        res_lone = parse_unwedge_output(proc_lone.stdout, SAMPLE_UDID)
+        assert res_lone.killed_pids == ()
+        assert res_lone.scanned == 0
+        assert res_lone.skipped_reason == "no_matching_launchd_sim"
+        assert res_lone.to_dict()["skipped_reason"] == "no_matching_launchd_sim"
+        assert kill_log.read_text(encoding="utf-8") == ""
+
+        # 4. Slow preflight ps scan times out under its own bounded budget and STILL runs launch!
+        slow_bin = tmp_path / "slow_bin"
+        slow_bin.mkdir()
+        (slow_bin / "id").write_text("#!/bin/sh\necho 501\n", encoding="utf-8")
+        (slow_bin / "id").chmod(0o755)
+        (slow_bin / "ps").write_text("#!/bin/sh\nsleep 20\n", encoding="utf-8")
+        (slow_bin / "ps").chmod(0o755)
+        (slow_bin / "xcrun").write_text(
+            "#!/bin/sh\necho LAUNCHED_OK\nexit 0\n",
+            encoding="utf-8",
+        )
+        (slow_bin / "xcrun").chmod(0o755)
+        ssh.reset_mock(side_effect=True)
+        captured_cmds: list[str] = []
+
+        def _capture(cmd: str, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            captured_cmds.append(cmd)
+            return _completed("com.x10x.app: 42\n")
+
+        ssh.run.side_effect = _capture
+        bridge.launch_app(SAMPLE_UDID, "com.x10x.app", timeout=1.0)
+        assert len(captured_cmds) == 1
+        # Run the generated remote command directly with a hung `ps` -> preflight times out in 1s,
+        # `|| true` swallows it, and `xcrun simctl launch` STILL executes and succeeds!
+        proc_slow = subprocess.run(
+            _bash_compat32_argv("-c", captured_cmds[0]),
+            capture_output=True,
+            text=True,
+            env=_controlled_bash_env(slow_bin),
+            timeout=10,
+            check=False,
+        )
+        assert proc_slow.returncode == 0, proc_slow.stderr
+        assert "LAUNCHED_OK" in proc_slow.stdout
+
+        # 5. bootstrap-simulator.sh MUST NOT create a simulator when `list devices --json` fails!
+        bs_res = importlib.resources.files("simbox.guest").joinpath("bootstrap-simulator.sh")
+        with importlib.resources.as_file(bs_res) as bs_path:
+            bs_text = bs_path.read_text(encoding="utf-8")
+        bs_bin = tmp_path / "bs_bin"
+        bs_bin.mkdir()
+        bs_log = tmp_path / "bs_calls.log"
+        bs_log.write_text("", encoding="utf-8")
+        (bs_bin / "xcrun").write_text(
+            f'#!/bin/sh\necho "xcrun $*" >> {shlex.quote(str(bs_log))}\n'
+            'if [ "$2" = "list" ] && [ "$3" = "runtimes" ]; then\n'
+            '  echo \'{"runtimes":[{"identifier":"com.apple.CoreSimulator.SimRuntime.iOS-27-2",'
+            '"name":"iOS 27.2","version":"27.2","isAvailable":true,'
+            '"supportedDeviceTypes":[{"identifier":"com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro",'
+            '"name":"iPhone 18 Pro"}]}]}\'\n'
+            "  exit 0\n"
+            "fi\n"
+            'if [ "$2" = "list" ] && [ "$3" = "devices" ]; then\n'
+            "  exit 1\n"
+            "fi\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        (bs_bin / "xcrun").chmod(0o755)
+        (bs_bin / "sw_vers").write_text("#!/bin/sh\necho 27.2.1\n", encoding="utf-8")
+        (bs_bin / "sw_vers").chmod(0o755)
+        (bs_bin / "uname").write_text("#!/bin/sh\necho arm64\n", encoding="utf-8")
+        (bs_bin / "uname").chmod(0o755)
+        (bs_bin / "xcode-select").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        (bs_bin / "xcode-select").chmod(0o755)
+        (bs_bin / "xcodebuild").write_text("#!/bin/sh\necho Xcode 27.2\n", encoding="utf-8")
+        (bs_bin / "xcodebuild").chmod(0o755)
+        (bs_bin / "sudo").write_text(
+            f'#!/bin/sh\necho "sudo $*" >> {shlex.quote(str(bs_log))}\nexit 1\n',
+            encoding="utf-8",
+        )
+        (bs_bin / "sudo").chmod(0o755)
+        _write_python3_wrapper(bs_bin)
+        bs_env = _controlled_bash_env(bs_bin)
+        bs_proc = subprocess.run(
+            _bash_compat32_argv("-s", "--", "--name", "iPhone 18 Pro"),
+            input=bs_text,
+            capture_output=True,
+            text=True,
+            env=bs_env,
+            timeout=15,
+            check=False,
+        )
+        assert bs_proc.returncode == 0, bs_proc.stderr
+        bs_payload = json.loads(bs_proc.stdout)
+        assert bs_payload["simulator"]["boot_status"] == "device_discovery_failed"
+        assert bs_payload["simulator"]["created"] is False
+        bs_calls = bs_log.read_text(encoding="utf-8")
+        assert "create" not in bs_calls
+        assert "sudo" not in bs_calls
+
+        # 6. When device discovery fails for "booted", launch_app / open_url skip signaling
+        # and still execute the action with "booted", bounded by caller timeout (not 90s).
+        ssh.reset_mock(side_effect=True)
+        ssh.run.side_effect = [
+            SshError("SSH command failed (exit 124): simbox: guest command timed out after 1s"),
+            _completed("com.x10x.app: 77\n"),
+        ]
+        assert bridge.launch_app("booted", "com.x10x.app", timeout=1.0) == "com.x10x.app: 77"
+        assert ssh.run.call_count == 2
+        assert ssh.run.call_args_list[0].kwargs["timeout"] == pytest.approx(11.0)
+        assert "xpcproxy_sim" not in ssh.run.call_args_list[1].args[0]
+        assert "simctl launch booted com.x10x.app" in ssh.run.call_args_list[1].args[0]
+
+        # 7. Two-stage host timeout covers preflight + action + grace + both watchdogs' allowance.
+        ssh.reset_mock(side_effect=True)
+        ssh.run.side_effect = [_completed("com.x10x.app: 88\n")]
+        bridge.launch_app(SAMPLE_UDID, "com.x10x.app", timeout=60.0)
+        assert ssh.run.call_args.kwargs["timeout"] >= 81.0

@@ -48,6 +48,8 @@ def _isolate_host_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iter
         monkeypatch.delenv("CARGO_HOME", raising=False)
         monkeypatch.delenv("CARGO_TARGET_DIR", raising=False)
         monkeypatch.delenv("SIMBOX_SIMCTL_TIMEOUT_SECS", raising=False)
+        monkeypatch.delenv("SIMBOX_SIMCTL_BIN", raising=False)
+        monkeypatch.setenv("SIMBOX_DISABLE_DIRECT_SIMCTL", "1")
         monkeypatch.setenv("SIMBOX_SSHD_ETC_DIR", str(tmp_path / "_isolated_etc_ssh"))
         monkeypatch.setenv("SIMBOX_GUEST_STATE_DIR", str(tmp_path / "_isolated_guest_state"))
         monkeypatch.setattr("simbox.paths._OPT_REIMS_DIR", fake_opt)

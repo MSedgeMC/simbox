@@ -477,18 +477,23 @@ acquire_sshd_lock() {
   acquire_lockdir "privileged" "$1"
 }
 
+LAST_PRIVILEGED_APPLIED=0
+
 run_privileged() {
   local label="$1"
   shift
+  LAST_PRIVILEGED_APPLIED=0
   if [[ "$CURRENT_UID" -eq 0 ]]; then
     if "$@" </dev/null >/dev/null 2>&1; then
       APPLIED+=("$label")
+      LAST_PRIVILEGED_APPLIED=1
     else
       SKIPPED+=("$label (command failed)")
     fi
   elif command -v sudo >/dev/null 2>&1 && sudo -n true </dev/null >/dev/null 2>&1; then
     if sudo -n "$@" </dev/null >/dev/null 2>&1; then
       APPLIED+=("$label")
+      LAST_PRIVILEGED_APPLIED=1
     else
       SKIPPED+=("$label (sudo command failed)")
     fi
@@ -1023,20 +1028,99 @@ SIM_ZERO_LOSS_DAEMONS=(
   "com.apple.geoanalyticsd"
   "com.apple.feedbackd"
   "com.apple.parsecd"
+  "com.apple.parsec-fbf"
   "com.apple.suggestd"
   "com.apple.siriinferenced"
   "com.apple.siriknowledged"
+  "com.apple.siriactionsd"
+  "com.apple.sirittsd"
+  "com.apple.corespeechd"
+  "com.apple.modelcatalogd"
+  "com.apple.intelligenceplatformd"
+  "com.apple.intelligencecontextd"
+  "com.apple.intelligenceflowd"
+  "com.apple.intelligencetasksd"
+  "com.apple.financed"
+  "com.apple.fitnessintelligenced"
+  "com.apple.spotlightknowledged"
+  "com.apple.spotlightknowledged.updater"
 )
 
-if [[ "$SIM_TUNE" -eq 1 ]]; then
+SIMCTL_MODE=""
+SIMCTL_BIN=""
+resolve_simctl_cmd() {
+  SIMCTL_MODE=""
+  SIMCTL_BIN=""
+  local override="${SIMBOX_SIMCTL_BIN:-}"
+  if [[ "$override" == "xcrun" ]]; then
+    if command -v xcrun >/dev/null 2>&1; then
+      SIMCTL_MODE="xcrun"
+      SIMCTL_BIN="xcrun"
+      return 0
+    fi
+    return 1
+  fi
+  if [[ -n "$override" ]]; then
+    if [[ "$override" == */* && -f "$override" && -x "$override" ]]; then
+      SIMCTL_MODE="direct"
+      SIMCTL_BIN="$override"
+      return 0
+    fi
+  fi
+  if [[ "${SIMBOX_DISABLE_DIRECT_SIMCTL:-0}" != "1" ]]; then
+    local direct_bin="/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/Resources/bin/simctl"
+    if [[ -f "$direct_bin" && -x "$direct_bin" ]]; then
+      SIMCTL_MODE="direct"
+      SIMCTL_BIN="$direct_bin"
+      return 0
+    fi
+    local xdp=""
+    if command -v xcode-select >/dev/null 2>&1; then
+      xdp="$(xcode-select -p </dev/null 2>/dev/null || true)"
+    fi
+    if [[ -n "$xdp" && -f "${xdp}/usr/bin/simctl" && -x "${xdp}/usr/bin/simctl" ]]; then
+      SIMCTL_MODE="direct"
+      SIMCTL_BIN="${xdp}/usr/bin/simctl"
+      return 0
+    fi
+  fi
   if command -v xcrun >/dev/null 2>&1; then
+    SIMCTL_MODE="xcrun"
+    SIMCTL_BIN="xcrun"
+    return 0
+  fi
+  return 1
+}
+
+run_simctl_with_timeout() {
+  local secs="$1"
+  shift
+  if [[ "$SIMCTL_MODE" == "direct" ]]; then
+    run_with_timeout "$secs" "$SIMCTL_BIN" "$@"
+  else
+    run_with_timeout "$secs" xcrun simctl "$@"
+  fi
+}
+
+run_simctl_capture_with_timeout() {
+  local secs="$1"
+  shift
+  if [[ "$SIMCTL_MODE" == "direct" ]]; then
+    run_with_timeout_capture "$secs" "$SIMCTL_BIN" "$@"
+  else
+    run_with_timeout_capture "$secs" xcrun simctl "$@"
+  fi
+}
+
+if [[ "$SIM_TUNE" -eq 1 ]]; then
+  if resolve_simctl_cmd; then
     TARGET_SIM_UDIDS=()
     sim_list_timed_out=0
     if [[ -n "$SIM_UDID" ]]; then
       TARGET_SIM_UDIDS+=("$SIM_UDID")
     else
       booted_rc=0
-      run_with_timeout_capture "$SIMCTL_TIMEOUT_SECS" xcrun simctl list devices booted || booted_rc=$?
+      run_simctl_capture_with_timeout "$SIMCTL_TIMEOUT_SECS" list devices booted || booted_rc=$?
       booted_raw="$TIMEOUT_CAPTURED_OUT"
       if [[ "$booted_rc" -eq 124 ]]; then
         sim_list_timed_out=1
@@ -1073,9 +1157,9 @@ if [[ "$SIM_TUNE" -eq 1 ]]; then
       for target_udid in "${TARGET_SIM_UDIDS[@]}"; do
         for svc in "${SIM_ZERO_LOSS_DAEMONS[@]}"; do
           sim_rc=0
-          run_with_timeout "$SIMCTL_TIMEOUT_SECS" xcrun simctl spawn "$target_udid" launchctl disable "user/foreground/$svc" </dev/null >/dev/null 2>&1 || sim_rc=$?
+          run_simctl_with_timeout "$SIMCTL_TIMEOUT_SECS" spawn "$target_udid" launchctl disable "user/foreground/$svc" </dev/null >/dev/null 2>&1 || sim_rc=$?
           if [[ "$sim_rc" -eq 0 ]]; then
-            run_with_timeout "$SIMCTL_TIMEOUT_SECS" xcrun simctl spawn "$target_udid" launchctl remove "$svc" </dev/null >/dev/null 2>&1 || true
+            run_simctl_with_timeout "$SIMCTL_TIMEOUT_SECS" spawn "$target_udid" launchctl remove "$svc" </dev/null >/dev/null 2>&1 || true
             APPLIED+=("sim:${target_udid}:${svc}")
           elif [[ "$sim_rc" -eq 124 ]]; then
             SKIPPED+=("sim:${target_udid}:${svc} (timed out)")
@@ -1086,32 +1170,95 @@ if [[ "$SIM_TUNE" -eq 1 ]]; then
       done
     fi
   else
-    SKIPPED+=("sim:daemons (xcrun not available)")
+    SKIPPED+=("sim:daemons (simctl/xcrun not available)")
   fi
 else
   SKIPPED+=("sim:daemons (disabled via --no-sim-tune)")
 fi
 
 # 6. Lossless macOS background daemon throttling.
+# Note: use `user/<uid>/<svc>` first because `gui/<uid>/<svc>` returns exit 125 on
+# headless macOS SSH sessions with no logged-in Aqua console session; both share the
+# persistent per-user disabled overrides plist (/var/db/com.apple.xpc.launchd/disabled.<uid>.plist).
 MACOS_USER_DAEMONS=(
   "com.apple.photoanalysisd"
   "com.apple.mediaanalysisd"
   "com.apple.triald"
   "com.apple.spotlightknowledged"
+  "com.apple.spotlightknowledged.importer"
+  "com.apple.spotlightknowledged.updater"
   "com.apple.visualintelligenced"
   "com.apple.tipsd"
-  "com.apple.adprivacyd"
+  "com.apple.ap.adprivacyd"
+  "com.apple.corespeechd"
+  "com.apple.ModelCatalogAgent"
+  "com.apple.intelligenceplatformd"
+  "com.apple.intelligencecontextd"
+  "com.apple.intelligenceflowd"
+  "com.apple.intelligencetasksd"
+  "com.apple.financed"
+  "com.apple.siriinferenced"
+  "com.apple.siriknowledged"
+  "com.apple.siriactionsd"
+  "com.apple.suggestd"
+  "com.apple.parsecd"
+  "com.apple.feedbackd"
 )
+
+MACOS_SYSTEM_DAEMONS=(
+  "com.apple.SubmitDiagInfo"
+  "com.apple.corespeechd_system"
+  "com.apple.modelcatalogd"
+  "com.apple.triald.system"
+)
+
+STILL_RUNNING_SYS_DAEMONS=()
+
+disable_macos_user_daemon() {
+  local svc="$1"
+  if launchctl disable "user/${CURRENT_UID}/${svc}" </dev/null >/dev/null 2>&1; then
+    launchctl kill SIGTERM "user/${CURRENT_UID}/${svc}" </dev/null >/dev/null 2>&1 || true
+    launchctl kill SIGTERM "gui/${CURRENT_UID}/${svc}" </dev/null >/dev/null 2>&1 || true
+    APPLIED+=("macos:disable:${svc}")
+    return 0
+  fi
+  if launchctl disable "gui/${CURRENT_UID}/${svc}" </dev/null >/dev/null 2>&1; then
+    launchctl kill SIGTERM "gui/${CURRENT_UID}/${svc}" </dev/null >/dev/null 2>&1 || true
+    APPLIED+=("macos:disable:${svc}")
+    return 0
+  fi
+  SKIPPED+=("macos:disable:${svc} (launchctl disable failed)")
+  return 0
+}
+
+check_still_running_sys_daemon() {
+  local proc_name="$1"
+  local label="$2"
+  if command -v pgrep >/dev/null 2>&1 && pgrep -x "$proc_name" </dev/null >/dev/null 2>&1; then
+    STILL_RUNNING_SYS_DAEMONS+=("$label")
+  fi
+}
 
 if command -v launchctl >/dev/null 2>&1; then
   for svc in "${MACOS_USER_DAEMONS[@]}"; do
-    if launchctl disable "gui/${CURRENT_UID}/${svc}" </dev/null >/dev/null 2>&1; then
-      APPLIED+=("macos:disable:${svc}")
-    else
-      SKIPPED+=("macos:disable:${svc} (launchctl disable failed)")
+    disable_macos_user_daemon "$svc"
+  done
+  for sys_svc in "${MACOS_SYSTEM_DAEMONS[@]}"; do
+    run_privileged "macos:disable:${sys_svc}" launchctl disable "system/${sys_svc}"
+    if [[ "$LAST_PRIVILEGED_APPLIED" -eq 1 ]]; then
+      case "$sys_svc" in
+        com.apple.corespeechd_system)
+          check_still_running_sys_daemon "corespeechd" "$sys_svc"
+          ;;
+        com.apple.modelcatalogd)
+          check_still_running_sys_daemon "modelcatalogd" "$sys_svc"
+          ;;
+        com.apple.triald.system)
+          check_still_running_sys_daemon "triald" "$sys_svc"
+          ;;
+      esac
     fi
   done
-  run_privileged "macos:disable:com.apple.SubmitDiagInfo" launchctl disable system/com.apple.SubmitDiagInfo
 
   # Conditional headless audiomxd tuning: ONLY disable when LC_ALL=C system_profiler
   # positively confirms zero attached audio devices (Audio: + Devices: headers ONLY).
@@ -1121,6 +1268,9 @@ if command -v launchctl >/dev/null 2>&1; then
     audio_out="$TIMEOUT_CAPTURED_OUT"
     if [[ "$audio_rc" -eq 0 ]] && is_confirmed_headless_audio "$audio_out"; then
       run_privileged "macos:disable:com.apple.audiomxd" launchctl disable system/com.apple.audiomxd
+      if [[ "$LAST_PRIVILEGED_APPLIED" -eq 1 ]]; then
+        check_still_running_sys_daemon "audiomxd" "com.apple.audiomxd"
+      fi
     fi
   fi
 else
@@ -1376,5 +1526,11 @@ echo "Skipped/Warnings (${#SKIPPED[@]}):"
 if [[ "${#SKIPPED[@]}" -gt 0 ]]; then
   for item in "${SKIPPED[@]}"; do
     echo "  - $item"
+  done
+fi
+if [[ "${#STILL_RUNNING_SYS_DAEMONS[@]}" -gt 0 ]]; then
+  echo "Reboot note: still-running disabled system daemon(s) under SIP (reboot VM once to reclaim CPU):"
+  for item in "${STILL_RUNNING_SYS_DAEMONS[@]}"; do
+    echo "  ! $item"
   done
 fi

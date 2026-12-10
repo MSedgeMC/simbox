@@ -1292,3 +1292,237 @@ class TestWave2VmLifecycle:
         res = mgr._resolve_vm_toml_ssh_port("nested")
         assert res.port is None
         assert res.network_disabled is False
+
+
+class TestWave6VmRegistryEnrichmentAndAdopt:
+    def test_vm_record_ssh_identity_validation_and_roundtrip(self) -> None:
+        rec = VmRecord(
+            name="macos27",
+            profile="macos27-arm64",
+            arch="arm64",
+            ssh_port=2222,
+            ssh_identity="~/.ssh/simbox_ed25519",
+        )
+        data = rec.to_dict()
+        assert data["ssh_identity"] == "~/.ssh/simbox_ed25519"
+        assert VmRecord.from_dict(data) == rec
+
+        # Legacy v1 state dict without ssh_identity still deserializes cleanly.
+        legacy = {
+            "name": "macos26",
+            "profile": "macos26-x64",
+            "arch": "x86_64",
+            "ssh_port": 2223,
+        }
+        rec_legacy = VmRecord.from_dict(legacy)
+        assert rec_legacy.ssh_identity is None
+        assert "ssh_identity" not in rec_legacy.to_dict()
+
+        for bad_id in ("", "   ", "-oProxyCommand=id", 'a"b', "a%b", "${HOME}/k", "a\nb"):
+            with pytest.raises(VmError, match="ssh_identity"):
+                VmRecord(
+                    name="macos27",
+                    profile="macos27-arm64",
+                    arch="arm64",
+                    ssh_port=2222,
+                    ssh_identity=bad_id,
+                )
+
+    def test_list_vms_enriches_reims_only_from_vm_toml_and_register_existing_vm(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path / "simbox")
+        _install_fake_engine(paths)
+        reims_data = tmp_path / "reims_data"
+        reims_cfg = tmp_path / "reims_cfg"
+        reims_cfg.mkdir()
+        vm_dir = reims_data / "vms" / "macos27"
+        vm_dir.mkdir(parents=True)
+        (vm_dir / "vm.toml").write_text(
+            'name = "macos27"\n'
+            'profile = "vmapple-arm64"\n'
+            "cpus = 4\n"
+            "memory_mib = 8192\n"
+            "\n"
+            "[network]\n"
+            "enabled = true\n"
+            "ssh_port = 2222\n"
+            "\n"
+            "[[network.forwards]]\n"
+            'protocol = "tcp"\n'
+            'bind = "loopback"\n'
+            "host_port = 8081\n"
+            "guest_port = 8081\n",
+            encoding="utf-8",
+        )
+        # Also test a VM with networking disabled -> ssh_port must stay None.
+        net_off_dir = reims_data / "vms" / "offlinevm"
+        net_off_dir.mkdir(parents=True)
+        (net_off_dir / "vm.toml").write_text(
+            'name = "offlinevm"\nprofile = "q35-x86_64"\n'
+            "[network]\nenabled = false\nssh_port = 2299\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(reims_data))
+        monkeypatch.setenv("REIMS_CTL_CONFIG_DIR", str(reims_cfg))
+
+        mgr = VmManager(paths)
+        reims_json = json.dumps(
+            [
+                {"name": "macos27", "dir": str(vm_dir), "state": "stopped", "pid": None},
+                {"name": "offlinevm", "dir": str(net_off_dir), "state": "stopped", "pid": None},
+            ]
+        )
+        with patch("simbox.vm.subprocess.run", return_value=_completed(reims_json)):
+            vms = mgr.list_vms()
+        by_name = {v["name"]: v for v in vms}
+        assert by_name["macos27"]["registered"] is False
+        assert by_name["macos27"]["profile"] == "vmapple-arm64"
+        assert by_name["macos27"]["arch"] == "arm64"
+        assert by_name["macos27"]["ssh_port"] == 2222
+        assert by_name["macos27"]["forwards"] == ["tcp:127.0.0.1:8081-:8081"]
+        assert by_name["offlinevm"]["arch"] == "x86_64"
+        assert by_name["offlinevm"]["ssh_port"] is None
+
+        # Adopt macos27 into state.json via register_existing_vm
+        rec = mgr.register_existing_vm("macos27", ssh_identity="~/.ssh/simbox_ed25519")
+        assert rec.profile == "macos27-arm64"
+        assert rec.arch == "arm64"
+        assert rec.ssh_port == 2222
+        assert rec.ssh_user == "simbox"
+        assert rec.ssh_identity == "~/.ssh/simbox_ed25519"
+        assert rec.forwards == ("tcp:127.0.0.1:8081-:8081",)
+        assert get_vm_record(paths, "macos27") == rec
+
+        # Re-registering preserves created_at and existing ssh_identity when omitted.
+        rec2 = mgr.register_existing_vm("macos27", notes="verified")
+        assert rec2.created_at == rec.created_at
+        assert rec2.ssh_identity == "~/.ssh/simbox_ed25519"
+        assert rec2.notes == "verified"
+
+    def test_list_vms_malformed_dir_network_disabled_and_relative_ssh_identity_anchoring(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path / "simbox")
+        _install_fake_engine(paths)
+        reims_data = tmp_path / "reims_data"
+        reims_cfg = tmp_path / "reims_cfg"
+        reims_cfg.mkdir()
+        off_dir = reims_data / "vms" / "netoff"
+        off_dir.mkdir(parents=True)
+        (off_dir / "vm.toml").write_text(
+            'name = "netoff"\nprofile = "q35-x86_64"\n'
+            "[network]\nenabled = false\nssh_port = 2299\n",
+            encoding="utf-8",
+        )
+        ok_dir = reims_data / "vms" / "okvm"
+        ok_dir.mkdir(parents=True)
+        (ok_dir / "vm.toml").write_text(
+            'name = "okvm"\nprofile = "vmapple-arm64"\n'
+            "[network]\nenabled = true\nssh_port = 2244\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(reims_data))
+        monkeypatch.setenv("REIMS_CTL_CONFIG_DIR", str(reims_cfg))
+        monkeypatch.chdir(tmp_path)
+
+        mgr = VmManager(paths)
+        # Non-string dir (123) must not crash, and network.enabled=false must clear entry.ssh_port.
+        reims_json = json.dumps(
+            [
+                {"name": "baddir", "dir": 123, "state": "stopped", "pid": None},
+                {
+                    "name": "netoff",
+                    "dir": str(off_dir),
+                    "state": "stopped",
+                    "pid": None,
+                    "ssh_port": 2299,
+                },
+            ]
+        )
+        with patch("simbox.vm.subprocess.run", return_value=_completed(reims_json)):
+            vms = mgr.list_vms()
+        by_name = {v["name"]: v for v in vms}
+        assert by_name["baddir"]["dir"] == "123"
+        assert by_name["netoff"]["ssh_port"] is None
+
+        # Relative non-~ ssh_identity is anchored to CWD as an absolute path on persistence.
+        rec = mgr.register_existing_vm("okvm", ssh_identity="keys/simbox_ed25519")
+        assert rec.ssh_identity == str((tmp_path / "keys" / "simbox_ed25519").absolute())
+        assert Path(rec.ssh_identity).is_absolute()
+        assert get_vm_record(paths, "okvm") == rec
+
+        # And VmManager._state_lock is acquired during register_existing_vm.
+        import contextlib
+
+        import simbox.vm as vm_mod
+
+        lock_entered = False
+        orig_lock = vm_mod._state_lock
+
+        @contextlib.contextmanager
+        def _spy_lock(p: SimboxPaths):
+            nonlocal lock_entered
+            lock_entered = True
+            with orig_lock(p):
+                yield
+
+        with patch("simbox.vm._state_lock", side_effect=_spy_lock):
+            mgr.register_existing_vm("okvm", notes="locked")
+        assert lock_entered is True
+
+        # Re-registering an existing macos27-x64-hybrid VM without --profile must preserve
+        # its profile instead of overwriting it with macos26-x64 (both map to q35-x86_64).
+        hybrid_dir = reims_data / "vms" / "hybrid27"
+        hybrid_dir.mkdir(parents=True)
+        (hybrid_dir / "vm.toml").write_text(
+            'name = "hybrid27"\nprofile = "q35-x86_64"\n'
+            "[network]\nenabled = true\nssh_port = 2224\n",
+            encoding="utf-8",
+        )
+        reg_hybrid = mgr.register_existing_vm("hybrid27", profile_name="macos27-x64-hybrid")
+        assert reg_hybrid.profile == "macos27-x64-hybrid"
+        updated_hybrid = mgr.register_existing_vm(
+            "hybrid27", ssh_identity="~/.ssh/simbox_ed25519", notes="keep-hybrid"
+        )
+        assert updated_hybrid.profile == "macos27-x64-hybrid"
+        assert updated_hybrid.arch == "x86_64"
+        assert updated_hybrid.ssh_identity == "~/.ssh/simbox_ed25519"
+        assert updated_hybrid.notes == "keep-hybrid"
+
+        # Stored ssh_port is preserved on unrelated updates even when vm.toml has another port;
+        # explicit ssh_port still overrides it.
+        custom_port_rec = mgr.register_existing_vm("hybrid27", ssh_port=2255)
+        assert custom_port_rec.ssh_port == 2255
+        notes_only_rec = mgr.register_existing_vm("hybrid27", notes="keep-port")
+        assert notes_only_rec.ssh_port == 2255
+
+        # Explicit empty network.forwards = [] clears stale forwards in state.json, whereas
+        # missing forwards metadata preserves existing forwards.
+        (hybrid_dir / "vm.toml").write_text(
+            'name = "hybrid27"\nprofile = "q35-x86_64"\n'
+            "[network]\nenabled = true\nssh_port = 2224\n"
+            '[[network.forwards]]\nprotocol = "tcp"\nbind = "loopback"\n'
+            "host_port = 8081\nguest_port = 8081\n",
+            encoding="utf-8",
+        )
+        with_fwd = mgr.register_existing_vm("hybrid27")
+        assert with_fwd.forwards == ("tcp:127.0.0.1:8081-:8081",)
+
+        # Removing [network.forwards] key -> metadata absent -> preserves existing forwards.
+        (hybrid_dir / "vm.toml").write_text(
+            'name = "hybrid27"\nprofile = "q35-x86_64"\n'
+            "[network]\nenabled = true\nssh_port = 2224\n",
+            encoding="utf-8",
+        )
+        preserved_fwd = mgr.register_existing_vm("hybrid27", notes="missing-fwds-key")
+        assert preserved_fwd.forwards == ("tcp:127.0.0.1:8081-:8081",)
+
+        # Setting explicit forwards = [] -> clears stored forwards!
+        (hybrid_dir / "vm.toml").write_text(
+            'name = "hybrid27"\nprofile = "q35-x86_64"\n'
+            "[network]\nenabled = true\nssh_port = 2224\nforwards = []\n",
+            encoding="utf-8",
+        )
+        cleared_fwd = mgr.register_existing_vm("hybrid27", notes="empty-fwds")
+        assert cleared_fwd.forwards == ()

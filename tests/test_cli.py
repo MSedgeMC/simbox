@@ -1728,3 +1728,216 @@ class TestWave4LazyCliAndIphoneDuoCommands:
             assert main(["iphone", "open-ui", "macos27", "booted", "--timeout", "75"]) == 0
             m_ui.assert_called_once_with("booted", timeout=75.0)
             capsys.readouterr()
+
+
+class TestWave6CliRegisterUnwedgeTunnelAndPosture:
+    def test_cli_vm_register_and_persisted_identity_in_ssh_config(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        simbox_home = tmp_path / "simbox"
+        reims_data = tmp_path / "reims_data"
+        reims_cfg = tmp_path / "reims_cfg"
+        reims_cfg.mkdir()
+        vm_dir = reims_data / "vms" / "macos27"
+        vm_dir.mkdir(parents=True)
+        (vm_dir / "vm.toml").write_text(
+            'name = "macos27"\nprofile = "vmapple-arm64"\n'
+            "[network]\nenabled = true\nssh_port = 2222\n",
+            encoding="utf-8",
+        )
+        key_path = tmp_path / "simbox_ed25519"
+        key_path.write_text("dummy", encoding="utf-8")
+
+        monkeypatch.setenv("SIMBOX_HOME", str(simbox_home))
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(reims_data))
+        monkeypatch.setenv("REIMS_CTL_CONFIG_DIR", str(reims_cfg))
+
+        rc = main(
+            [
+                "vm",
+                "register",
+                "macos27",
+                "--identity",
+                str(key_path),
+                "--json",
+            ]
+        )
+        assert rc == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["ok"] is True
+        assert payload["profile"] == "macos27-arm64"
+        assert payload["ssh_identity"] == str(key_path)
+
+        # Persisted identity is automatically picked up by `simbox iphone ssh-config`.
+        assert main(["iphone", "ssh-config", "macos27"]) == 0
+        stanza = capsys.readouterr().out
+        assert f'IdentityFile "{key_path}"' in stanza
+
+    def test_cli_iphone_unwedge_tunnel_and_posture_flags(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        from simbox.iphone import IphoneBridge, UnwedgeResult
+
+        monkeypatch.setenv("SIMBOX_HOME", str(tmp_path / "simbox"))
+
+        fake_unwedge = UnwedgeResult(
+            target="booted",
+            killed_pids=(1035,),
+            killed_labels=("UIKitApplication:com.apple.Spotlight",),
+            scanned=4,
+        )
+        with patch.object(IphoneBridge, "unwedge_launchers", return_value=fake_unwedge) as m_uw:
+            assert (
+                main(
+                    [
+                        "iphone",
+                        "unwedge",
+                        "macos27",
+                        "booted",
+                        "--min-age",
+                        "20",
+                        "--all-daemons",
+                        "--timeout",
+                        "45",
+                        "--json",
+                    ]
+                )
+                == 0
+            )
+        m_uw.assert_called_once_with(
+            "booted",
+            min_age_seconds=20,
+            max_rss_kb=4096,
+            include_daemons=True,
+            timeout=45.0,
+        )
+        uw_json = json.loads(capsys.readouterr().out)
+        assert uw_json["ok"] is True
+        assert uw_json["killed_count"] == 1
+        assert uw_json["killed_pids"] == [1035]
+
+        # Dual-stack tunnel command rendering (JSON & --print-cmd & --ipv4-only)
+        assert (
+            main(
+                [
+                    "iphone",
+                    "tunnel",
+                    "macos27",
+                    "--port-forward",
+                    "8081",
+                    "--port-forward",
+                    "8000",
+                    "--json",
+                ]
+            )
+            == 0
+        )
+        tun_json = json.loads(capsys.readouterr().out)
+        assert tun_json["ok"] is True
+        assert tun_json["dual_stack"] is True
+        assert "[::1]:8081:127.0.0.1:8081" in tun_json["argv"]
+        assert "127.0.0.1:8000:127.0.0.1:8000" in tun_json["argv"]
+
+        assert (
+            main(
+                [
+                    "iphone",
+                    "tunnel",
+                    "macos27",
+                    "--port-forward",
+                    "8081",
+                    "--ipv4-only",
+                    "--print-cmd",
+                ]
+            )
+            == 0
+        )
+        cmd_out = capsys.readouterr().out
+        assert "127.0.0.1:8081:127.0.0.1:8081" in cmd_out
+        assert "[::1]:8081" not in cmd_out
+
+        # Posture flags & validation
+        with patch.object(IphoneBridge, "set_posture", return_value="ok") as m_post:
+            assert (
+                main(
+                    [
+                        "iphone",
+                        "display",
+                        "macos27",
+                        "iPhone Duo",
+                        "--posture",
+                        "folded",
+                        "--no-wait-boot",
+                        "--settle",
+                        "0.5",
+                    ]
+                )
+                == 0
+            )
+        m_post.assert_called_once_with(
+            "iPhone Duo", "folded", wait_booted=False, settle_seconds=0.5
+        )
+        capsys.readouterr()
+
+        # --no-wait-boot without --posture fails cleanly
+        assert (
+            main(
+                [
+                    "iphone",
+                    "display",
+                    "macos27",
+                    "booted",
+                    "--display",
+                    "cover",
+                    "--power",
+                    "on",
+                    "--no-wait-boot",
+                    "--json",
+                ]
+            )
+            == 1
+        )
+        err_json = json.loads(capsys.readouterr().out)
+        assert err_json["ok"] is False
+        assert "--posture" in err_json["error"]
+
+        # --no-auto-unwedge forwarded on launch and open-url
+        with (
+            patch.object(IphoneBridge, "launch_app", return_value="123") as m_launch,
+            patch.object(IphoneBridge, "open_url", return_value="ok") as m_url,
+        ):
+            assert (
+                main(
+                    [
+                        "iphone",
+                        "launch",
+                        "macos27",
+                        "booted",
+                        "com.x10x.app",
+                        "--no-auto-unwedge",
+                    ]
+                )
+                == 0
+            )
+            assert (
+                main(
+                    [
+                        "iphone",
+                        "open-url",
+                        "macos27",
+                        "booted",
+                        "https://example.com",
+                        "--no-auto-unwedge",
+                    ]
+                )
+                == 0
+            )
+        m_launch.assert_called_once_with("booted", "com.x10x.app", auto_unwedge=False)
+        m_url.assert_called_once_with("booted", "https://example.com", auto_unwedge=False)
+        capsys.readouterr()
