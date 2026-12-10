@@ -707,10 +707,12 @@ class _CgroupFreezeUncertainError(IphoneBridgeError):
         *,
         cgroup_dev: int,
         cgroup_ino: int,
+        cause: BaseException | None = None,
     ) -> None:
         super().__init__(message)
         self.cgroup_dev = cgroup_dev
         self.cgroup_ino = cgroup_ino
+        self.cause = cause
 
 
 def _open_dedicated_cgroup_handles(
@@ -1008,31 +1010,44 @@ def _write_cgroup_freeze_value(
         except OSError as exc:
             raise IphoneBridgeError(f"Failed to write {value!r} to {freeze_file}: {exc}") from exc
 
-        if (
-            value == "1"
-            and wait_frozen_timeout is not None
-            and not _wait_cgroup_frozen(cg_dir_fd, timeout=wait_frozen_timeout)
-        ):
-            undo_ok = False
-            with contextlib.suppress(OSError):
-                os.lseek(fd, 0, os.SEEK_SET)
+        if value == "1" and wait_frozen_timeout is not None:
+
+            def _try_revert_freeze() -> bool:
+                with contextlib.suppress(OSError):
+                    os.lseek(fd, 0, os.SEEK_SET)
+                try:
+                    os.write(fd, b"0\n")
+                    return True
+                except OSError:
+                    return False
+
             try:
-                os.write(fd, b"0\n")
-                undo_ok = True
-            except OSError:
-                undo_ok = False
-            if undo_ok:
-                raise IphoneBridgeError(
+                reached = _wait_cgroup_frozen(cg_dir_fd, timeout=wait_frozen_timeout)
+            except BaseException as wait_exc:
+                if _try_revert_freeze():
+                    raise
+                raise _CgroupFreezeUncertainError(
+                    f"Interrupted while waiting for cgroup {freeze_file.parent} to reach frozen=1 "
+                    "and failed to revert cgroup.freeze to 0; freeze state was recorded so "
+                    f"you can recover with 'simbox turbo thaw {device_name}'",
+                    cgroup_dev=cg_dev,
+                    cgroup_ino=cg_ino,
+                    cause=wait_exc,
+                ) from wait_exc
+
+            if not reached:
+                if _try_revert_freeze():
+                    raise IphoneBridgeError(
+                        f"Timed out waiting for cgroup {freeze_file.parent} to reach frozen=1 "
+                        f"within {wait_frozen_timeout:.1f}s; freeze request was reverted"
+                    )
+                raise _CgroupFreezeUncertainError(
                     f"Timed out waiting for cgroup {freeze_file.parent} to reach frozen=1 "
-                    f"within {wait_frozen_timeout:.1f}s; freeze request was reverted"
+                    "and failed to revert cgroup.freeze to 0; freeze state was recorded so "
+                    f"you can recover with 'simbox turbo thaw {device_name}'",
+                    cgroup_dev=cg_dev,
+                    cgroup_ino=cg_ino,
                 )
-            raise _CgroupFreezeUncertainError(
-                f"Timed out waiting for cgroup {freeze_file.parent} to reach frozen=1 "
-                "and failed to revert cgroup.freeze to 0; freeze state was recorded so "
-                f"you can recover with 'simbox turbo thaw {device_name}'",
-                cgroup_dev=cg_dev,
-                cgroup_ino=cg_ino,
-            )
         return cg_dev, cg_ino
     finally:
         with contextlib.suppress(OSError):
@@ -2057,7 +2072,9 @@ def audit_host_turbo(
         gpu_vendor = "cpu"
 
     applied: list[str] = []
-    if apply_userspace:
+    if gpu_vendor == "unknown":
+        shader_env: dict[str, str] = {}
+    elif apply_userspace:
         shader_env, applied = apply_host_shader_cache(paths, gpu_vendor, driver_name=driver_name)
     else:
         shader_env = build_turbo_gpu_env(paths, gpu_vendor, driver_name=driver_name)
@@ -2065,63 +2082,81 @@ def audit_host_turbo(
     items: list[HostTuneItem] = []
 
     # 1. Persistent Vulkan / Metal shader pipeline cache (vendor-matched + effective env check)
-    env_script = paths.shader_cache_dir / "env.sh"
-    use_nv_cache = "__GL_SHADER_DISK_CACHE_PATH" in shader_env
-    vendor_cache_dir = paths.shader_cache_dir / ("nvidia" if use_nv_cache else "mesa")
-    vendor_env_key = "__GL_SHADER_DISK_CACHE_PATH" if use_nv_cache else "MESA_SHADER_CACHE_DIR"
-    simbox_cache_prepared = (
-        not paths.shader_cache_dir.is_symlink()
-        and env_script.is_file()
-        and not env_script.is_symlink()
-        and vendor_cache_dir.is_dir()
-        and not vendor_cache_dir.is_symlink()
-    )
-    host_env_cache_ready = bool(os.environ.get(vendor_env_key, "").strip())
-    if use_nv_cache:
-        explicit_disable_var = (
-            "__GL_SHADER_DISK_CACHE=0"
-            if os.environ.get("__GL_SHADER_DISK_CACHE", "").strip() == "0"
-            else ""
+    if gpu_vendor == "unknown":
+        items.append(
+            HostTuneItem(
+                key="shader_cache",
+                title="Vulkan Shader Pipeline Cache (UNKNOWN)",
+                status="tunable",
+                summary="Vulkan GPU probe unavailable; skipped shader cache configuration",
+                impact="Cannot configure vendor shader cache until Vulkan GPU detection succeeds",
+                remediation=(
+                    "Install vulkan-tools (vulkaninfo) and GPU Vulkan ICD drivers, "
+                    "then run 'simbox host tune --apply'."
+                ),
+                weight=15,
+            )
         )
     else:
-        mesa_disable_val = os.environ.get("MESA_SHADER_CACHE_DISABLE", "").strip().lower()
-        explicit_disable_var = (
-            f"MESA_SHADER_CACHE_DISABLE={os.environ.get('MESA_SHADER_CACHE_DISABLE', '').strip()}"
-            if mesa_disable_val in {"1", "true", "yes"}
-            else ""
+        env_script = paths.shader_cache_dir / "env.sh"
+        use_nv_cache = "__GL_SHADER_DISK_CACHE_PATH" in shader_env
+        vendor_cache_dir = paths.shader_cache_dir / ("nvidia" if use_nv_cache else "mesa")
+        vendor_env_key = "__GL_SHADER_DISK_CACHE_PATH" if use_nv_cache else "MESA_SHADER_CACHE_DIR"
+        simbox_cache_prepared = (
+            not paths.shader_cache_dir.is_symlink()
+            and env_script.is_file()
+            and not env_script.is_symlink()
+            and vendor_cache_dir.is_dir()
+            and not vendor_cache_dir.is_symlink()
         )
+        host_env_cache_ready = bool(os.environ.get(vendor_env_key, "").strip())
+        if use_nv_cache:
+            explicit_disable_var = (
+                "__GL_SHADER_DISK_CACHE=0"
+                if os.environ.get("__GL_SHADER_DISK_CACHE", "").strip() == "0"
+                else ""
+            )
+        else:
+            mesa_disable_val = os.environ.get("MESA_SHADER_CACHE_DISABLE", "").strip().lower()
+            explicit_disable_var = (
+                f"MESA_SHADER_CACHE_DISABLE="
+                f"{os.environ.get('MESA_SHADER_CACHE_DISABLE', '').strip()}"
+                if mesa_disable_val in {"1", "true", "yes"}
+                else ""
+            )
 
-    cache_enabled = (simbox_cache_prepared or host_env_cache_ready) and not explicit_disable_var
-    if explicit_disable_var:
-        cache_summary = (
-            f"Shader cache prepared ({env_script}) but disabled by {explicit_disable_var}"
-            if simbox_cache_prepared
-            else f"Shader cache explicitly disabled by {explicit_disable_var}"
-        )
-        cache_remediation = f"Unset {explicit_disable_var.split('=', 1)[0]} to enable caching."
-    elif simbox_cache_prepared:
-        cache_summary = f"Persistent shader cache enabled ({env_script})"
-        cache_remediation = ""
-    elif host_env_cache_ready:
-        cache_summary = f"Host {vendor_env_key} configured"
-        cache_remediation = ""
-    else:
-        cache_summary = (
-            f"Default ephemeral cache ({gpu_vendor.upper()}); first-launch Metal shaders recompile"
-        )
-        cache_remediation = "Run 'simbox host tune --apply' (no root required)."
+        cache_enabled = (simbox_cache_prepared or host_env_cache_ready) and not explicit_disable_var
+        if explicit_disable_var:
+            cache_summary = (
+                f"Shader cache prepared ({env_script}) but disabled by {explicit_disable_var}"
+                if simbox_cache_prepared
+                else f"Shader cache explicitly disabled by {explicit_disable_var}"
+            )
+            cache_remediation = f"Unset {explicit_disable_var.split('=', 1)[0]} to enable caching."
+        elif simbox_cache_prepared:
+            cache_summary = f"Persistent shader cache enabled ({env_script})"
+            cache_remediation = ""
+        elif host_env_cache_ready:
+            cache_summary = f"Host {vendor_env_key} configured"
+            cache_remediation = ""
+        else:
+            cache_summary = (
+                f"Default ephemeral cache ({gpu_vendor.upper()}); "
+                "first-launch Metal shaders recompile"
+            )
+            cache_remediation = "Run 'simbox host tune --apply' (no root required)."
 
-    items.append(
-        HostTuneItem(
-            key="shader_cache",
-            title=f"Vulkan Shader Pipeline Cache ({gpu_vendor.upper()})",
-            status="optimal" if cache_enabled else "tunable",
-            summary=cache_summary,
-            impact="Eliminates Metal->SPIR-V pipeline compilation stutters across boots",
-            remediation=cache_remediation,
-            weight=15,
+        items.append(
+            HostTuneItem(
+                key="shader_cache",
+                title=f"Vulkan Shader Pipeline Cache ({gpu_vendor.upper()})",
+                status="optimal" if cache_enabled else "tunable",
+                summary=cache_summary,
+                impact="Eliminates Metal->SPIR-V pipeline compilation stutters across boots",
+                remediation=cache_remediation,
+                weight=15,
+            )
         )
-    )
 
     # 2. Zero-copy GPU buffer sharing (/dev/udmabuf vs NVIDIA direct)
     udmabuf_ok = has_usable_udmabuf()
@@ -2777,8 +2812,16 @@ class NativeTurboClient:
                         cgroup_dev=exc.cgroup_dev,
                         cgroup_ino=exc.cgroup_ino,
                     )
-                    with contextlib.suppress(OSError):
+                    try:
                         atomic_write_json(state_file, uncertain_record.to_dict())
+                    except OSError as save_exc:
+                        raise IphoneBridgeError(
+                            f"Cgroup freeze for {clean_dev!r} could not be confirmed or reverted "
+                            f"and saving recovery state {state_file} failed ({save_exc}); "
+                            f"unfreeze manually with: echo 0 > {cg_file}"
+                        ) from exc
+                    if exc.cause is not None and not isinstance(exc.cause, Exception):
+                        raise exc.cause from exc
                     raise IphoneBridgeError(exc.message) from exc
                 record = FrozenDeviceRecord(
                     device=clean_dev,
@@ -3635,25 +3678,23 @@ class NativeTurboClient:
             neg in lower
             for neg in (
                 "not installed",
+                "not_installed",
+                "not-installed",
+                "uninstalled",
                 "installed: no",
                 "installed: false",
+                "installed: 0",
                 "installed=false",
                 "installed=no",
+                "installed=0",
                 "not found",
                 "no such",
             )
         ):
             return False
-        return any(
-            pos in lower
-            for pos in (
-                "installed: yes",
-                "installed: true",
-                "installed=true",
-                "installed=yes",
-                "installed",
-            )
-        )
+        if re.search(r"\binstalled\s*[:=]\s*(?:yes|true|1)\b", lower):
+            return True
+        return any(line.strip() == "installed" for line in lower.splitlines())
 
     def install_app_smart(
         self,
@@ -3717,6 +3758,9 @@ class NativeTurboClient:
             except (SimboxError, OSError) as exc:
                 _invalidate_app_bundle_cache_entry(self._paths, clean_dev, fp.bundle_name)
                 cache_warning = f"App installed, but cache index update failed: {exc}"
+        elif resolved_app.is_dir():
+            # Installing an uncached/oversized bundle invalidates any prior cache record.
+            _invalidate_app_bundle_cache_entry(self._paths, clean_dev, resolved_app.name)
         result: dict[str, Any] = {
             "device": clean_dev,
             "app_path": str(resolved_app),

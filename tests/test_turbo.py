@@ -1218,3 +1218,135 @@ def test_coderabbit_major_and_minor_turbo_regressions(
     compact_out = capsys.readouterr().out.strip()
     assert "\n" not in compact_out
     assert json.loads(compact_out)["app"] == "SpringBoard"
+
+    # 8. KeyboardInterrupt during _wait_cgroup_frozen reverts cgroup.freeze to 0,
+    #    and failed persistence of uncertain freeze record reports exact manual recovery path!
+    kb_proc = tmp_path / "proc-kb"
+    kb_cg = tmp_path / "cg-kb"
+    kb_uid = os.geteuid()
+    kb_pdir = kb_proc / "61111"
+    kb_pdir.mkdir(parents=True)
+    (kb_pdir / "status").write_text(f"Uid:\t{kb_uid}\t{kb_uid}\t{kb_uid}\t{kb_uid}\n")
+    (kb_pdir / "stat").write_text("61111 (x86sim) S " + " ".join(["0"] * 18) + " 777 0 0\n")
+    (kb_pdir / "cmdline").write_bytes(b"/opt/x86sim/simhost /var/device-a64-kbdev/data\x00")
+    (kb_pdir / "cgroup").write_text("0::/user.slice/x86sim-kbdev.scope\n")
+    kb_leaf = kb_cg / "user.slice" / "x86sim-kbdev.scope"
+    kb_leaf.mkdir(parents=True)
+    kb_freeze = kb_leaf / "cgroup.freeze"
+    kb_freeze.write_text("0\n", encoding="utf-8")
+    (kb_leaf / "cgroup.procs").write_text("61111\n", encoding="utf-8")
+    (kb_leaf / "cgroup.events").write_text("populated 1\nfrozen 0\n", encoding="utf-8")
+
+    with monkeypatch.context() as mp:
+        mp.setattr("simbox.turbo.os.getpid", lambda: 1001)
+        mp.setattr("simbox.turbo.os.getppid", lambda: 1000)
+        mp.setattr(
+            "simbox.x86sim.subprocess.run",
+            lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, '{"processes":[]}', ""),
+        )
+        mp.setattr(
+            "simbox.turbo._wait_cgroup_frozen",
+            lambda *_a, **_kw: (_ for _ in ()).throw(KeyboardInterrupt()),
+        )
+        with pytest.raises(KeyboardInterrupt):
+            client.freeze_device(
+                "kbdev", proc_root=kb_proc, cgroup_root=kb_cg, exclusive_cgroup=True
+            )
+    assert kb_freeze.read_text(encoding="utf-8").strip() == "0"
+    assert not (paths.native_freeze_dir / "kbdev.json").exists()
+
+    # If both revert and state-file save fail, error reports manual echo 0 > <cg_file> recovery!
+    from simbox.turbo import _CgroupFreezeUncertainError
+
+    with monkeypatch.context() as mp:
+        mp.setattr("simbox.turbo.os.getpid", lambda: 1001)
+        mp.setattr("simbox.turbo.os.getppid", lambda: 1000)
+        mp.setattr(
+            "simbox.x86sim.subprocess.run",
+            lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, '{"processes":[]}', ""),
+        )
+        mp.setattr(
+            "simbox.turbo._write_cgroup_freeze_value",
+            lambda *_a, **_kw: (_ for _ in ()).throw(
+                _CgroupFreezeUncertainError("uncertain", cgroup_dev=1, cgroup_ino=2)
+            ),
+        )
+        mp.setattr(
+            "simbox.turbo.atomic_write_json",
+            lambda *_a, **_kw: (_ for _ in ()).throw(OSError("ENOSPC")),
+        )
+        with pytest.raises(IphoneBridgeError, match=r"echo 0 > .*cgroup\.freeze"):
+            client.freeze_device(
+                "kbdev", proc_root=kb_proc, cgroup_root=kb_cg, exclusive_cgroup=True
+            )
+
+    # 9. audit_host_turbo(..., apply_userspace=True, vulkan_probe_ok=False) preserves existing
+    #    env.sh (never clobbers with empty file) and keeps shader_cache tunable.
+    unk_paths = SimboxPaths(tmp_path / "unk-home")
+    unk_paths.shader_cache_dir.mkdir(parents=True)
+    (unk_paths.shader_cache_dir / "mesa").mkdir()
+    existing_env = unk_paths.shader_cache_dir / "env.sh"
+    existing_env.write_text("export MESA_SHADER_CACHE_DIR=/keep\n", encoding="utf-8")
+    with monkeypatch.context() as mp:
+        mp.setattr("simbox.turbo.platform.machine", lambda: "x86_64")
+        rep_unk = audit_host_turbo(unk_paths, gpus=(), apply_userspace=True, vulkan_probe_ok=False)
+    assert rep_unk.gpu_vendor == "unknown"
+    assert rep_unk.applied_actions == ()
+    assert existing_env.read_text(encoding="utf-8") == "export MESA_SHADER_CACHE_DIR=/keep\n"
+    sc_unk = next(it for it in rep_unk.items if it.key == "shader_cache")
+    assert sc_unk.status == "tunable"
+
+    # 10. _is_app_installed_on_device fails closed on negative/ambiguous strings.
+    for fake_out, expected_ok in (
+        ("uninstalled\n", False),
+        ("not_installed\n", False),
+        ("not-installed\n", False),
+        ("installed: 0\n", False),
+        ("installed=0\n", False),
+        ("installed: unknown\n", False),
+        ("installed: yes\n", True),
+        ("installed=true\n", True),
+        ("installed\n", True),
+        ('{"installed": true}\n', True),
+        ('{"installed": false}\n', False),
+    ):
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                "simbox.x86sim.subprocess.run",
+                lambda cmd, _o=fake_out, **_kw: subprocess.CompletedProcess(cmd, 0, _o, ""),
+            )
+            assert client._is_app_installed_on_device("iphone18", "com.example.app") is expected_ok
+
+    # 11. Scan-limit fallback invalidates prior cache so reverting to v1 does NOT wrongly skip!
+    revert_app = tmp_path / "Revert.app"
+    revert_app.mkdir()
+    (revert_app / "Info.plist").write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<plist version="1.0"><dict>'
+        "<key>CFBundleIdentifier</key><string>com.example.revert</string>"
+        "</dict></plist>\n",
+        encoding="utf-8",
+    )
+    (revert_app / "Revert").write_bytes(_make_macho64_bytes(uuid.uuid4()))
+    rev_installs: list[list[str]] = []
+
+    def fake_rev_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        if "app-state" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, "installed: yes\n", "")
+        rev_installs.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, "installed ok\n", "")
+
+    with monkeypatch.context() as mp:
+        mp.setattr("simbox.x86sim.subprocess.run", fake_rev_run)
+        r_v1 = client.install_app_smart("iphone18", revert_app, if_changed=True)
+        assert r_v1["skipped"] is False
+        # Oversized v2 triggers scan-limit fallback and invalidates cached v1!
+        with monkeypatch.context() as mp2:
+            mp2.setattr("simbox.turbo._MAX_BUNDLE_WALK_FILES", 1)
+            r_v2 = client.install_app_smart("iphone18", revert_app, if_changed=True)
+        assert r_v2["skipped"] is False
+        assert r_v2["cache_updated"] is False
+        # Reverting back to v1 MUST reinstall (not skip via stale v1 cache)!
+        r_v1_back = client.install_app_smart("iphone18", revert_app, if_changed=True)
+        assert r_v1_back["skipped"] is False
+    assert len(rev_installs) == 3
