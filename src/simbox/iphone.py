@@ -52,14 +52,20 @@ _CONTROL_SOCKET_PATH_LIMIT = 86
 _MAX_GUEST_SCRIPT_BYTES = 4 * 1024 * 1024  # 4 MiB
 _SIMCTL_LIST_TIMEOUT = 90.0  # Cold-boot simdiskimaged runtime mount can take ~35-45s
 _GUEST_TIMEOUT_GRACE_SECONDS = 10.0
+_GUEST_WATCHDOG_ALLOWANCE_SECONDS = 3.0
+_PRE_UNWEDGE_BUDGET_SECONDS = 5.0
 _MAX_GUEST_TIMEOUT_SECS = 86400 * 7  # 7 days (well under Linux epoll/poll INT32_MAX ms cap)
-_MAX_HOST_SSH_TIMEOUT_SECS = _MAX_GUEST_TIMEOUT_SECS + _GUEST_TIMEOUT_GRACE_SECONDS
+_MAX_HOST_SSH_TIMEOUT_SECS = (
+    _MAX_GUEST_TIMEOUT_SECS
+    + _PRE_UNWEDGE_BUDGET_SECONDS
+    + _GUEST_TIMEOUT_GRACE_SECONDS
+    + (2.0 * _GUEST_WATCHDOG_ALLOWANCE_SECONDS)
+)
 _VALID_POSTURES: frozenset[str] = frozenset({"folded", "unfolded", "both"})
 _MAX_POSTURE_SETTLE_SECONDS = 30.0
 _DEFAULT_POSTURE_SETTLE_SECONDS = 1.0
 _DEFAULT_UNWEDGE_MIN_AGE_SECONDS = 15
 _DEFAULT_UNWEDGE_MAX_RSS_KB = 4096
-_PRE_UNWEDGE_BUDGET_SECONDS = 5.0
 _MAX_UNWEDGE_AGE_SECONDS = 86400
 _MAX_UNWEDGE_RSS_KB = 65536
 _WAIT_READY_AUTH_FAIL_THRESHOLD = 3
@@ -3968,6 +3974,43 @@ class IphoneBridge:
                 )
             raise
 
+    def _resolve_action_target(
+        self,
+        target: str,
+        *,
+        timeout: float,
+        auto_unwedge: bool,
+    ) -> tuple[str, bool]:
+        """Resolve an action target, degrading gracefully on discovery failures for 'booted'."""
+        if target == "booted" and auto_unwedge:
+            lookup_timeout = min(_SIMCTL_LIST_TIMEOUT, timeout)
+            try:
+                devices = (
+                    self.list_devices()
+                    if lookup_timeout == _SIMCTL_LIST_TIMEOUT
+                    else self.list_devices(timeout=lookup_timeout)
+                )
+                resolved = resolve_simulator_device(devices, "booted")
+                return validate_udid(resolved.udid), True
+            except IphoneBridgeError as exc:
+                if "multiple booted" in exc.message.lower():
+                    raise
+                logger.warning(
+                    "Skipping auto-unwedge for 'booted': device discovery unavailable (%s)",
+                    exc.message,
+                )
+                return "booted", False
+            except SshError as exc:
+                logger.warning(
+                    "Skipping auto-unwedge for 'booted': device discovery failed (%s)",
+                    exc.message,
+                )
+                return "booted", False
+        return (
+            self._resolve_target(target, timeout=max(_SIMCTL_LIST_TIMEOUT, timeout)),
+            auto_unwedge,
+        )
+
     def launch_app(
         self,
         target: str,
@@ -3985,10 +4028,10 @@ class IphoneBridge:
         for arg in args:
             if not isinstance(arg, str) or "\x00" in arg:
                 raise IphoneBridgeError(f"Invalid launch argument: {arg!r}")
-        udid = self._resolve_target(
+        udid, effective_unwedge = self._resolve_action_target(
             target,
-            timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout),
-            resolve_booted=auto_unwedge,
+            timeout=clean_timeout,
+            auto_unwedge=auto_unwedge,
         )
         simctl_args = " ".join(
             [
@@ -4000,7 +4043,7 @@ class IphoneBridge:
         )
         launch_cmd = _simctl_cmd(simctl_args)
         wrapped_launch = _wrap_guest_timeout(launch_cmd, clean_timeout)
-        if auto_unwedge:
+        if effective_unwedge:
             pre_budget = min(_PRE_UNWEDGE_BUDGET_SECONDS, max(1.0, clean_timeout))
             pre_unwedge = _build_unwedge_shell_script(
                 min_age_seconds=_DEFAULT_UNWEDGE_MIN_AGE_SECONDS,
@@ -4012,7 +4055,10 @@ class IphoneBridge:
             remote_cmd = f"( {wrapped_pre} ) >/dev/null 2>&1 || true; {wrapped_launch}"
             host_timeout = min(
                 _MAX_HOST_SSH_TIMEOUT_SECS,
-                clean_timeout + pre_budget + _GUEST_TIMEOUT_GRACE_SECONDS,
+                clean_timeout
+                + pre_budget
+                + _GUEST_TIMEOUT_GRACE_SECONDS
+                + (2.0 * _GUEST_WATCHDOG_ALLOWANCE_SECONDS),
             )
         else:
             remote_cmd = wrapped_launch
@@ -4022,7 +4068,7 @@ class IphoneBridge:
             proc = self.ssh.run(remote_cmd, timeout=host_timeout)
             return proc.stdout.strip()
         except SshError as exc:
-            if not (auto_unwedge and _is_guest_timeout_error(exc.message)):
+            if not (effective_unwedge and _is_guest_timeout_error(exc.message)):
                 raise
             try:
                 recovered = self.unwedge_launchers(
@@ -4060,14 +4106,14 @@ class IphoneBridge:
         if not isinstance(auto_unwedge, bool):
             raise IphoneBridgeError(f"auto_unwedge must be a boolean, got {auto_unwedge!r}")
         clean_url = validate_open_url(url)
-        udid = self._resolve_target(
+        udid, effective_unwedge = self._resolve_action_target(
             target,
-            timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout),
-            resolve_booted=auto_unwedge,
+            timeout=clean_timeout,
+            auto_unwedge=auto_unwedge,
         )
         open_cmd = _simctl_cmd(f"openurl {shlex.quote(udid)} {shlex.quote(clean_url)}")
         wrapped_open = _wrap_guest_timeout(open_cmd, clean_timeout)
-        if auto_unwedge:
+        if effective_unwedge:
             pre_budget = min(_PRE_UNWEDGE_BUDGET_SECONDS, max(1.0, clean_timeout))
             pre_unwedge = _build_unwedge_shell_script(
                 min_age_seconds=_DEFAULT_UNWEDGE_MIN_AGE_SECONDS,
@@ -4079,7 +4125,10 @@ class IphoneBridge:
             remote_cmd = f"( {wrapped_pre} ) >/dev/null 2>&1 || true; {wrapped_open}"
             host_timeout = min(
                 _MAX_HOST_SSH_TIMEOUT_SECS,
-                clean_timeout + pre_budget + _GUEST_TIMEOUT_GRACE_SECONDS,
+                clean_timeout
+                + pre_budget
+                + _GUEST_TIMEOUT_GRACE_SECONDS
+                + (2.0 * _GUEST_WATCHDOG_ALLOWANCE_SECONDS),
             )
         else:
             remote_cmd = wrapped_open
@@ -4089,7 +4138,7 @@ class IphoneBridge:
             proc = self.ssh.run(remote_cmd, timeout=host_timeout)
             return proc.stdout.strip() or f"Opened {clean_url} on {udid}"
         except SshError as exc:
-            if not (auto_unwedge and _is_guest_timeout_error(exc.message)):
+            if not (effective_unwedge and _is_guest_timeout_error(exc.message)):
                 raise
             try:
                 recovered = self.unwedge_launchers(

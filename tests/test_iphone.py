@@ -9163,6 +9163,11 @@ class TestWave6SixDeviceMatrixOptimizationsAndUnwedge:
         (bs_bin / "xcode-select").chmod(0o755)
         (bs_bin / "xcodebuild").write_text("#!/bin/sh\necho Xcode 27.2\n", encoding="utf-8")
         (bs_bin / "xcodebuild").chmod(0o755)
+        (bs_bin / "sudo").write_text(
+            f'#!/bin/sh\necho "sudo $*" >> {shlex.quote(str(bs_log))}\nexit 1\n',
+            encoding="utf-8",
+        )
+        (bs_bin / "sudo").chmod(0o755)
         _write_python3_wrapper(bs_bin)
         bs_env = _controlled_bash_env(bs_bin)
         bs_proc = subprocess.run(
@@ -9178,4 +9183,25 @@ class TestWave6SixDeviceMatrixOptimizationsAndUnwedge:
         bs_payload = json.loads(bs_proc.stdout)
         assert bs_payload["simulator"]["boot_status"] == "device_discovery_failed"
         assert bs_payload["simulator"]["created"] is False
-        assert "create" not in bs_log.read_text(encoding="utf-8")
+        bs_calls = bs_log.read_text(encoding="utf-8")
+        assert "create" not in bs_calls
+        assert "sudo" not in bs_calls
+
+        # 6. When device discovery fails for "booted", launch_app / open_url skip signaling
+        # and still execute the action with "booted", bounded by caller timeout (not 90s).
+        ssh.reset_mock(side_effect=True)
+        ssh.run.side_effect = [
+            SshError("SSH command failed (exit 124): simbox: guest command timed out after 1s"),
+            _completed("com.x10x.app: 77\n"),
+        ]
+        assert bridge.launch_app("booted", "com.x10x.app", timeout=1.0) == "com.x10x.app: 77"
+        assert ssh.run.call_count == 2
+        assert ssh.run.call_args_list[0].kwargs["timeout"] == pytest.approx(11.0)
+        assert "xpcproxy_sim" not in ssh.run.call_args_list[1].args[0]
+        assert "simctl launch booted com.x10x.app" in ssh.run.call_args_list[1].args[0]
+
+        # 7. Two-stage host timeout covers preflight + action + grace + both watchdogs' allowance.
+        ssh.reset_mock(side_effect=True)
+        ssh.run.side_effect = [_completed("com.x10x.app: 88\n")]
+        bridge.launch_app(SAMPLE_UDID, "com.x10x.app", timeout=60.0)
+        assert ssh.run.call_args.kwargs["timeout"] >= 81.0
