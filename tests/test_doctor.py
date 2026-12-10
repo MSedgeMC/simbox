@@ -226,9 +226,9 @@ GPU0:
 class TestMountFstypeParsing:
     SAMPLE_MOUNTS = """\
 rootfs / rootfs rw 0 0
-/dev/mapper/omarchy_root / btrfs rw,noatime,subvol=/@ 0 0
-/dev/mapper/omarchy_root /home btrfs rw,noatime,subvol=/@home 0 0
-/dev/nvme0n1p4 /home/ansh/fast xfs rw,noatime 0 0
+/dev/mapper/linux_root / btrfs rw,noatime,subvol=/@ 0 0
+/dev/mapper/linux_root /home btrfs rw,noatime,subvol=/@home 0 0
+/dev/nvme0n1p4 /home/user/fast xfs rw,noatime 0 0
 /dev/sda1 /home2 ext4 rw,relatime 0 0
 /dev/sdb1 /mnt/my\\040drive btrfs rw 0 0
 """
@@ -236,10 +236,10 @@ rootfs / rootfs rw 0 0
     def test_nested_btrfs_and_xfs_longest_match(self) -> None:
         assert parse_mount_fstype(self.SAMPLE_MOUNTS, Path("/var/lib/simbox")) == "btrfs"
         assert (
-            parse_mount_fstype(self.SAMPLE_MOUNTS, Path("/home/ansh/.local/share/simbox"))
+            parse_mount_fstype(self.SAMPLE_MOUNTS, Path("/home/user/.local/share/simbox"))
             == "btrfs"
         )
-        assert parse_mount_fstype(self.SAMPLE_MOUNTS, Path("/home/ansh/fast/vms")) == "xfs"
+        assert parse_mount_fstype(self.SAMPLE_MOUNTS, Path("/home/user/fast/vms")) == "xfs"
 
     def test_prefix_boundary_not_confused(self) -> None:
         assert parse_mount_fstype(self.SAMPLE_MOUNTS, Path("/home2/data")) == "ext4"
@@ -251,15 +251,15 @@ rootfs / rootfs rw 0 0
     def test_handles_double_slash_dotdot_and_relative_paths(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        assert parse_mount_fstype(self.SAMPLE_MOUNTS, Path("//home/ansh/fast")) == "xfs"
-        assert parse_mount_fstype(self.SAMPLE_MOUNTS, Path("/home/ansh/fast/sub/..")) == "xfs"
+        assert parse_mount_fstype(self.SAMPLE_MOUNTS, Path("//home/user/fast")) == "xfs"
+        assert parse_mount_fstype(self.SAMPLE_MOUNTS, Path("/home/user/fast/sub/..")) == "xfs"
         assert parse_mount_fstype(self.SAMPLE_MOUNTS, Path("/home2/..")) == "btrfs"
-        monkeypatch.setattr(Path, "cwd", classmethod(lambda cls: Path("/home/ansh/fast")))
+        monkeypatch.setattr(Path, "cwd", classmethod(lambda cls: Path("/home/user/fast")))
         assert parse_mount_fstype(self.SAMPLE_MOUNTS, Path("vms/disk")) == "xfs"
         assert parse_mount_fstype(self.SAMPLE_MOUNTS, Path("../other")) == "btrfs"
 
     def test_empty_mounts_returns_none(self) -> None:
-        assert parse_mount_fstype("", Path("/home/ansh")) is None
+        assert parse_mount_fstype("", Path("/home/user")) is None
 
 
 class TestLdconfigParsingAndHostLibs:

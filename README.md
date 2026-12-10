@@ -1,93 +1,204 @@
+<div align="center">
+
 # simbox
 
-**Open-source Linux-native Virtual iPhone & macOS 27 Simulator Engine** supporting **Intel, AMD, NVIDIA, and headless CPU (lavapipe)** Linux hosts with two complementary backends:
+**Run Apple’s entire ecosystem at near-native speed on Linux.**
+Unmodified ARM64 **iOS, iPadOS, watchOS, tvOS & visionOS 27.2** simulators (zero macOS VM), full **Mac-free SwiftUI / XCTest / React Native / Flutter** builds, and **instant-wake macOS 26 & 27 KVM** — all from one open-source CLI.
 
-1. **Fast Linux-Native Multi-Platform Apple 27.2 Simulator (`simbox native`, powered by [`x86sim`](https://github.com/x86sim/x86sim))**
-   - Runs Apple's unmodified ARM64 **iOS 27.2, iPadOS 27.2, watchOS 27.2, tvOS 27.2, and visionOS 27.2** Simulators — including **`iPhone 18 Pro`**, **`iPhone 18 Pro Max`**, dual-display foldable **`iPhone Duo`** (`V68.usdz` 3D hinge + cover/inner displays), **`iPad Pro 13-inch (M5)`**, **`Apple Watch Ultra 4 (49mm)`** (with iPhone pairing, Digital Crown & hand gestures), **`Apple TV 4K (4th gen)`** (Siri Remote), and **`Apple Vision Pro`** — directly on **x86-64 Linux** with **zero macOS VM** (**10–30s** warm boot and **1.4–2.8 GiB** RAM for iPhone 18 Pro/Max, iPad Pro, Watch Ultra 4, and Apple TV 4K; **42.29s** warm pre-AOT / **4.89 GiB** RAM for dual-display iPhone Duo; hardware Metal-over-Vulkan).
-   - **Multi-GPU Vulkan support out of the box:**
-     - **NVIDIA** (proprietary / NVK): zero-copy `VK_EXT_external_memory_host` (no `/dev/udmabuf` required).
-     - **AMD** (`RADV` / Mesa): zero-copy `VK_EXT_external_memory_dma_buf` via `/dev/udmabuf` (with automatic copy fallback if unavailable).
-     - **Intel** (`ANV` / Mesa — Iris Xe, Arc, UHD): Vulkan Metal acceleration.
-     - **Headless / CI / No GPU**: bundled `lavapipe` software Vulkan (`--gpu cpu`).
-   - **Multi-distro & container resilient:** rootless user-namespace Darling (zero `sudo`, plus 66 ms warm Linux-native macOS CLI userland), container `nonroot` fallback, and automatic `APPIMAGE_EXTRACT_AND_RUN=1` when `/dev/fuse` is absent.
-   - **ARM64 Linux (`aarch64`) hosts:** `simbox doctor` and `simbox engine install --backend x86sim` detect ARM64 hosts cleanly and guide you to the native KVM `macos27-arm64` profile below.
+[![CI](https://github.com/anshpay/simbox/actions/workflows/ci.yml/badge.svg)](https://github.com/anshpay/simbox/actions/workflows/ci.yml)
+[![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-18181b?style=flat)](https://www.python.org/downloads/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-2952ff?style=flat)](LICENSE)
+[![Linux](https://img.shields.io/badge/platform-Linux%20x86__64%20%7C%20ARM64-2c2c2e?style=flat)](#hardware-portability)
 
-2. **Full macOS VM Backend (`simbox vm`, `simbox iphone`, powered by [`reims-vgpu`](https://github.com/steelbrain/reims-vgpu) + QEMU/KVM + Ambrosia)**
-   - `macos26-x64`: Native AMD-V/Intel VT-x KVM x86-64 macOS 26 (Tahoe) + Vulkan Metal GPU + OpenCore (**16.2s** cold boot to SSH, **46.9 ms** QMP standby at **0.0% CPU**, **316 ms** median instant wake to live SSH, 60 fps Metal, Xcode 26).
-   - `macos27-arm64`: Genuine ARM64 macOS 27 (Golden Gate) via `reims-vgpu` + Ambrosia `vmapple` + hardware Vulkan Metal GPU (native KVM on ARM64 Linux; 4-vCPU MTTCG + 2 GiB TB cache + QMP instant standby/wake on x86-64 Linux).
-   - `macos27-x64-hybrid`: Experimental hybrid driver overlay grafting `ReimsGraphics.kext` + Metal Vulkan bundle onto Darwin 27 x86-64 + OpenCore.
-   - **13 built-in modern Mac display presets** (`simbox profiles presets`: `macbook-air-13`, `macbook-pro-14`, `macbook-pro-16`, `mac-mini`, `imac-24`, `mac-studio`, `studio-display`, `pro-display-xdr`, etc.), multi-vendor GPU/KVM tuning (`doctor` + `vm optimize`), QMP `standby-bench`, headless `screendump` & HID automation, live snapshots, btrfs CoW reflink checkpoints, SSH-backed `simctl`, Metro/Expo port forwarding (`8081`, `19000`, `19001`), and T3 Code SSH Device Host config generation.
+<p>
+  <a href="#benchmarks">Benchmarks</a> ·
+  <a href="#quickstart">Quickstart</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#mac-free-apple-dev-loop">Mac-Free Dev Loop</a> ·
+  <a href="#hardware-portability">Hardware Support</a> ·
+  <a href="docs/MULTI_PLATFORM_NATIVE_SPEED.md">Full Matrix</a>
+</p>
 
-See [docs/MULTI_PLATFORM_NATIVE_SPEED.md](docs/MULTI_PLATFORM_NATIVE_SPEED.md) for the complete live-verified multi-platform benchmark matrix, hardware portability table, and CLI quick reference.
+<br />
 
-## Quickstart: Fast Linux-Native Apple 27.2 Simulators (`x86_64` Linux)
+<table>
+  <tr>
+    <td align="center" width="33%"><img src="docs/assets/boot-collapse.png" alt="simbox Boot Time Collapse" width="100%" /></td>
+    <td align="center" width="33%"><img src="docs/assets/benchmark-matrix.png" alt="simbox Multi-Platform Benchmarks" width="100%" /></td>
+    <td align="center" width="33%"><img src="docs/assets/memory-footprint.png" alt="simbox Zero-VM Memory Footprint" width="100%" /></td>
+  </tr>
+</table>
+
+</div>
+
+---
+
+## Why `simbox`?
+
+Developing and testing Apple apps on Linux usually meant slow nested VMs, 40+ GiB Xcode installations, and 3-minute cold boots. `simbox` combines two complementary backends behind a single zero-dependency Python CLI:
+
+1. **Linux-Native Apple 27.2 Simulators (`simbox native` + `simbox dev` + `simbox turbo`, powered by [`x86sim`](https://github.com/x86sim/x86sim))**
+   - Runs Apple’s unmodified ARM64 **iOS 27.2, iPadOS 27.2, watchOS 27.2, tvOS 27.2, and visionOS 27.2** simulators directly on `x86_64` Linux with **zero macOS VM** and **hardware Metal-over-Vulkan**.
+   - Supports **iPhone 18 Pro**, **iPhone 18 Pro Max**, dual-display foldable **iPhone Duo** (`V68.usdz` 3D hinge + cover/inner displays + `0°`/`90°`/`180°` fold), **iPad Pro 13-inch (M5)**, **Apple Watch Ultra 4 (49mm)** (pairing, Digital Crown, `doubletap`/`wristflick`), **Apple TV 4K (4th gen)** (Siri Remote), and **Apple Vision Pro**.
+   - **Full Mac-free Apple dev loop on Linux:** slim `3.1 GiB` 9-platform Xcode 27.2 Swift SDK, **`1.16s` incremental SwiftUI rebuilds**, **`8.30s` real ARM64 iOS 27.2 `XCTest`**, Swift LLDB (`po`/`expression`), CocoaPods, React Native/Expo, Flutter, and App Store shipping.
+   - **66 ms warm macOS CLI userland** (`plutil`, `otool`, `codesign`, `clang`, `sw_vers`) via rootless Darling (zero `sudo`).
+
+2. **Instant-On Full macOS VM Engine (`simbox vm` + `simbox iphone`, powered by [`reims-vgpu`](https://github.com/steelbrain/reims-vgpu) + QEMU/KVM + Ambrosia)**
+   - **`macos26-x64` (Tahoe KVM):** **16.2s** cold boot to SSH, **46.9 ms** QMP RAM standby at **0.00% CPU**, **316 ms** median instant wake to live SSH, 60 fps Metal, Xcode 26.
+   - **`macos27-arm64` (Golden Gate):** Genuine ARM64 macOS 27 via `reims-vgpu` + Ambrosia `vmapple` + hardware Vulkan Metal (native KVM on `aarch64` Linux; 4-vCPU MTTCG + 2 GiB TB cache + QMP instant standby/wake on `x86_64`).
+   - **13 built-in Mac display presets** (`macbook-air-13`, `macbook-pro-14`, `macbook-pro-16`, `mac-studio`, `studio-display`, `pro-display-xdr`, etc.), btrfs CoW reflink snapshots, SSH `simctl`, Metro/Expo port forwarding, and T3 Code SSH Device Host integration.
+
+---
+
+## Benchmarks
+
+All numbers below were **live-verified** on an ordinary `x86_64` Linux laptop (**AMD Ryzen 7 5800H · 15 GiB RAM · integrated Radeon Vega `RADV RENOIR` + `/dev/udmabuf` · Linux 7.2**):
+
+### Multi-Platform Boot, Wake & Memory
+
+| Platform / Device | Backend | Warm Boot / Wake | RAM / Idle CPU | Verified Capabilities |
+| --- | --- | ---: | ---: | --- |
+| **macOS 26.4 CLI** (`plutil`, `otool`, `codesign`, `clang`) | Zero-VM Darling | **66 ms** | Minimal | Rootless Linux-native macOS CLI userland |
+| **macOS 26.7.3 (Tahoe) KVM** | `reims-vgpu` KVM | **316 ms** wake (`16.2s` cold) | **0.00% CPU** standby | 46.9 ms QMP pause, 60 fps Metal, live `simctl` |
+| **Apple TV 4K (4th gen)** (`tvOS 27.2`) | Zero-VM `x86sim` | **10.24 s** | 1.70 GiB | 4K `3840×2160` Liquid Glass PNGs, Siri Remote |
+| **iPad Pro 13-inch (M5)** (`iPadOS 27.2`) | Zero-VM `x86sim` | **11.28 s** | 2.09 GiB | Portrait/landscape Retina PNG, `pointer`, `trackpad`, `rotate` |
+| **Apple Watch Ultra 4** (`watchOS 27.2`) | Zero-VM `x86sim` | **14.39 s** | 1.36 GiB | **101 ms** Retina PNG, iPhone pairing, Crown, `doubletap` |
+| **iPhone 18 Pro** (`iOS 27.2`, AOT) | Zero-VM `x86sim` | **26.21 s** | 2.57 GiB | **280–394 ms** 3× Retina PNG, 0.87s RN launch, Face ID |
+| **iPhone 18 Pro Max** (`iOS 27.2`, AOT) | Zero-VM `x86sim` | **30.46 s** | 2.84 GiB | **232 ms** Retina PNG, Face ID enroll+match, AX snapshot |
+| **iPhone Duo** (foldable, `iOS 27.2`) | Zero-VM `x86sim` | **42.29 s** | 4.89 GiB | `V68.usdz` 3D hinge, dual `1398×2034` + `2853×2007` PNGs |
+
+### Live End-to-End Mac-Free SwiftUI & XCTest Loop (`iphone18`, iOS 27.2)
+
+| Step | Command | Result | Elapsed |
+| --- | --- | --- | ---: |
+| Scaffold SwiftUI app | `simbox dev new SmokeApp` | SwiftUI project | **0.27 s** |
+| **Incremental Swift rebuild** | `simbox dev build` (warm) | `Build complete!` | **1.16 s** |
+| Cold SwiftUI build | `simbox dev build SmokeApp --device iphone18` | `SmokeApp.app` | **56.34 s** |
+| **ARM64 iOS 27.2 `XCTest`** | `simbox dev test SmokeApp --device iphone18 --xctest` | `1 passed, 0 failed` (`0.011s` in-sim) | **8.30 s** |
+| **3× Retina PNG screenshot** | `simbox native screenshot iphone18` | `1206×2622` Dynamic Island + SwiftUI | **0.28 s** |
+| **Accessibility (AX) snapshot** | `simbox turbo snapshot iphone18 --text` | Live SwiftUI tree (`@e6`, `@e7`) | **0.46 s** |
+| Slim 9-platform Xcode 27.2 SDK | `xtool sdk install --slim` | All 9 Apple SDKs (`ready_sim: true`) | **3.1 GiB** |
+
+> See [docs/MULTI_PLATFORM_NATIVE_SPEED.md](docs/MULTI_PLATFORM_NATIVE_SPEED.md) for the complete methodology, per-platform disk guards, and QEMU `vmapple-arm64` engineering notes.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart TD
+    CLI["simbox CLI<br/>native · dev · turbo · vm · host · doctor"]
+    CLI --> NATIVE["Backend 1: Zero-VM Simulators & Dev<br/>x86sim + Rootless Darling + Swift/xtool"]
+    CLI --> VM["Backend 2: Instant-On macOS VMs<br/>reims-vgpu + QEMU/KVM + Ambrosia vmapple"]
+
+    NATIVE --> SIMS["Unmodified ARM64 Apple 27.2<br/>iOS · iPadOS · watchOS · tvOS · visionOS · iPhone Duo"]
+    VM --> MACOS["Full macOS Guests<br/>macOS 26 Tahoe KVM (316ms wake) · macOS 27 ARM64"]
+
+    SIMS --> HW["Hardware Portability Layer<br/>NVIDIA (host mem) · AMD RADV (udmabuf) · Intel ANV · CPU lavapipe · ARM64 KVM"]
+    MACOS --> HW
+```
+
+---
+
+## Quickstart
+
+### 1. Install `simbox`
+
+Requires **Python 3.12+** on Linux (zero runtime pip dependencies):
+
+```bash
+git clone https://github.com/anshpay/simbox.git
+cd simbox
+pip install -e .
+```
+
+### 2. Boot Your First Zero-VM Apple 27.2 Simulator (`x86_64` Linux)
 
 ```bash
 # 1. Install SHA-256-verified managed x86sim engine into SIMBOX_HOME (pin with --tag if desired)
 simbox engine install --backend x86sim
 
-# 2. Check native x86sim readiness (Darling userns/setuid, Vulkan GPU, limits)
-#    Note: On hosts that block unprivileged user namespaces, follow the x86sim Setup page
-#    to install setuid Darling if `simbox native status` reports Darling is missing.
-#    (Run `simbox doctor` separately when checking full macOS KVM VM prerequisites.)
+# 2. Check native readiness (Darling userns/setuid, Vulkan GPU, limits) & list presets
 simbox native status
-
-# 3. Inspect detected Vulkan GPUs, zero-copy transport, and built-in multi-platform presets
 simbox native gpus
 simbox native presets
 
-# 4. Extract Apple's SimulatorHID & CoreSimulatorBridge from your own Xcode
+# 3. Extract Apple's SimulatorHID & CoreSimulatorBridge from your own Xcode
 #    (supports Xcode.xip, Xcode.app, XcodeSystemResources.pkg, or an existing simbox macOS VM)
 simbox native setup-xcode --xip /path/to/Xcode.xip
-# OR, if you already run a simbox macOS VM with Xcode installed:
+# OR from a local simbox macOS VM:
 simbox native setup-xcode --from-vm macos27
 
-# 5. Fetch Apple Simulator Runtimes (no Apple ID required; per-platform disk guards)
-simbox native runtime fetch 24B8117        # iOS / iPadOS 27.2 (iPhone 18 Pro/Max, iPad Pro M5)
-# simbox native runtime fetch 24B91016s    # iPhone Duo (dual-display foldable)
+# 4. Fetch Apple Simulator Runtimes (no Apple ID required; built-in disk guards)
+simbox native runtime fetch 24B8117        # iOS / iPadOS 27.2 (shared by iPhone 18 & iPad Pro M5)
+# simbox native runtime fetch 24B91016s    # iPhone Duo (foldable dual-display)
 # simbox native runtime fetch 24S118       # watchOS 27.2 (Apple Watch Ultra 4 / Series 12)
 # simbox native runtime fetch 24K150       # tvOS 27.2 (Apple TV 4K)
 
-# 6. Create, boot, drive, screenshot, and benchmark (~10–30s warm boot)
+# 5. Create, boot, screenshot, and benchmark (~10–30s warm boot)
 simbox native create iphone18max --preset iphone-18-pro-max --gpu auto
 simbox native boot iphone18max
 simbox native screenshot iphone18max --out /tmp/iphone18max.png
 simbox native benchmark iphone18max
 ```
 
-## Multi-Tier Turbo Engine & Mac-Free Dev Toolchain (`simbox host`, `simbox turbo`, `simbox dev`)
+---
+
+## Mac-Free Apple Dev Loop (`simbox dev` & `simbox turbo`)
 
 ```bash
-# Audit & tune Linux host performance across Intel / AMD / NVIDIA / ARM64 (persistent Vulkan shader cache)
+# Audit & tune Linux host performance (Intel / AMD / NVIDIA / ARM64 + persistent Vulkan shader cache)
 simbox host tune --apply
 
-# Instant <300ms wake via zero-CPU device freeze/thaw & warm KSM device pools
-simbox turbo freeze iphone18
-simbox turbo thaw iphone18
-simbox turbo pool up 2 --model "iPhone 18 Pro" --preset lean
-simbox turbo pool take --ttl 1800
-
-# Instant reflink saved states, 10-35ms AX snapshots, live H.264 browser view, & pixel diffing
-simbox turbo saved save iphone18 logged-in
-simbox turbo snapshot iphone18 --compact
-simbox turbo serve start --listen 127.0.0.1:8080
-simbox turbo compare iphone18 --baseline baseline.png --diff diff.png
-
-# Translator performance presets, Instruments-style CPU profiling, & Mach-O LC_UUID smart installs
-simbox turbo translator preset iphone18 performance
-simbox turbo app-cache install iphone18 ./MyApp.app --if-changed
-simbox turbo profile iphone18 com.example.app --secs 10 --format speedscope --out profile.json
-
-# Complete Mac-free Apple app development on Linux (Swift, xtool, iOS SDK, XCTest, RN/Expo, shipping)
+# Complete Mac-free Apple app development on Linux (Swift, xtool, 9-platform SDK, XCTest, RN/Expo, Flutter)
 simbox dev status
 simbox dev setup all --xip /path/to/Xcode.xip
-simbox dev build ./MyApp --device iphone18
-simbox dev xctest iphone18 --spm ./MyApp
+simbox dev new MyApp
+simbox dev build ./MyApp --device iphone18max
+simbox dev test ./MyApp --device iphone18max --xctest
 simbox dev ship ./MyApp --upload
+
+# Instant <300ms wake via zero-CPU freeze/thaw, warm KSM pools, AX snapshots & H.264 browser view
+simbox turbo freeze iphone18max
+simbox turbo thaw iphone18max
+simbox turbo pool up 2 --model "iPhone 18 Pro" --preset lean
+simbox turbo snapshot iphone18max --compact
+simbox turbo serve start --listen 127.0.0.1:8080
+simbox turbo profile iphone18max com.example.app --secs 10 --format speedscope --out profile.json
 ```
 
-## Security, Licensing & Hygiene
+### Instant-On macOS VMs (`simbox vm`)
 
-- `simbox` invokes external engines (`reims-ctl`, `x86sim`) strictly out-of-process. Managed downloads installed via `simbox engine install` verify SHA-256 checksums (pass `--tag <TAG>` to pin an exact release; omitting `--tag` selects an eligible published release). If you supply an external binary via `SIMBOX_X86SIM_BIN`, `PATH`, or XDG data directories, verify its provenance and checksum yourself.
-- Never commit Apple credentials, tokens, macOS disk images, IPSWs, `Xcode.xip`, Apple simulator parts (`SimulatorHID`, `CoreSimulatorBridge`, `V68.usdz`), or third-party client data.
-- Keep all downloaded engines, IPSWs, runtimes, and VM disks outside git under `SIMBOX_HOME` / XDG data directories.
+```bash
+simbox doctor
+simbox profiles presets
+simbox vm create macos26 --profile macos26-x64 --resolution macbook-pro-14
+simbox vm start macos26
+
+# Zero-CPU QMP RAM standby (~46 ms) + sub-second wake (~316 ms median to live SSH)
+simbox vm standby macos26
+simbox vm wake macos26 --wait-ssh --pin
+simbox vm standby-bench macos26 --wait-ssh
+```
+
+---
+
+## Hardware Portability
+
+`simbox` never hardcodes a single GPU vendor or CPU architecture:
+
+| Host Hardware | Simulator Backend (`simbox native`) | macOS VM Backend (`simbox vm`) | Automatic Host Tuning |
+| --- | --- | --- | --- |
+| **NVIDIA GPU** (`x86_64`) | Zero-copy `VK_EXT_external_memory_host` (no `/dev/udmabuf` needed) | `reims-vgpu` Vulkan Metal + KVM | Persistent 4 GiB NVIDIA shader cache |
+| **AMD GPU (`RADV`)** (`x86_64`) | Zero-copy `VK_EXT_external_memory_dma_buf` via `/dev/udmabuf` | `reims-vgpu` Vulkan Metal + KVM | Mesa 4 GiB shader cache + `kvm_amd.avic` probe |
+| **Intel GPU (`ANV`)** (`x86_64`) | Vulkan Metal acceleration (`Iris Xe`, `Arc`, `UHD`) | `reims-vgpu` Vulkan Metal + KVM | Mesa 4 GiB shader cache + APICv / EPT probe |
+| **Headless / CI CPU** (`x86_64`) | Bundled `lavapipe` software Vulkan (`--gpu cpu`) | Headless QEMU (`--headless`, QMP `screendump`) | Works without `/dev/dri` or `/dev/fuse` |
+| **ARM64 Linux** (`aarch64`) | Cleanly detects `aarch64` and routes to native KVM `macos27-arm64` | **Native ARM64 KVM** `macos27-arm64` + Metal | Detects native `aarch64` KVM automatically |
+
+---
+
+## Security, Legal & Licensing
+
+- **MIT Licensed:** `simbox` itself is open-source under the [MIT License](LICENSE).
+- **No proprietary Apple software bundled:** `simbox` does not distribute macOS, Xcode, Apple SDKs, IPSWs, `SimulatorHID`, `CoreSimulatorBridge`, or `V68.usdz`. Users supply their own Xcode / Apple assets in compliance with Apple’s license terms, and all runtime/VM artifacts remain outside git under `SIMBOX_HOME` / XDG data directories.
+- **Provenance & Safety:** External engines (`x86sim`, `reims-ctl`) are invoked strictly out-of-process. Managed installs verify SHA-256 checksums (pin exact releases with `--tag`). See [SECURITY.md](SECURITY.md) and [CONTRIBUTING.md](CONTRIBUTING.md) for details.

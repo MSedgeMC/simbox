@@ -1,0 +1,33 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in simbox
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction Steps
+      placeholder: |
+        1. Run `simbox ...`
+        2. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Host Environment
+      description: Paste relevant output from `simbox doctor` or `simbox native status` (redact any personal paths/tokens).
+      placeholder: |
+        - OS / Distro:
+        - Kernel:
+        - CPU / Arch (`x86_64` / `aarch64`):
+        - GPU (NVIDIA / AMD / Intel / CPU):
+        - Python version:
+    validations:
+      required: true

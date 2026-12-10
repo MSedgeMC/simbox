@@ -22,6 +22,20 @@ Measured empirically on an `x86_64` Linux host (AMD Ryzen 7 5800H, integrated AM
 
 > **Shared runtime benefit:** `iPhone 18 Pro`, `iPhone 18 Pro Max`, `iPad Pro 13-inch (M5)`, `iPad Pro 11-inch (M5)`, `iPad Air`, and `iPad mini` all share the single `24B8117` runtime and its shared AOT image — zero extra runtime disk space per additional iPhone/iPad device.
 
+### 1.1 Live-Verified Mac-Free SwiftUI & XCTest Loop (`simbox dev`)
+
+Measured end-to-end on the same `x86_64` Linux host using the slim `3.1 GiB` 9-platform Xcode 27.2 Swift SDK (`xtool sdk install --slim`, Swift `6.4.3`, Swift LLDB `21.0.0`, zero macOS VM running):
+
+| Step | Command | Result | Elapsed |
+| --- | --- | --- | ---: |
+| Scaffold SwiftUI app | `simbox dev new SmokeApp` | SwiftUI project (`rc=0`) | **0.27 s** |
+| Cold SwiftUI build | `simbox dev build SmokeApp --device iphone18` | `SmokeApp.app` | **56.34 s** |
+| **Incremental Swift rebuild** | `simbox dev build` (warm) | `Build complete!` | **1.16 s** |
+| **ARM64 iOS 27.2 `XCTest`** | `simbox dev test SmokeApp --device iphone18 --xctest` | `1 passed, 0 failed` (`0.011s` in-sim) | **8.30 s** |
+| **3× Retina PNG screenshot** | `simbox native screenshot iphone18` | `1206×2622` Dynamic Island + SF Symbols Globe + SwiftUI | **0.28 s** |
+| **Accessibility (AX) snapshot** | `simbox turbo snapshot iphone18 --text` | Live SwiftUI AX tree (`@e6`, `@e7`) | **0.46 s** |
+| Warm install + launch | `simbox dev run SmokeApp --device iphone18 --no-build` | Live PID on iOS 27.2 | **41.90 s** |
+
 ---
 
 ## 2. Open-Source Hardware Portability Matrix
