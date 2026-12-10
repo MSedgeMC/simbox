@@ -3,11 +3,11 @@
 # simbox
 
 **Run Apple’s entire ecosystem at near-native speed on Linux.**
-Unmodified ARM64 **iOS, iPadOS, watchOS, tvOS & visionOS 27.2** simulators (zero macOS VM), full **Mac-free SwiftUI / XCTest / React Native / Flutter** builds, and **instant-wake macOS 26 & 27 KVM** — all from one open-source CLI.
+Unmodified ARM64 **iOS, iPadOS, watchOS, tvOS & visionOS 27.2** simulators (zero macOS VM), full **Mac-free SwiftUI / XCTest / React Native / Flutter** builds, and **instant-wake macOS 26 & 27 KVM** — all from one source-available CLI *(non-commercial use only)*.
 
 [![CI](https://github.com/anshpay/simbox/actions/workflows/ci.yml/badge.svg)](https://github.com/anshpay/simbox/actions/workflows/ci.yml)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-18181b?style=flat)](https://www.python.org/downloads/)
-[![License: MIT](https://img.shields.io/badge/license-MIT-2952ff?style=flat)](LICENSE)
+[![License: Non-Commercial](https://img.shields.io/badge/license-Non--Commercial-2952ff?style=flat)](LICENSE)
 [![Linux](https://img.shields.io/badge/platform-Linux%20x86__64%20%7C%20ARM64-2c2c2e?style=flat)](#hardware-portability)
 
 <p>
@@ -239,6 +239,7 @@ simbox vm standby-bench macos26 --wait-ssh
 
 ## Security, Legal & Licensing
 
-- **MIT Licensed:** `simbox` itself is open-source under the [MIT License](LICENSE).
-- **No proprietary Apple software bundled:** `simbox` does not distribute macOS, Xcode, Apple SDKs, IPSWs, `SimulatorHID`, `CoreSimulatorBridge`, or `V68.usdz`. Users supply their own Xcode / Apple assets in compliance with Apple’s license terms, and all runtime/VM artifacts remain outside git under `SIMBOX_HOME` / XDG data directories.
-- **Provenance & Safety:** External engines (`x86sim`, `reims-ctl`) are invoked strictly out-of-process. Managed installs verify SHA-256 checksums (pin exact releases with `--tag`). See [SECURITY.md](SECURITY.md) and [CONTRIBUTING.md](CONTRIBUTING.md) for details.
+- **Non-Commercial License Only:** `simbox` is source-available for **personal, educational, academic, and non-commercial research use only** under [LICENSE](LICENSE). Commercial use (paid products, commercial CI/build farms, SaaS, enterprise tooling, or consulting) is prohibited without prior written permission.
+- **Independent Project & Trademark Notice:** `simbox` is an independent project and is **not affiliated with, endorsed by, or sponsored by Apple Inc.** Apple, macOS, iOS, iPadOS, watchOS, tvOS, visionOS, iPhone, iPad, Apple Watch, Apple TV, Apple Vision Pro, Xcode, Swift, SwiftUI, and Metal are trademarks or registered trademarks of Apple Inc. See [NOTICE.md](NOTICE.md).
+- **No Proprietary Apple Software Distributed:** This repository contains only original Python CLI/orchestration code. It does **not** bundle, mirror, or distribute macOS, Xcode, Apple SDKs, IPSWs, simulator runtimes, `SimulatorHID`, `CoreSimulatorBridge`, `*.usdz` models, credentials, or DRM-circumvention tools. Users are solely responsible for obtaining any Apple software through official channels and complying with Apple’s Software License Agreements.
+- **Provenance & Safety:** External engines (`x86sim`, `reims-ctl`) are invoked strictly out-of-process. Managed installs verify SHA-256 checksums (pin exact releases with `--tag`). See [SECURITY.md](SECURITY.md) and [CONTRIBUTING.md](CONTRIBUTING.md).
