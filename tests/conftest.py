@@ -79,4 +79,19 @@ def _isolate_host_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iter
         monkeypatch.setattr("simbox.x86sim._LIBFUSE2_FALLBACK_PATHS", ())
         monkeypatch.setattr("simbox.x86sim._LDCONFIG_FALLBACK_PATHS", ())
         monkeypatch.setattr("simbox.x86sim.shutil.which", lambda _name: None)
+        monkeypatch.delenv("MESA_SHADER_CACHE_DIR", raising=False)
+        monkeypatch.delenv("__GL_SHADER_DISK_CACHE_PATH", raising=False)
+        monkeypatch.setattr("simbox.turbo._PROC_ROOT", tmp_path / "_isolated_proc")
+        monkeypatch.setattr("simbox.turbo._PROC_CPUINFO", tmp_path / "_isolated_proc_cpuinfo")
+        monkeypatch.setattr("simbox.turbo._PROC_SWAPS", tmp_path / "_isolated_proc_swaps")
+        monkeypatch.setattr("simbox.turbo._PROC_MOUNTS", tmp_path / "_isolated_proc_mounts")
+        monkeypatch.setattr("simbox.turbo._SYS_CGROUP_ROOT", tmp_path / "_isolated_cgroup")
+        monkeypatch.setattr("simbox.turbo._SYS_KSM_DIR", fake_sys / "ksm")
+        monkeypatch.setattr("simbox.turbo._SYS_THP_ENABLED", fake_sys / "thp_enabled")
+        monkeypatch.setattr("simbox.turbo._SYS_KVM_AMD_AVIC", fake_sys / "kvm_amd_avic")
+        monkeypatch.setattr("simbox.turbo._SYS_KVM_INTEL_APICV", fake_sys / "kvm_intel_apicv")
+        monkeypatch.setattr(
+            "simbox.turbo._PROC_IO_URING_DISABLED", tmp_path / "_isolated_io_uring_disabled"
+        )
+        monkeypatch.setattr("simbox.turbo._DEV_KVM", tmp_path / "_isolated_dev_kvm")
         yield

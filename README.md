@@ -41,11 +41,42 @@ simbox native runtime list ios
 simbox native runtime fetch 24B8117        # iPhone 18 Pro / iPad Pro M5
 # simbox native runtime fetch 24B91016s    # iPhone Duo (dual-display foldable)
 
-# 6. Create, boot, screenshot, and benchmark (~14s boot, ~1 GiB RAM)
+# 6. Create, boot, screenshot, and benchmark (~14-26s boot, ~1-2.5 GiB RAM)
 simbox native create iphone18 --model "iPhone 18 Pro" --gpu auto
 simbox native boot iphone18
 simbox native screenshot iphone18 --out /tmp/iphone18.png
 simbox native benchmark iphone18
+```
+
+## Multi-Tier Turbo Engine & Mac-Free Dev Toolchain (`simbox host`, `simbox turbo`, `simbox dev`)
+
+```bash
+# Audit & tune Linux host performance across Intel / AMD / NVIDIA / ARM64 (persistent Vulkan shader cache)
+simbox host tune --apply
+
+# Instant <300ms wake via zero-CPU device freeze/thaw & warm KSM device pools
+simbox turbo freeze iphone18
+simbox turbo thaw iphone18
+simbox turbo pool up 2 --model "iPhone 18 Pro" --preset lean
+simbox turbo pool take --ttl 1800
+
+# Instant reflink saved states, 10-35ms AX snapshots, live H.264 browser view, & pixel diffing
+simbox turbo saved save iphone18 logged-in
+simbox turbo snapshot iphone18 --compact
+simbox turbo serve start --listen 127.0.0.1:8080
+simbox turbo compare iphone18 --baseline baseline.png --diff diff.png
+
+# Translator performance presets, Instruments-style CPU profiling, & Mach-O LC_UUID smart installs
+simbox turbo translator preset iphone18 performance
+simbox turbo app-cache install iphone18 ./MyApp.app --if-changed
+simbox turbo profile iphone18 com.example.app --secs 10 --format speedscope --out profile.json
+
+# Complete Mac-free Apple app development on Linux (Swift, xtool, iOS SDK, XCTest, RN/Expo, shipping)
+simbox dev status
+simbox dev setup all --xip /path/to/Xcode.xip
+simbox dev build ./MyApp --device iphone18
+simbox dev xctest iphone18 --spm ./MyApp
+simbox dev ship ./MyApp --upload
 ```
 
 ## Security, Licensing & Hygiene

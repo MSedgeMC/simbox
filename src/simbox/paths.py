@@ -231,6 +231,18 @@ class SimboxPaths:
         return self.home / "logs"
 
     @property
+    def native_freeze_dir(self) -> Path:
+        return self.home / "native-freeze"
+
+    @property
+    def app_aot_cache_dir(self) -> Path:
+        return self.home / "app-aot-cache"
+
+    @property
+    def shader_cache_dir(self) -> Path:
+        return self.home / "shader-cache"
+
+    @property
     def state_file(self) -> Path:
         return self.home / "state.json"
 

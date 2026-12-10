@@ -1,0 +1,2864 @@
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import hashlib
+import json
+import logging
+import math
+import os
+import platform
+import re
+import shlex
+import signal
+import stat
+import struct
+import time
+import uuid
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from simbox.errors import HostCheckError, IphoneBridgeError, SimboxError
+from simbox.paths import SimboxPaths, atomic_write_json, atomic_write_text
+from simbox.x86sim import (
+    DEFAULT_X86SIM_TIMEOUT,
+    _run_x86sim,
+    _strict_json_loads,
+    _validate_bundle_id,
+    _validate_device_name,
+    _validate_model_name,
+    _validate_non_neg_int,
+    _validate_path,
+    _validate_timeout,
+    _validate_url,
+    classify_gpu_vendor,
+    has_usable_udmabuf,
+    resolve_x86sim_binary,
+)
+
+logger = logging.getLogger(__name__)
+
+# System probe paths (module-level constants so unit tests isolate completely from host).
+_PROC_ROOT = Path("/proc")
+_PROC_CPUINFO = Path("/proc/cpuinfo")
+_PROC_SWAPS = Path("/proc/swaps")
+_PROC_MOUNTS = Path("/proc/self/mounts")
+_SYS_CGROUP_ROOT = Path("/sys/fs/cgroup")
+_SYS_KSM_DIR = Path("/sys/kernel/mm/ksm")
+_SYS_THP_ENABLED = Path("/sys/kernel/mm/transparent_hugepage/enabled")
+_SYS_KVM_AMD_AVIC = Path("/sys/module/kvm_amd/parameters/avic")
+_SYS_KVM_INTEL_APICV = Path("/sys/module/kvm_intel/parameters/enable_apicv")
+_PROC_IO_URING_DISABLED = Path("/proc/sys/kernel/io_uring_disabled")
+_DEV_KVM = Path("/dev/kvm")
+
+_MAX_FREEZE_STATE_BYTES = 128 * 1024
+_MAX_AOT_CACHE_INDEX_BYTES = 2 * 1024 * 1024
+_MAX_AOT_CACHE_ENTRIES = 128
+_MAX_BUNDLE_WALK_FILES = 4096
+_MAX_BUNDLE_HASH_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB safety cap
+_MAX_MACHO_HEADER_BYTES = 256 * 1024
+_MAX_FAT_SLICES = 16
+_MAX_MACHO_LOAD_COMMANDS = 512
+
+# Mach-O magic constants & LC_UUID command ID
+_MH_MAGIC = 0xFEEDFACE
+_MH_CIGAM = 0xCEFAEDFE
+_MH_MAGIC_64 = 0xFEEDFACF
+_MH_CIGAM_64 = 0xCFFAEDFE
+_FAT_MAGIC = 0xCAFEBABE
+_FAT_CIGAM = 0xBEBAFECA
+_FAT_MAGIC_64 = 0xCAFEBABF
+_FAT_CIGAM_64 = 0xBFBAFECA
+_LC_UUID = 0x1B
+
+# Strict single-token validators (no overlapping quantifiers; O(N) guaranteed).
+_SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+_LIMIT_VALUE_RE = re.compile(r"^[A-Za-z0-9._%:/-]{0,64}\Z")
+_DURATION_RE = re.compile(r"^[1-9][0-9]{0,5}(?:[smhd])?\Z")
+_LISTEN_ADDR_RE = re.compile(r"^[A-Za-z0-9.:\[\]-]{1,128}\Z")
+_TRANSLATOR_KEY_RE = re.compile(r"^X86SIM_A64_[A-Z0-9_]{1,64}\Z")
+_TRANSLATOR_VAL_RE = re.compile(r"^[A-Za-z0-9._:/-]{0,128}\Z")
+_FEATURE_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}\Z")
+_FILTER_TOKEN_RE = re.compile(r"^[^\x00-\x1f\x7f]{1,256}\Z")
+_LOCALE_RE = re.compile(
+    r"^[A-Za-z]{2,8}(?:[_-][A-Za-z0-9]{1,8}){0,3}(?:,[A-Za-z0-9_-]{2,16}){0,6}\Z"
+)
+_TIMEZONE_RE = re.compile(r"^[A-Za-z0-9_./+-]{1,64}\Z")
+_LAT_LON_RE = re.compile(r"^-?[0-9]{1,3}(?:\.[0-9]{1,8})?,-?[0-9]{1,3}(?:\.[0-9]{1,8})?\Z")
+_THRESHOLD_RE = re.compile(r"^[0-9]{1,7}(?:\.[0-9]{1,4})?%?\Z")
+_FEATURE_LINE_RE = re.compile(
+    r"^\[([ xX])\]\s+([a-z][a-z0-9_-]*)\s+~\s*([0-9]+)\s*MB\s+\(([^)]+)\)\s+(.+)$"
+)
+
+_VALID_POOL_PRESETS: frozenset[str] = frozenset({"full", "lean", "minimal"})
+_VALID_RESET_MODES: frozenset[str] = frozenset({"none", "apps", "restart", "erase"})
+_VALID_PRIORITIES: frozenset[str] = frozenset({"background", "normal", "high"})
+_VALID_KSM_MODES: frozenset[str] = frozenset({"on", "off", "idle", "boot"})
+_VALID_FIDELITY_MODES: frozenset[str] = frozenset({"high", "fast"})
+_VALID_PS_SORTS: frozenset[str] = frozenset({"pid", "name", "cpu", "rss", "pss"})
+_VALID_PROFILE_FORMATS: frozenset[str] = frozenset({"speedscope", "gecko", "text"})
+_VALID_LIMIT_KEYS: frozenset[str] = frozenset(
+    {
+        "X86SIM_MAX_DEVICES",
+        "X86SIM_MIN_FREE_MEM",
+        "X86SIM_MAX_LOAD",
+        "X86SIM_TOTAL_MEM_MAX",
+        "X86SIM_DEVICE_SWAP",
+        "X86SIM_COUNT_WATCHES",
+    }
+)
+_VALID_DEV_SETUP_STEPS: frozenset[str] = frozenset(
+    {
+        "all",
+        "swift",
+        "toolchain",
+        "sdk",
+        "repair",
+        "verify",
+        "lldb",
+        "cocoapods",
+        "swiftbuild",
+        "carthage",
+        "xcodegen",
+        "tuist",
+        "rust",
+        "dotnet",
+        "flutter",
+    }
+)
+_VALID_DEV_MODES: frozenset[str] = frozenset({"full", "no-xcode"})
+_VALID_DEV_PLATFORMS: frozenset[str] = frozenset({"ios", "tvos", "watchos", "xros", "visionos"})
+_VALID_APPEARANCES: frozenset[str] = frozenset({"light", "dark"})
+_VALID_NET_FAIL_KINDS: frozenset[str] = frozenset(
+    {"timeout", "offline", "dns", "reset", "tls", "refused"}
+)
+_VALID_PRIVACY_SERVICES: frozenset[str] = frozenset(
+    {
+        "location",
+        "location-always",
+        "calendar",
+        "contacts",
+        "photos",
+        "microphone",
+        "motion",
+        "reminders",
+        "siri",
+        "camera",
+        "homekit",
+        "all",
+    }
+)
+
+# Zero-fork portable translator optimization presets backed by native x86sim translator.conf.
+TRANSLATOR_PRESETS: dict[str, dict[str, str]] = {
+    "balanced": {},
+    "performance": {
+        "X86SIM_A64_SIDE_EXITS": "2",
+        "X86SIM_A64_SKIP_RET": "1",
+    },
+    "aggressive": {
+        "X86SIM_A64_SIDE_EXITS": "4",
+        "X86SIM_A64_SKIP_RET": "1",
+    },
+    "debug": {
+        "X86SIM_A64_SIDE_EXITS": "0",
+        "X86SIM_A64_SKIP_RET": "0",
+    },
+}
+
+
+def _validate_safe_name(value: str, label: str) -> str:
+    if not isinstance(value, str) or not _SAFE_NAME_RE.match(value):
+        raise IphoneBridgeError(
+            f"Invalid {label}: {value!r}",
+            hint="Use 1-64 ASCII alphanumeric characters, dots, underscores, or hyphens.",
+        )
+    return value
+
+
+def _validate_filter_text(value: str, label: str) -> str:
+    if not isinstance(value, str) or not value.strip() or not _FILTER_TOKEN_RE.match(value):
+        raise IphoneBridgeError(f"Invalid {label}: {value!r}")
+    return value
+
+
+def _validate_non_flag_text(value: str, label: str) -> str:
+    clean = _validate_filter_text(value, label)
+    if clean.startswith("-"):
+        raise IphoneBridgeError(f"Invalid {label} (cannot start with '-'): {value!r}")
+    return clean
+
+
+def _validate_duration(value: str, label: str = "duration") -> str:
+    if not isinstance(value, str) or not _DURATION_RE.match(value.strip()):
+        raise HostCheckError(
+            f"Invalid {label}: {value!r}",
+            hint="Use a positive duration such as 30m, 2h, 1d, or seconds (e.g. 1800).",
+        )
+    return value.strip()
+
+
+def _validate_translator_kv(key: str, value: str) -> tuple[str, str]:
+    if not isinstance(key, str) or not _TRANSLATOR_KEY_RE.match(key):
+        raise HostCheckError(
+            f"Invalid translator setting key {key!r}",
+            hint="Translator keys must match X86SIM_A64_* (uppercase ASCII letters/digits/_).",
+        )
+    if not isinstance(value, str) or not _TRANSLATOR_VAL_RE.match(value):
+        raise HostCheckError(f"Invalid translator setting value for {key}: {value!r}")
+    return key, value
+
+
+def _validate_limit_kv(key: str, value: str) -> tuple[str, str]:
+    if not isinstance(key, str) or key not in _VALID_LIMIT_KEYS:
+        valid = ", ".join(sorted(_VALID_LIMIT_KEYS))
+        raise HostCheckError(
+            f"Unsupported host limit key {key!r}",
+            hint=f"Allowed keys: {valid}",
+        )
+    if not isinstance(value, str) or not _LIMIT_VALUE_RE.match(value):
+        raise HostCheckError(f"Invalid value for host limit {key}: {value!r}")
+    return key, value
+
+
+def _read_bounded_sysfs_text(path: Path, *, max_bytes: int = 16384) -> str | None:
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = -1
+    try:
+        fd = os.open(path, open_flags)
+        chunks: list[bytes] = []
+        total = 0
+        while total < max_bytes:
+            chunk = os.read(fd, min(4096, max_bytes - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        return b"".join(chunks).decode("utf-8", errors="replace").strip()
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def _read_bounded_json_file(path: Path, *, max_bytes: int) -> dict[str, Any]:
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = -1
+    try:
+        fd = os.open(path, open_flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            return {}
+        chunks: list[bytes] = []
+        total = 0
+        while total <= max_bytes:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                return {}
+            chunks.append(chunk)
+        parsed = _strict_json_loads(b"".join(chunks).decode("utf-8"))
+        return parsed if isinstance(parsed, dict) else {}
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return {}
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+@contextlib.contextmanager
+def _dir_advisory_lock(directory: Path, lock_name: str) -> Iterator[None]:
+    lock_path = directory / lock_name
+    open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = -1
+    locked = False
+    try:
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            fd = os.open(lock_path, open_flags, 0o600)
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise HostCheckError(f"Lock path is not a regular file: {lock_path}")
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            locked = True
+        except HostCheckError:
+            raise
+        except OSError as exc:
+            raise HostCheckError(f"Failed to acquire lock {lock_path}: {exc}") from exc
+        yield
+    finally:
+        if fd >= 0:
+            try:
+                if locked:
+                    with contextlib.suppress(OSError):
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+
+
+# ---------------------------------------------------------------------------
+# Pillar 1: Paused Device Freeze / Thaw (<300ms wake, 0% idle CPU)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class FrozenDeviceRecord:
+    """Persisted metadata for a frozen Linux-native simulator device."""
+
+    device: str
+    method: str  # "cgroup_v2" | "sigstop"
+    frozen_at: str
+    cgroup_freeze_file: str | None = None
+    pids: tuple[tuple[int, int], ...] = ()  # (pid, starttime_ticks)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "device": self.device,
+            "method": self.method,
+            "frozen_at": self.frozen_at,
+            "cgroup_freeze_file": self.cgroup_freeze_file,
+            "pids": [{"pid": p, "starttime": st} for p, st in self.pids],
+        }
+
+    @classmethod
+    def from_dict(cls, doc: Mapping[str, Any]) -> FrozenDeviceRecord | None:
+        device = doc.get("device")
+        method = doc.get("method")
+        frozen_at = doc.get("frozen_at")
+        if (
+            not isinstance(device, str)
+            or not _SAFE_NAME_RE.match(device)
+            or method not in {"cgroup_v2", "sigstop"}
+            or not isinstance(frozen_at, str)
+        ):
+            return None
+        raw_cg = doc.get("cgroup_freeze_file")
+        cg_file = raw_cg if isinstance(raw_cg, str) and raw_cg.startswith("/") else None
+        parsed_pids: list[tuple[int, int]] = []
+        raw_pids = doc.get("pids")
+        if isinstance(raw_pids, list):
+            for entry in raw_pids:
+                if not isinstance(entry, dict):
+                    continue
+                p = entry.get("pid")
+                st = entry.get("starttime")
+                if (
+                    isinstance(p, int)
+                    and not isinstance(p, bool)
+                    and p > 1
+                    and isinstance(st, int)
+                    and not isinstance(st, bool)
+                    and st >= 0
+                ):
+                    parsed_pids.append((p, st))
+        return cls(
+            device=device,
+            method=method,
+            frozen_at=frozen_at,
+            cgroup_freeze_file=cg_file,
+            pids=tuple(parsed_pids),
+        )
+
+
+def _read_proc_uid_and_starttime(
+    pid: int, *, proc_root: Path | None = None
+) -> tuple[int, int] | None:
+    """Return (real_uid, starttime_ticks) for a live Linux PID, or None if unavailable."""
+    root = proc_root if proc_root is not None else _PROC_ROOT
+    status_txt = _read_bounded_sysfs_text(root / str(pid) / "status", max_bytes=8192)
+    stat_txt = _read_bounded_sysfs_text(root / str(pid) / "stat", max_bytes=4096)
+    if not status_txt or not stat_txt:
+        return None
+    uid_val: int | None = None
+    for line in status_txt.splitlines():
+        if line.startswith("Uid:"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                uid_val = int(parts[1])
+            break
+    if uid_val is None:
+        return None
+    # /proc/<pid>/stat format: "<pid> (<comm>) <state> <field4> ... <field22=starttime>"
+    rparen = stat_txt.rfind(")")
+    if rparen < 0:
+        return None
+    after = stat_txt[rparen + 1 :].split()
+    # Field 3 is after[0] (state), so field 22 (starttime) is after[19].
+    if len(after) < 20 or not after[19].isdigit():
+        return None
+    return uid_val, int(after[19])
+
+
+def _read_proc_cmdline(pid: int, *, proc_root: Path | None = None) -> str:
+    root = proc_root if proc_root is not None else _PROC_ROOT
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = -1
+    try:
+        fd = os.open(root / str(pid) / "cmdline", open_flags)
+        raw = os.read(fd, 16384)
+        return raw.replace(b"\x00", b" ").decode("utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def _read_proc_cgroup_v2_relpath(pid: int, *, proc_root: Path | None = None) -> str | None:
+    root = proc_root if proc_root is not None else _PROC_ROOT
+    txt = _read_bounded_sysfs_text(root / str(pid) / "cgroup", max_bytes=4096)
+    if not txt:
+        return None
+    for line in txt.splitlines():
+        if line.startswith("0::"):
+            rel = line[3:].strip()
+            if rel.startswith("/") and ".." not in rel and "\x00" not in rel:
+                return rel
+    return None
+
+
+def _pid_belongs_to_x86sim_device(cmdline: str, device_name: str) -> bool:
+    if not cmdline:
+        return False
+    low = cmdline.lower()
+    dev_low = device_name.lower()
+    markers = (
+        f"device-a64-{dev_low}",
+        f"run-a64-{dev_low}",
+        f"/{dev_low}/",
+    )
+    if any(m in low for m in markers):
+        return True
+    return "x86sim" in low and (
+        "runtimeroot" in low or "darling" in low or "simhost" in low or "mtlvk" in low
+    )
+
+
+def _discover_device_pids(
+    device_name: str,
+    *,
+    ps_pids: Sequence[int] = (),
+    proc_root: Path | None = None,
+) -> list[tuple[int, int]]:
+    """Return validated (pid, starttime) tuples owned by the current UID for device_name."""
+    root = proc_root if proc_root is not None else _PROC_ROOT
+    my_uid = os.geteuid()
+    self_pid = os.getpid()
+    parent_pid = os.getppid()
+    excluded = {1, self_pid, parent_pid}
+    found: dict[int, int] = {}
+
+    # 1. Validate explicit PIDs reported by `x86sim --phone <name> ps --json`
+    for pid in ps_pids:
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 1 or pid in excluded:
+            continue
+        info = _read_proc_uid_and_starttime(pid, proc_root=root)
+        if info is None or info[0] != my_uid:
+            continue
+        cmdline = _read_proc_cmdline(pid, proc_root=root)
+        if _pid_belongs_to_x86sim_device(cmdline, device_name):
+            found[pid] = info[1]
+
+    # 2. Also scan proc_root for launcher/helper processes matching device-a64-<name>.
+    dev_markers = (f"device-a64-{device_name}", f"run-a64-{device_name}")
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        entries = []
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid <= 1 or pid in excluded or pid in found:
+            continue
+        cmdline = _read_proc_cmdline(pid, proc_root=root)
+        if not any(marker in cmdline for marker in dev_markers):
+            continue
+        info = _read_proc_uid_and_starttime(pid, proc_root=root)
+        if info is not None and info[0] == my_uid:
+            found[pid] = info[1]
+
+    return sorted(found.items())
+
+
+def _find_dedicated_cgroup_freeze_file(
+    pids: Sequence[tuple[int, int]],
+    device_name: str,
+    *,
+    proc_root: Path | None = None,
+    cgroup_root: Path | None = None,
+) -> Path | None:
+    """Return a writable device-dedicated cgroup v2 `cgroup.freeze` file, or None.
+
+    Refuses any shared user/session cgroup (only accepts a leaf cgroup path that explicitly
+    names x86sim or the target device, so freezing can never stall the user's shell/desktop).
+    """
+    if not pids:
+        return None
+    p_root = proc_root if proc_root is not None else _PROC_ROOT
+    cg_root = cgroup_root if cgroup_root is not None else _SYS_CGROUP_ROOT
+    dev_tokens = (f"x86sim-{device_name.lower()}", f"device-a64-{device_name.lower()}")
+    rel_paths: set[str] = set()
+    for pid, _ in pids:
+        rel = _read_proc_cgroup_v2_relpath(pid, proc_root=p_root)
+        if rel is None:
+            return None
+        rel_paths.add(rel)
+    if len(rel_paths) != 1:
+        return None
+    rel = next(iter(rel_paths))
+    leaf = Path(rel).name.lower()
+    if not any(tok in leaf or tok in rel.lower() for tok in dev_tokens):
+        return None
+    candidate = cg_root / rel.lstrip("/") / "cgroup.freeze"
+    try:
+        resolved_root = cg_root.resolve(strict=True)
+        resolved_cg = candidate.resolve(strict=True)
+        if not resolved_cg.is_relative_to(resolved_root):
+            return None
+        st = resolved_cg.stat()
+        if stat.S_ISREG(st.st_mode) and os.access(resolved_cg, os.W_OK):
+            return resolved_cg
+    except (OSError, RuntimeError):
+        return None
+    return None
+
+
+def _write_cgroup_freeze_value(freeze_file: Path, value: str) -> None:
+    if value not in {"0", "1"}:
+        raise HostCheckError(f"Invalid cgroup.freeze value: {value!r}")
+    open_flags = os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = -1
+    try:
+        fd = os.open(freeze_file, open_flags)
+        os.write(fd, f"{value}\n".encode("ascii"))
+    except OSError as exc:
+        raise IphoneBridgeError(f"Failed to write {value!r} to {freeze_file}: {exc}") from exc
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+# ---------------------------------------------------------------------------
+# Pillar 3: Pure-Python Mach-O App Bundle Fingerprinting & Incremental AOT Cache
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class MachOBinarySlice:
+    """Fingerprinted Mach-O executable or embedded framework/dylib inside an `.app` bundle."""
+
+    rel_path: str
+    kind: str  # "main" | "framework" | "dylib" | "extension" | "other"
+    size_bytes: int
+    sha256: str
+    uuids: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "rel_path": self.rel_path,
+            "kind": self.kind,
+            "size_bytes": self.size_bytes,
+            "sha256": self.sha256,
+            "uuids": list(self.uuids),
+        }
+
+
+@dataclass(frozen=True)
+class AppBundleFingerprint:
+    """Deterministic fingerprint of an `.app` bundle's Mach-O code slices."""
+
+    app_path: str
+    bundle_name: str
+    bundle_sha256: str
+    total_macho_bytes: int
+    slices: tuple[MachOBinarySlice, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "app_path": self.app_path,
+            "bundle_name": self.bundle_name,
+            "bundle_sha256": self.bundle_sha256,
+            "total_macho_bytes": self.total_macho_bytes,
+            "slice_count": len(self.slices),
+            "slices": [s.to_dict() for s in self.slices],
+        }
+
+
+@dataclass(frozen=True)
+class AppCacheDiff:
+    """Comparison between a rebuilt `.app` bundle and the previously cached device install."""
+
+    device: str
+    bundle_name: str
+    identical: bool
+    previous_installed_at: str | None
+    unchanged_slices: tuple[str, ...]
+    changed_slices: tuple[str, ...]
+    added_slices: tuple[str, ...]
+    removed_slices: tuple[str, ...]
+    unchanged_bytes: int
+    changed_bytes: int
+
+    @property
+    def reuse_ratio(self) -> float:
+        total = self.unchanged_bytes + self.changed_bytes
+        if total <= 0:
+            return 1.0 if self.identical else 0.0
+        return self.unchanged_bytes / total
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "device": self.device,
+            "bundle_name": self.bundle_name,
+            "identical": self.identical,
+            "previous_installed_at": self.previous_installed_at,
+            "unchanged_slices": list(self.unchanged_slices),
+            "changed_slices": list(self.changed_slices),
+            "added_slices": list(self.added_slices),
+            "removed_slices": list(self.removed_slices),
+            "unchanged_bytes": self.unchanged_bytes,
+            "changed_bytes": self.changed_bytes,
+            "reuse_ratio": round(self.reuse_ratio, 4),
+        }
+
+
+def _parse_single_macho_uuids(buf: bytes, offset: int) -> list[str]:
+    if offset < 0 or offset + 28 > len(buf):
+        return []
+    (magic,) = struct.unpack_from(">I", buf, offset)
+    if magic in {_MH_MAGIC_64, _MH_MAGIC}:
+        endian = ">"
+        is_64 = magic == _MH_MAGIC_64
+    elif magic in {_MH_CIGAM_64, _MH_CIGAM}:
+        endian = "<"
+        is_64 = magic == _MH_CIGAM_64
+    else:
+        return []
+
+    hdr_size = 32 if is_64 else 28
+    if offset + hdr_size > len(buf):
+        return []
+    ncmds = struct.unpack_from(f"{endian}I", buf, offset + 16)[0]
+    sizeofcmds = struct.unpack_from(f"{endian}I", buf, offset + 20)[0]
+    cmd_off = offset + hdr_size
+    end_off = min(len(buf), cmd_off + sizeofcmds)
+    uuids: list[str] = []
+    for _ in range(min(ncmds, _MAX_MACHO_LOAD_COMMANDS)):
+        if cmd_off + 8 > end_off:
+            break
+        cmd, cmdsize = struct.unpack_from(f"{endian}II", buf, cmd_off)
+        if cmdsize < 8 or cmd_off + cmdsize > end_off:
+            break
+        if cmd == _LC_UUID and cmdsize >= 24:
+            raw_uuid = buf[cmd_off + 8 : cmd_off + 24]
+            uuids.append(str(uuid.UUID(bytes=raw_uuid)).upper())
+        cmd_off += cmdsize
+    return uuids
+
+
+def parse_macho_uuids(file_path: Path) -> tuple[bool, tuple[str, ...]]:
+    """Inspect a regular file safely and return ``(is_macho, uuids)`` using stdlib struct."""
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = -1
+    try:
+        fd = os.open(file_path, open_flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size < 28:
+            return False, ()
+        hdr = os.read(fd, min(st.st_size, _MAX_MACHO_HEADER_BYTES))
+        if len(hdr) < 28:
+            return False, ()
+        (magic_be,) = struct.unpack_from(">I", hdr, 0)
+        if magic_be in {_MH_MAGIC, _MH_CIGAM, _MH_MAGIC_64, _MH_CIGAM_64}:
+            return True, tuple(dict.fromkeys(_parse_single_macho_uuids(hdr, 0)))
+
+        if magic_be in {_FAT_MAGIC, _FAT_CIGAM, _FAT_MAGIC_64, _FAT_CIGAM_64}:
+            is_fat64 = magic_be in {_FAT_MAGIC_64, _FAT_CIGAM_64}
+            endian = ">" if magic_be in {_FAT_MAGIC, _FAT_MAGIC_64} else "<"
+            nfat = struct.unpack_from(f"{endian}I", hdr, 4)[0]
+            if nfat == 0 or nfat > _MAX_FAT_SLICES:
+                return False, ()
+            uuids: list[str] = []
+            arch_entry_size = 32 if is_fat64 else 20
+            for idx in range(nfat):
+                ent_off = 8 + idx * arch_entry_size
+                if ent_off + arch_entry_size > len(hdr):
+                    break
+                if is_fat64:
+                    slice_off = struct.unpack_from(f"{endian}Q", hdr, ent_off + 8)[0]
+                else:
+                    slice_off = struct.unpack_from(f"{endian}I", hdr, ent_off + 8)[0]
+                if slice_off + 32 <= len(hdr):
+                    uuids.extend(_parse_single_macho_uuids(hdr, slice_off))
+                elif slice_off < st.st_size:
+                    slice_buf = os.pread(fd, min(st.st_size - slice_off, 65536), slice_off)
+                    uuids.extend(_parse_single_macho_uuids(slice_buf, 0))
+            return True, tuple(dict.fromkeys(uuids))
+        return False, ()
+    except OSError:
+        return False, ()
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def _hash_regular_file_bounded(file_path: Path, *, max_bytes: int) -> tuple[int, str]:
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = -1
+    try:
+        fd = os.open(file_path, open_flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise IphoneBridgeError(f"Expected regular file inside app bundle: {file_path}")
+        if st.st_size > max_bytes:
+            raise IphoneBridgeError(
+                f"App bundle binary {file_path.name} exceeds scan cap ({max_bytes} bytes)"
+            )
+        hasher = hashlib.sha256()
+        total = 0
+        while True:
+            chunk = os.read(fd, 256 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise IphoneBridgeError(
+                    f"App bundle binary {file_path.name} grew past scan cap ({max_bytes} bytes)"
+                )
+            hasher.update(chunk)
+        return total, hasher.hexdigest()
+    except OSError as exc:
+        raise IphoneBridgeError(f"Failed to hash {file_path}: {exc}") from exc
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def _classify_macho_slice(rel_path: str) -> str:
+    parts = Path(rel_path).parts
+    if any(p.endswith(".framework") for p in parts):
+        return "framework"
+    if rel_path.endswith(".dylib"):
+        return "dylib"
+    if any(p.endswith(".appex") for p in parts):
+        return "extension"
+    if len(parts) == 1:
+        return "main"
+    return "other"
+
+
+def inspect_app_bundle(app_path: Path | str) -> AppBundleFingerprint:
+    """Fingerprint every Mach-O executable/framework/dylib inside an unpacked `.app` bundle."""
+    validated = _validate_path(app_path, "app bundle")
+    try:
+        resolved = validated.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise IphoneBridgeError(f"App bundle not found: {validated}") from exc
+    if not resolved.is_dir():
+        raise IphoneBridgeError(
+            f"Incremental AOT fingerprinting requires an unpacked .app directory: {resolved}"
+        )
+
+    slices: list[MachOBinarySlice] = []
+    files_seen = 0
+    total_macho_bytes = 0
+    for root, dirs, files in os.walk(resolved, followlinks=False):
+        dirs.sort()
+        files.sort()
+        root_path = Path(root)
+        # Skip symlinked directories so bundle inspection never escapes resolved root.
+        dirs[:] = [d for d in dirs if not (root_path / d).is_symlink()]
+        for fname in files:
+            files_seen += 1
+            if files_seen > _MAX_BUNDLE_WALK_FILES:
+                raise IphoneBridgeError(
+                    f"App bundle {resolved.name} exceeded {_MAX_BUNDLE_WALK_FILES} file entries"
+                )
+            fpath = root_path / fname
+            if fpath.is_symlink():
+                continue
+            is_macho, uuids = parse_macho_uuids(fpath)
+            if not is_macho:
+                continue
+            remaining = _MAX_BUNDLE_HASH_BYTES - total_macho_bytes
+            if remaining <= 0:
+                raise IphoneBridgeError(
+                    f"App bundle {resolved.name} exceeded {_MAX_BUNDLE_HASH_BYTES} byte Mach-O cap"
+                )
+            size_bytes, digest = _hash_regular_file_bounded(fpath, max_bytes=remaining)
+            total_macho_bytes += size_bytes
+            rel_path = fpath.relative_to(resolved).as_posix()
+            slices.append(
+                MachOBinarySlice(
+                    rel_path=rel_path,
+                    kind=_classify_macho_slice(rel_path),
+                    size_bytes=size_bytes,
+                    sha256=digest,
+                    uuids=uuids,
+                )
+            )
+
+    slices.sort(key=lambda item: item.rel_path)
+    bundle_hasher = hashlib.sha256()
+    for sl in slices:
+        bundle_hasher.update(f"{sl.rel_path}\0{sl.sha256}\0{','.join(sl.uuids)}\n".encode())
+    return AppBundleFingerprint(
+        app_path=str(resolved),
+        bundle_name=resolved.name,
+        bundle_sha256=bundle_hasher.hexdigest(),
+        total_macho_bytes=total_macho_bytes,
+        slices=tuple(slices),
+    )
+
+
+def diff_app_bundle_cache(
+    paths: SimboxPaths,
+    device: str,
+    fingerprint: AppBundleFingerprint,
+) -> AppCacheDiff:
+    """Compare a newly fingerprinted `.app` bundle against the last cached install on `device`."""
+    clean_dev = _validate_device_name(device)
+    cache_key = f"{clean_dev}:{fingerprint.bundle_name}"
+    index_path = paths.app_aot_cache_dir / "index.json"
+    with _dir_advisory_lock(paths.app_aot_cache_dir, ".cache.lock"):
+        index = _read_bounded_json_file(index_path, max_bytes=_MAX_AOT_CACHE_INDEX_BYTES)
+    entries = index.get("entries")
+    prev = entries.get(cache_key) if isinstance(entries, dict) else None
+    if not isinstance(prev, dict):
+        return AppCacheDiff(
+            device=clean_dev,
+            bundle_name=fingerprint.bundle_name,
+            identical=False,
+            previous_installed_at=None,
+            unchanged_slices=(),
+            changed_slices=(),
+            added_slices=tuple(s.rel_path for s in fingerprint.slices),
+            removed_slices=(),
+            unchanged_bytes=0,
+            changed_bytes=fingerprint.total_macho_bytes,
+        )
+
+    prev_slices_raw = prev.get("slices")
+    prev_map: dict[str, str] = {}
+    if isinstance(prev_slices_raw, dict):
+        for rel, digest in prev_slices_raw.items():
+            if isinstance(rel, str) and isinstance(digest, str):
+                prev_map[rel] = digest
+
+    unchanged: list[str] = []
+    changed: list[str] = []
+    added: list[str] = []
+    unchanged_bytes = 0
+    changed_bytes = 0
+    cur_keys: set[str] = set()
+    for sl in fingerprint.slices:
+        cur_keys.add(sl.rel_path)
+        prev_digest = prev_map.get(sl.rel_path)
+        if prev_digest is None:
+            added.append(sl.rel_path)
+            changed_bytes += sl.size_bytes
+        elif prev_digest == sl.sha256:
+            unchanged.append(sl.rel_path)
+            unchanged_bytes += sl.size_bytes
+        else:
+            changed.append(sl.rel_path)
+            changed_bytes += sl.size_bytes
+    removed = sorted(k for k in prev_map if k not in cur_keys)
+    identical = (
+        prev.get("bundle_sha256") == fingerprint.bundle_sha256
+        and not changed
+        and not added
+        and not removed
+    )
+    prev_ts = prev.get("installed_at") if isinstance(prev.get("installed_at"), str) else None
+    return AppCacheDiff(
+        device=clean_dev,
+        bundle_name=fingerprint.bundle_name,
+        identical=identical,
+        previous_installed_at=prev_ts,
+        unchanged_slices=tuple(unchanged),
+        changed_slices=tuple(changed),
+        added_slices=tuple(added),
+        removed_slices=tuple(removed),
+        unchanged_bytes=unchanged_bytes,
+        changed_bytes=changed_bytes,
+    )
+
+
+def record_app_bundle_cache(
+    paths: SimboxPaths,
+    device: str,
+    fingerprint: AppBundleFingerprint,
+) -> None:
+    """Persist an installed `.app` bundle fingerprint with LRU eviction."""
+    clean_dev = _validate_device_name(device)
+    cache_key = f"{clean_dev}:{fingerprint.bundle_name}"
+    index_path = paths.app_aot_cache_dir / "index.json"
+    with _dir_advisory_lock(paths.app_aot_cache_dir, ".cache.lock"):
+        index = _read_bounded_json_file(index_path, max_bytes=_MAX_AOT_CACHE_INDEX_BYTES)
+        entries = index.get("entries")
+        if not isinstance(entries, dict):
+            entries = {}
+        entries[cache_key] = {
+            "device": clean_dev,
+            "bundle_name": fingerprint.bundle_name,
+            "bundle_sha256": fingerprint.bundle_sha256,
+            "total_macho_bytes": fingerprint.total_macho_bytes,
+            "installed_at": datetime.now(UTC).isoformat(),
+            "slices": {sl.rel_path: sl.sha256 for sl in fingerprint.slices},
+        }
+        # LRU eviction by installed_at timestamp when exceeding max entry cap.
+        if len(entries) > _MAX_AOT_CACHE_ENTRIES:
+            ordered = sorted(
+                entries.items(),
+                key=lambda kv: str(
+                    kv[1].get("installed_at", "") if isinstance(kv[1], dict) else ""
+                ),
+                reverse=True,
+            )
+            entries = dict(ordered[:_MAX_AOT_CACHE_ENTRIES])
+        try:
+            atomic_write_json(index_path, {"schema": 1, "entries": entries})
+        except OSError as exc:
+            raise HostCheckError(f"Failed to save app AOT cache index: {exc}") from exc
+
+
+def clear_app_bundle_cache(paths: SimboxPaths, *, device: str | None = None) -> int:
+    """Remove cached app bundle fingerprints (all or for a single device)."""
+    clean_dev = _validate_device_name(device) if device is not None else None
+    index_path = paths.app_aot_cache_dir / "index.json"
+    with _dir_advisory_lock(paths.app_aot_cache_dir, ".cache.lock"):
+        index = _read_bounded_json_file(index_path, max_bytes=_MAX_AOT_CACHE_INDEX_BYTES)
+        entries = index.get("entries")
+        if not isinstance(entries, dict):
+            return 0
+        if clean_dev is None:
+            removed = len(entries)
+            entries = {}
+        else:
+            prefix = f"{clean_dev}:"
+            kept = {k: v for k, v in entries.items() if not str(k).startswith(prefix)}
+            removed = len(entries) - len(kept)
+            entries = kept
+        try:
+            atomic_write_json(index_path, {"schema": 1, "entries": entries})
+        except OSError as exc:
+            raise HostCheckError(f"Failed to update app AOT cache index: {exc}") from exc
+        return removed
+
+
+# ---------------------------------------------------------------------------
+# Pillar 4: Multi-GPU Shader Cache & Cross-Arch Host Turbo Optimizer
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class HostTuneItem:
+    """Single Linux host performance tuning audit item."""
+
+    key: str
+    title: str
+    status: str  # "optimal" | "tunable" | "info"
+    summary: str
+    impact: str
+    remediation: str = ""
+    weight: int = 10
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "key": self.key,
+            "title": self.title,
+            "status": self.status,
+            "summary": self.summary,
+            "impact": self.impact,
+            "weight": self.weight,
+        }
+        if self.remediation:
+            out["remediation"] = self.remediation
+        return out
+
+
+@dataclass(frozen=True)
+class HostTurboReport:
+    """Cross-vendor (Intel/AMD/NVIDIA + x86_64/aarch64) host performance tuning report."""
+
+    arch: str
+    cpu_vendor: str
+    gpu_vendor: str
+    score: int
+    max_score: int
+    items: tuple[HostTuneItem, ...]
+    shader_cache_env: dict[str, str] = field(default_factory=dict)
+    applied_actions: tuple[str, ...] = ()
+
+    @property
+    def score_pct(self) -> int:
+        if self.max_score <= 0:
+            return 100
+        return round((self.score / self.max_score) * 100)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "arch": self.arch,
+            "cpu_vendor": self.cpu_vendor,
+            "gpu_vendor": self.gpu_vendor,
+            "score": self.score,
+            "max_score": self.max_score,
+            "score_pct": self.score_pct,
+            "items": [item.to_dict() for item in self.items],
+            "shader_cache_env": dict(self.shader_cache_env),
+            "applied_actions": list(self.applied_actions),
+        }
+
+
+def _detect_cpu_vendor(cpuinfo_path: Path | None = None) -> str:
+    path = cpuinfo_path if cpuinfo_path is not None else _PROC_CPUINFO
+    txt = _read_bounded_sysfs_text(path, max_bytes=32768) or ""
+    low = txt.lower()
+    if "authenticamd" in low:
+        return "amd"
+    if "genuineintel" in low:
+        return "intel"
+    arch = platform.machine().lower()
+    if arch in {"aarch64", "arm64"}:
+        return "arm64"
+    return "unknown"
+
+
+def _detect_zram_and_disk_swap(swaps_path: Path | None = None) -> tuple[bool, bool]:
+    path = swaps_path if swaps_path is not None else _PROC_SWAPS
+    txt = _read_bounded_sysfs_text(path, max_bytes=16384) or ""
+    has_zram = False
+    has_disk_swap = False
+    for line in txt.splitlines()[1:]:
+        parts = line.split()
+        if not parts:
+            continue
+        dev = parts[0]
+        if "/zram" in dev:
+            has_zram = True
+        else:
+            has_disk_swap = True
+    return has_zram, has_disk_swap
+
+
+def _detect_reflink_fstype(target_dir: Path, mounts_path: Path | None = None) -> str | None:
+    path = mounts_path if mounts_path is not None else _PROC_MOUNTS
+    txt = _read_bounded_sysfs_text(path, max_bytes=65536) or ""
+    try:
+        resolved = target_dir.expanduser().resolve()
+    except (OSError, RuntimeError):
+        resolved = target_dir.absolute()
+    target_str = str(resolved)
+    best_len = -1
+    best_fs: str | None = None
+    for line in txt.splitlines():
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        mp = parts[1].replace("\\040", " ")
+        fs = parts[2].lower()
+        if (target_str == mp or target_str.startswith(mp.rstrip("/") + "/")) and len(mp) > best_len:
+            best_len = len(mp)
+            best_fs = fs
+    return best_fs
+
+
+def build_turbo_gpu_env(paths: SimboxPaths, gpu_vendor: str) -> dict[str, str]:
+    """Build persistent Vulkan shader pipeline cache env vars for AMD, Intel, or NVIDIA."""
+    mesa_dir = paths.shader_cache_dir / "mesa"
+    nv_dir = paths.shader_cache_dir / "nvidia"
+    env: dict[str, str] = {}
+    if gpu_vendor in {"amd", "intel", "cpu", "other", "virtual"}:
+        env["MESA_SHADER_CACHE_DIR"] = str(mesa_dir)
+        env["MESA_SHADER_CACHE_MAX_SIZE"] = "2G"
+        env["MESA_SHADER_CACHE_DISABLE"] = "false"
+    if gpu_vendor == "nvidia":
+        env["__GL_SHADER_DISK_CACHE"] = "1"
+        env["__GL_SHADER_DISK_CACHE_PATH"] = str(nv_dir)
+        env["__GL_SHADER_DISK_CACHE_SIZE"] = str(2 * 1024 * 1024 * 1024)
+        env["__GL_SHADER_DISK_CACHE_SKIP_CLEANUP"] = "1"
+    return env
+
+
+def apply_host_shader_cache(
+    paths: SimboxPaths, gpu_vendor: str
+) -> tuple[dict[str, str], list[str]]:
+    """Create persistent 0o700 GPU shader cache directories and write `env.sh` atomically."""
+    env = build_turbo_gpu_env(paths, gpu_vendor)
+    applied: list[str] = []
+    try:
+        paths.shader_cache_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(paths.shader_cache_dir, 0o700)
+        for key in ("MESA_SHADER_CACHE_DIR", "__GL_SHADER_DISK_CACHE_PATH"):
+            raw_dir = env.get(key)
+            if raw_dir:
+                d = Path(raw_dir)
+                d.mkdir(parents=True, exist_ok=True)
+                os.chmod(d, 0o700)
+                applied.append(f"Prepared persistent shader cache directory: {d}")
+        lines = [
+            "# Generated by simbox host tune --apply (persistent Vulkan/Metal shader cache)",
+            *[f"export {k}={shlex.quote(v)}" for k, v in sorted(env.items())],
+            "",
+        ]
+        env_script = paths.shader_cache_dir / "env.sh"
+        atomic_write_text(env_script, "\n".join(lines), mode=0o600)
+        applied.append(f"Wrote portable shader cache profile: {env_script}")
+    except OSError as exc:
+        raise HostCheckError(f"Failed to configure persistent GPU shader cache: {exc}") from exc
+    return env, applied
+
+
+def audit_host_turbo(
+    paths: SimboxPaths,
+    *,
+    gpus: Sequence[Mapping[str, str]] = (),
+    apply_userspace: bool = False,
+) -> HostTurboReport:
+    """Audit host performance across Intel, AMD, NVIDIA, x86_64, and ARM64 Linux."""
+    arch = platform.machine().lower()
+    cpu_vendor = _detect_cpu_vendor()
+    hw_gpus = [g for g in gpus if "CPU" not in str(g.get("device_type", "")).upper()]
+    if hw_gpus:
+        primary = hw_gpus[0]
+        raw_vid = str(primary.get("vendor_id", "")).strip().lower()
+        if raw_vid.startswith("0x"):
+            raw_vid = raw_vid[2:]
+        vid = raw_vid.lstrip("0")
+        gpu_vendor = classify_gpu_vendor(
+            pci=f"{vid}:0000" if vid else "",
+            name=str(primary.get("device_name", "")),
+            driver=str(primary.get("driver_name", "")),
+        )
+    else:
+        gpu_vendor = "cpu"
+
+    applied: list[str] = []
+    if apply_userspace:
+        shader_env, applied = apply_host_shader_cache(paths, gpu_vendor)
+    else:
+        shader_env = build_turbo_gpu_env(paths, gpu_vendor)
+
+    items: list[HostTuneItem] = []
+
+    # 1. Persistent Vulkan / Metal shader pipeline cache
+    env_script = paths.shader_cache_dir / "env.sh"
+    cache_ready = env_script.is_file() or bool(
+        os.environ.get("MESA_SHADER_CACHE_DIR") or os.environ.get("__GL_SHADER_DISK_CACHE_PATH")
+    )
+    items.append(
+        HostTuneItem(
+            key="shader_cache",
+            title=f"Vulkan Shader Pipeline Cache ({gpu_vendor.upper()})",
+            status="optimal" if cache_ready else "tunable",
+            summary=(
+                f"Persistent shader cache active ({env_script})"
+                if env_script.is_file()
+                else (
+                    "Host shader cache env set"
+                    if cache_ready
+                    else (
+                        f"Default ephemeral cache ({gpu_vendor.upper()}); "
+                        "first-launch Metal shaders recompile"
+                    )
+                )
+            ),
+            impact="Eliminates Metal->SPIR-V pipeline compilation stutters across boots",
+            remediation=(
+                "" if cache_ready else "Run 'simbox host tune --apply' (no root required)."
+            ),
+            weight=15,
+        )
+    )
+
+    # 2. Zero-copy GPU buffer sharing (/dev/udmabuf vs NVIDIA direct)
+    udmabuf_ok = has_usable_udmabuf()
+    if gpu_vendor == "nvidia":
+        items.append(
+            HostTuneItem(
+                key="gpu_zero_copy",
+                title="GPU Zero-Copy Transport (NVIDIA)",
+                status="optimal",
+                summary=(
+                    "NVIDIA uses VK_EXT_external_memory_host direct zero-copy "
+                    "(/dev/udmabuf not needed)"
+                ),
+                impact="Full 60fps Metal IOSurface zero-copy on NVIDIA Vulkan",
+                weight=20,
+            )
+        )
+    elif gpu_vendor in {"amd", "intel"}:
+        items.append(
+            HostTuneItem(
+                key="gpu_zero_copy",
+                title=f"GPU Zero-Copy Transport ({gpu_vendor.upper()} /dev/udmabuf)",
+                status="optimal" if udmabuf_ok else "tunable",
+                summary=(
+                    "/dev/udmabuf is R/W (zero-copy DMA-BUF active)"
+                    if udmabuf_ok
+                    else "/dev/udmabuf not R/W — falling back to mirrored CPU copies"
+                ),
+                impact="Eliminates per-frame IOSurface memcpy overhead (~60fps Metal)",
+                remediation=(
+                    ""
+                    if udmabuf_ok
+                    else 'Add udev rule: KERNEL=="udmabuf", GROUP="kvm", MODE="0660" and re-login.'
+                ),
+                weight=20,
+            )
+        )
+    else:
+        items.append(
+            HostTuneItem(
+                key="gpu_zero_copy",
+                title="GPU Rendering Mode (CPU / Lavapipe)",
+                status="info",
+                summary="Software Vulkan (lavapipe) — portable headless/CI rendering",
+                impact=(
+                    "Functional without hardware GPU; attach AMD/Intel/NVIDIA GPU for 60fps Metal"
+                ),
+                weight=10,
+            )
+        )
+
+    # 3. KVM interrupt virtualization (AMD AVIC / Intel APICv / ARM64 native KVM)
+    if cpu_vendor == "amd":
+        avic_val = (_read_bounded_sysfs_text(_SYS_KVM_AMD_AVIC) or "").lower()
+        avic_on = avic_val in {"1", "y", "yes", "true"}
+        items.append(
+            HostTuneItem(
+                key="kvm_irq_accel",
+                title="AMD-V Hardware Interrupt Virtualization (AVIC)",
+                status="optimal" if avic_on else "tunable",
+                summary=f"kvm_amd.avic={avic_val or 'unknown'}",
+                impact="Reduces macOS KVM VM-exits by 10-20% under high I/O & UI frame rates",
+                remediation=(
+                    ""
+                    if avic_on
+                    else "Add 'options kvm_amd avic=1' to /etc/modprobe.d/kvm.conf and reboot."
+                ),
+                weight=15,
+            )
+        )
+    elif cpu_vendor == "intel":
+        apicv_val = (_read_bounded_sysfs_text(_SYS_KVM_INTEL_APICV) or "").lower()
+        apicv_on = apicv_val in {"1", "y", "yes", "true"}
+        items.append(
+            HostTuneItem(
+                key="kvm_irq_accel",
+                title="Intel VT-x Hardware Interrupt Virtualization (APICv)",
+                status="optimal" if apicv_on else "tunable",
+                summary=f"kvm_intel.enable_apicv={apicv_val or 'unknown'}",
+                impact="Reduces macOS KVM VM-exits by 10-20% under high I/O & UI frame rates",
+                remediation=(
+                    ""
+                    if apicv_on
+                    else (
+                        "Add 'options kvm_intel enable_apicv=1' to "
+                        "/etc/modprobe.d/kvm.conf and reboot."
+                    )
+                ),
+                weight=15,
+            )
+        )
+    elif arch in {"aarch64", "arm64"}:
+        kvm_ok = _DEV_KVM.exists() and os.access(_DEV_KVM, os.R_OK | os.W_OK)
+        page_sz = os.sysconf("SC_PAGESIZE") if hasattr(os, "sysconf") else 4096
+        items.append(
+            HostTuneItem(
+                key="kvm_irq_accel",
+                title="ARM64 Native KVM Acceleration",
+                status="optimal" if kvm_ok else "tunable",
+                summary=(
+                    f"/dev/kvm {'R/W' if kvm_ok else 'unavailable'} "
+                    f"(host page size: {page_sz // 1024} KiB)"
+                ),
+                impact="Zero-translation native ARM64 KVM speed (98-100% native)",
+                remediation="" if kvm_ok else "Enable KVM and add user to the 'kvm' group.",
+                weight=20,
+            )
+        )
+
+    # 4. KSM (Kernel Same-page Merging) for multi-device warm pools
+    ksm_run = _read_bounded_sysfs_text(_SYS_KSM_DIR / "run")
+    ksm_sharing = _read_bounded_sysfs_text(_SYS_KSM_DIR / "pages_sharing")
+    ksm_on = ksm_run == "1"
+    saved_mib = 0.0
+    if ksm_sharing and ksm_sharing.isdigit():
+        page_sz = os.sysconf("SC_PAGESIZE") if hasattr(os, "sysconf") else 4096
+        saved_mib = (int(ksm_sharing) * page_sz) / (1024 * 1024)
+    items.append(
+        HostTuneItem(
+            key="ksm",
+            title="Kernel Same-page Merging (KSM)",
+            status="optimal" if ksm_on else "tunable",
+            summary=(
+                f"Active (deduplicating ~{saved_mib:.0f} MiB across devices)"
+                if ksm_on
+                else "Inactive — multi-device pools won't deduplicate shared iOS runtime pages"
+            ),
+            impact="Cuts RAM usage by 30-45% when running multiple warm iOS/iPadOS/watchOS devices",
+            remediation=(
+                ""
+                if ksm_on
+                else (
+                    "Enable KSM: echo 1000 | sudo tee /sys/kernel/mm/ksm/pages_to_scan && "
+                    "echo 1 | sudo tee /sys/kernel/mm/ksm/run"
+                )
+            ),
+            weight=15,
+        )
+    )
+
+    # 5. zram compressed RAM swap (enables x86sim device swap without SSD wear)
+    has_zram, has_disk_swap = _detect_zram_and_disk_swap()
+    zram_only = has_zram and not has_disk_swap
+    items.append(
+        HostTuneItem(
+            key="zram",
+            title="zram Compressed Memory Swap",
+            status="optimal" if zram_only else "tunable",
+            summary=(
+                "zram-only swap active (fast compressed memory for paused/pooled devices)"
+                if zram_only
+                else (
+                    "zram + disk swap active (x86sim auto mode avoids disk swap to prevent stalls)"
+                    if has_zram
+                    else "No zram swap detected"
+                )
+            ),
+            impact="Shrinks idle/frozen devices from ~2.5 GiB to ~600-900 MiB in RAM",
+            remediation=(
+                ""
+                if zram_only
+                else (
+                    "Configure systemd zram-generator (zstd) for instant compressed memory pooling."
+                )
+            ),
+            weight=10,
+        )
+    )
+
+    # 6. Transparent Huge Pages (madvise/always — zero static RAM reservation)
+    thp_raw = _read_bounded_sysfs_text(_SYS_THP_ENABLED) or ""
+    thp_ok = "[madvise]" in thp_raw or "[always]" in thp_raw
+    items.append(
+        HostTuneItem(
+            key="thp",
+            title="Transparent Huge Pages (THP)",
+            status="optimal" if thp_ok else "tunable",
+            summary=thp_raw or "unavailable",
+            impact=(
+                "Cuts TLB misses on 2-8 GiB VM & AOT code caches without statically reserving RAM"
+            ),
+            remediation=(
+                ""
+                if thp_ok
+                else "echo madvise | sudo tee /sys/kernel/mm/transparent_hugepage/enabled"
+            ),
+            weight=10,
+        )
+    )
+
+    # 7. Linux io_uring asynchronous disk I/O
+    uring_raw = _read_bounded_sysfs_text(_PROC_IO_URING_DISABLED)
+    uring_ok = uring_raw in {None, "0"}
+    items.append(
+        HostTuneItem(
+            key="io_uring",
+            title="Linux io_uring Async Disk I/O",
+            status="optimal" if uring_ok else "tunable",
+            summary=(
+                "Enabled (kernel.io_uring_disabled=0)"
+                if uring_ok
+                else f"Restricted (kernel.io_uring_disabled={uring_raw})"
+            ),
+            impact="Accelerates QEMU macOS NVMe/virtio-blk disk queues",
+            remediation=("" if uring_ok else "sudo sysctl -w kernel.io_uring_disabled=0"),
+            weight=10,
+        )
+    )
+
+    # 8. Reflink / CoW filesystem for instant saved-state & pool device cloning
+    fs_type = _detect_reflink_fstype(paths.home)
+    reflink_ok = fs_type in {"btrfs", "xfs", "bcachefs"}
+    items.append(
+        HostTuneItem(
+            key="reflink_fs",
+            title="Copy-on-Write (Reflink) Filesystem",
+            status="optimal" if reflink_ok else "info",
+            summary=(
+                f"{fs_type} (instant zero-copy device cloning & saved states)"
+                if reflink_ok
+                else f"{fs_type or 'unknown'} (standard copies; btrfs/xfs enables instant clones)"
+            ),
+            impact="Instant sub-second saved-state restore & multi-device pool cloning",
+            weight=5,
+        )
+    )
+
+    score = sum(it.weight for it in items if it.status == "optimal")
+    max_score = sum(it.weight for it in items if it.status != "info")
+    return HostTurboReport(
+        arch=arch,
+        cpu_vendor=cpu_vendor,
+        gpu_vendor=gpu_vendor,
+        score=score,
+        max_score=max_score,
+        items=tuple(items),
+        shader_cache_env=shader_env,
+        applied_actions=tuple(applied),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Complete End-to-End Native Turbo & Dev Toolchain Client
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class AotFeatureToggle:
+    """Single iOS subsystem toggle reported by `x86sim aot features list`."""
+
+    name: str
+    enabled: bool
+    approx_mb: int
+    when: str
+    label: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "enabled": self.enabled,
+            "approx_mb": self.approx_mb,
+            "when": self.when,
+            "label": self.label,
+        }
+
+
+def parse_aot_features_list(text: str) -> tuple[str, list[AotFeatureToggle]]:
+    """Parse `x86sim aot features list` output in O(N) time."""
+    preset = "unknown"
+    toggles: list[AotFeatureToggle] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if "(preset:" in line:
+            after = line.split("(preset:", 1)[1]
+            preset_tok = after.split(")", 1)[0].strip()
+            if preset_tok:
+                preset = preset_tok
+            continue
+        match = _FEATURE_LINE_RE.match(line)
+        if match:
+            toggles.append(
+                AotFeatureToggle(
+                    name=match.group(2),
+                    enabled=match.group(1).lower() == "x",
+                    approx_mb=int(match.group(3)),
+                    when=match.group(4).strip(),
+                    label=match.group(5).strip(),
+                )
+            )
+    return preset, toggles
+
+
+class NativeTurboClient:
+    """High-level multi-tier optimization, automation, pooling, and dev client for `x86sim`."""
+
+    def __init__(
+        self,
+        *,
+        binary_path: Path | str | None = None,
+        paths: SimboxPaths | None = None,
+        env_overrides: Mapping[str, str] | None = None,
+    ) -> None:
+        self._paths = paths or SimboxPaths()
+        self._binary_override = binary_path
+        self._env_overrides = dict(env_overrides) if env_overrides is not None else None
+
+    @property
+    def binary(self) -> Path:
+        return resolve_x86sim_binary(self._binary_override, paths=self._paths)
+
+    def _effective_env(self) -> dict[str, str] | None:
+        merged: dict[str, str] = {}
+        # Auto-wire persistent shader cache dirs when configured via `host tune --apply`.
+        mesa_dir = self._paths.shader_cache_dir / "mesa"
+        nv_dir = self._paths.shader_cache_dir / "nvidia"
+        if mesa_dir.is_dir() and "MESA_SHADER_CACHE_DIR" not in os.environ:
+            merged["MESA_SHADER_CACHE_DIR"] = str(mesa_dir)
+            merged["MESA_SHADER_CACHE_MAX_SIZE"] = "2G"
+        if nv_dir.is_dir() and "__GL_SHADER_DISK_CACHE_PATH" not in os.environ:
+            merged["__GL_SHADER_DISK_CACHE"] = "1"
+            merged["__GL_SHADER_DISK_CACHE_PATH"] = str(nv_dir)
+        if self._env_overrides:
+            merged.update(self._env_overrides)
+        return merged or None
+
+    def _run(
+        self,
+        args: Sequence[str],
+        *,
+        timeout: float = DEFAULT_X86SIM_TIMEOUT,
+        allowed_returncodes: frozenset[int] = frozenset({0}),
+    ) -> str:
+        proc = _run_x86sim(
+            self.binary,
+            args,
+            timeout=timeout,
+            env_overrides=self._effective_env(),
+            allowed_returncodes=allowed_returncodes,
+        )
+        return proc.stdout
+
+    def _run_json(
+        self,
+        args: Sequence[str],
+        *,
+        label: str,
+        timeout: float = DEFAULT_X86SIM_TIMEOUT,
+        allowed_returncodes: frozenset[int] = frozenset({0}),
+    ) -> dict[str, Any]:
+        raw = self._run(args, timeout=timeout, allowed_returncodes=allowed_returncodes)
+        try:
+            doc = _strict_json_loads(raw)
+        except (json.JSONDecodeError, ValueError) as exc:
+            raise HostCheckError(f"Failed to parse x86sim {label} JSON: {exc}") from exc
+        if not isinstance(doc, dict):
+            raise HostCheckError(f"x86sim {label} JSON root must be an object")
+        return doc
+
+    # --- Tier 1: Warm Device Pools & KSM ---
+
+    def pool_status(self, *, pool: str = "pool", timeout: float = 30.0) -> dict[str, Any]:
+        clean_pool = _validate_safe_name(pool, "pool name")
+        return self._run_json(
+            ["pool", "status", "--pool", clean_pool, "--json"],
+            label="pool status",
+            timeout=timeout,
+        )
+
+    def pool_up(
+        self,
+        count: int,
+        *,
+        pool: str = "pool",
+        model: str | None = None,
+        preset: str | None = None,
+        from_saved: str | None = None,
+        watch: bool = False,
+        watch_model: str | None = None,
+        reserve_mb: int | None = None,
+        force: bool = False,
+        timeout: float = 600.0,
+    ) -> dict[str, Any]:
+        clean_pool = _validate_safe_name(pool, "pool name")
+        clean_count = _validate_non_neg_int(count, label="count", max_value=32)
+        if clean_count < 1:
+            raise IphoneBridgeError("Pool count must be >= 1")
+        args = ["pool", "up", str(clean_count), "--pool", clean_pool]
+        if model is not None:
+            args.extend(["--model", _validate_model_name(model)])
+        if preset is not None:
+            if preset not in _VALID_POOL_PRESETS:
+                valid = ", ".join(sorted(_VALID_POOL_PRESETS))
+                raise HostCheckError(f"Invalid pool preset {preset!r}; expected one of: {valid}")
+            args.extend(["--preset", preset])
+        if from_saved is not None:
+            args.extend(["--from", _validate_safe_name(from_saved, "saved state name")])
+        if watch_model is not None:
+            args.extend(["--watch-model", _validate_model_name(watch_model)])
+        elif watch:
+            args.append("--watch")
+        if reserve_mb is not None:
+            clean_res = _validate_non_neg_int(reserve_mb, label="reserve_mb", max_value=1_048_576)
+            args.extend(["--reserve-mb", str(clean_res)])
+        if force:
+            args.append("--force")
+        args.append("--json")
+        return self._run_json(args, label="pool up", timeout=timeout)
+
+    def pool_take(
+        self,
+        *,
+        pool: str = "pool",
+        ttl: int = 1800,
+        reset: str = "apps",
+        wait: int = 0,
+        paired_watch: bool = False,
+        priority: str = "normal",
+        holder: str | None = None,
+        timeout: float = 120.0,
+    ) -> dict[str, Any]:
+        clean_pool = _validate_safe_name(pool, "pool name")
+        clean_ttl = _validate_non_neg_int(ttl, label="ttl", max_value=86_400)
+        if clean_ttl < 10:
+            raise HostCheckError("Pool lease --ttl must be >= 10 seconds")
+        if reset not in _VALID_RESET_MODES:
+            valid = ", ".join(sorted(_VALID_RESET_MODES))
+            raise HostCheckError(f"Invalid pool reset mode {reset!r}; expected one of: {valid}")
+        if priority not in _VALID_PRIORITIES:
+            valid = ", ".join(sorted(_VALID_PRIORITIES))
+            raise HostCheckError(f"Invalid pool priority {priority!r}; expected one of: {valid}")
+        clean_wait = _validate_non_neg_int(wait, label="wait", max_value=3600)
+        clean_timeout = _validate_timeout(timeout)
+
+        args = [
+            "pool",
+            "take",
+            "--pool",
+            clean_pool,
+            "--ttl",
+            str(clean_ttl),
+            "--reset",
+            reset,
+            "--priority",
+            priority,
+        ]
+        if clean_wait > 0:
+            args.extend(["--wait", str(clean_wait)])
+        if paired_watch:
+            args.append("--paired-watch")
+        if holder is not None:
+            args.extend(["--holder", _validate_non_flag_text(holder, "holder")])
+        args.append("--json")
+        return self._run_json(
+            args, label="pool take", timeout=max(clean_timeout, float(clean_wait) + 30.0)
+        )
+
+    def pool_release(
+        self,
+        device: str,
+        *,
+        pool: str = "pool",
+        reset: str | None = None,
+        timeout: float = 60.0,
+    ) -> dict[str, Any]:
+        clean_dev = _validate_device_name(device)
+        clean_pool = _validate_safe_name(pool, "pool name")
+        args = ["pool", "release", clean_dev, "--pool", clean_pool]
+        if reset is not None:
+            if reset not in _VALID_RESET_MODES:
+                valid = ", ".join(sorted(_VALID_RESET_MODES))
+                raise HostCheckError(f"Invalid pool reset mode {reset!r}; expected one of: {valid}")
+            args.extend(["--reset", reset])
+        args.append("--json")
+        return self._run_json(args, label="pool release", timeout=timeout)
+
+    def pool_renew(
+        self,
+        device: str,
+        *,
+        pool: str = "pool",
+        ttl: int = 1800,
+        timeout: float = 30.0,
+    ) -> dict[str, Any]:
+        clean_dev = _validate_device_name(device)
+        clean_pool = _validate_safe_name(pool, "pool name")
+        clean_ttl = _validate_non_neg_int(ttl, label="ttl", max_value=86_400)
+        if clean_ttl < 10:
+            raise HostCheckError("Pool lease --ttl must be >= 10 seconds")
+        return self._run_json(
+            ["pool", "renew", clean_dev, "--pool", clean_pool, "--ttl", str(clean_ttl), "--json"],
+            label="pool renew",
+            timeout=timeout,
+        )
+
+    def pool_down(
+        self,
+        *,
+        pool: str = "pool",
+        delete: bool = False,
+        force: bool = False,
+        timeout: float = 120.0,
+    ) -> dict[str, Any]:
+        clean_pool = _validate_safe_name(pool, "pool name")
+        args = ["pool", "down", "--pool", clean_pool]
+        if delete:
+            args.append("--delete")
+        if force:
+            args.append("--force")
+        args.append("--json")
+        return self._run_json(args, label="pool down", timeout=timeout)
+
+    def pool_ksm(self, mode: str | None = None, *, timeout: float = 30.0) -> dict[str, Any]:
+        args = ["pool", "ksm"]
+        if mode is not None:
+            if mode not in _VALID_KSM_MODES:
+                valid = ", ".join(sorted(_VALID_KSM_MODES))
+                raise HostCheckError(f"Invalid KSM mode {mode!r}; expected one of: {valid}")
+            args.append(mode)
+        args.append("--json")
+        return self._run_json(args, label="pool ksm", timeout=timeout)
+
+    # --- Tier 1: Paused Cgroup / SIGSTOP Freeze & Instant (<300ms) Thaw ---
+
+    def freeze_device(
+        self,
+        device: str,
+        *,
+        proc_root: Path | None = None,
+        cgroup_root: Path | None = None,
+        timeout: float = 30.0,
+    ) -> FrozenDeviceRecord:
+        """Freeze a running Linux-native device at 0% CPU for instant <300ms wake."""
+        clean_dev = _validate_device_name(device)
+        ps_pids: list[int] = []
+        try:
+            ps_doc = self.ps(clean_dev, timeout=timeout)
+            raw_procs = ps_doc.get("processes") or ps_doc.get("procs") or []
+            if isinstance(raw_procs, list):
+                for entry in raw_procs:
+                    if not isinstance(entry, dict):
+                        continue
+                    for key in ("linux_pid", "host_pid"):
+                        val = entry.get(key)
+                        if isinstance(val, int) and not isinstance(val, bool) and val > 1:
+                            ps_pids.append(val)
+        except SimboxError:
+            pass
+
+        pids = _discover_device_pids(clean_dev, ps_pids=ps_pids, proc_root=proc_root)
+        if not pids:
+            raise IphoneBridgeError(
+                f"No running Linux processes found for native device {clean_dev!r}",
+                hint=f"Boot it first with 'simbox native boot {clean_dev}'.",
+            )
+
+        cg_file = _find_dedicated_cgroup_freeze_file(
+            pids, clean_dev, proc_root=proc_root, cgroup_root=cgroup_root
+        )
+        now_iso = datetime.now(UTC).isoformat()
+        state_file = self._paths.native_freeze_dir / f"{clean_dev}.json"
+
+        with _dir_advisory_lock(self._paths.native_freeze_dir, ".freeze.lock"):
+            if cg_file is not None:
+                _write_cgroup_freeze_value(cg_file, "1")
+                record = FrozenDeviceRecord(
+                    device=clean_dev,
+                    method="cgroup_v2",
+                    frozen_at=now_iso,
+                    cgroup_freeze_file=str(cg_file),
+                    pids=tuple(pids),
+                )
+            else:
+                stopped: list[tuple[int, int]] = []
+                try:
+                    for pid, starttime in pids:
+                        cur = _read_proc_uid_and_starttime(pid, proc_root=proc_root)
+                        if cur is None or cur[0] != os.geteuid() or cur[1] != starttime:
+                            continue
+                        try:
+                            os.kill(pid, signal.SIGSTOP)
+                            stopped.append((pid, starttime))
+                        except ProcessLookupError:
+                            continue
+                except OSError as exc:
+                    # Roll back partial SIGSTOP on failure.
+                    for spid, stime in stopped:
+                        cur = _read_proc_uid_and_starttime(spid, proc_root=proc_root)
+                        if cur is not None and cur[0] == os.geteuid() and cur[1] == stime:
+                            with contextlib.suppress(OSError):
+                                os.kill(spid, signal.SIGCONT)
+                    raise IphoneBridgeError(
+                        f"Failed to freeze native device {clean_dev!r}: {exc}"
+                    ) from exc
+                if not stopped:
+                    raise IphoneBridgeError(
+                        f"All processes for native device {clean_dev!r} exited before freeze"
+                    )
+                record = FrozenDeviceRecord(
+                    device=clean_dev,
+                    method="sigstop",
+                    frozen_at=now_iso,
+                    cgroup_freeze_file=None,
+                    pids=tuple(stopped),
+                )
+            try:
+                atomic_write_json(state_file, record.to_dict())
+            except OSError as exc:
+                # Thaw on metadata persistence failure so device isn't stranded frozen.
+                self._thaw_record_best_effort(record, proc_root=proc_root)
+                raise IphoneBridgeError(
+                    f"Failed to save freeze metadata for {clean_dev!r}: {exc}"
+                ) from exc
+        return record
+
+    def _thaw_record_best_effort(
+        self, record: FrozenDeviceRecord, *, proc_root: Path | None = None
+    ) -> int:
+        resumed = 0
+        if record.method == "cgroup_v2" and record.cgroup_freeze_file:
+            with contextlib.suppress(IphoneBridgeError, OSError):
+                _write_cgroup_freeze_value(Path(record.cgroup_freeze_file), "0")
+                resumed = max(1, len(record.pids))
+            return resumed
+        my_uid = os.geteuid()
+        for pid, starttime in record.pids:
+            cur = _read_proc_uid_and_starttime(pid, proc_root=proc_root)
+            if cur is None or cur[0] != my_uid or cur[1] != starttime:
+                continue
+            with contextlib.suppress(OSError):
+                os.kill(pid, signal.SIGCONT)
+                resumed += 1
+        return resumed
+
+    def thaw_device(
+        self,
+        device: str,
+        *,
+        proc_root: Path | None = None,
+    ) -> dict[str, Any]:
+        """Instantaneously wake a frozen native device (<300ms)."""
+        clean_dev = _validate_device_name(device)
+        t0 = time.monotonic()
+        state_file = self._paths.native_freeze_dir / f"{clean_dev}.json"
+        with _dir_advisory_lock(self._paths.native_freeze_dir, ".freeze.lock"):
+            doc = _read_bounded_json_file(state_file, max_bytes=_MAX_FREEZE_STATE_BYTES)
+            record = FrozenDeviceRecord.from_dict(doc)
+            if record is None:
+                raise IphoneBridgeError(
+                    f"Native device {clean_dev!r} is not recorded as frozen",
+                    hint="Run 'simbox native frozen' to list currently frozen devices.",
+                )
+            if record.method == "cgroup_v2" and record.cgroup_freeze_file:
+                _write_cgroup_freeze_value(Path(record.cgroup_freeze_file), "0")
+                resumed = max(1, len(record.pids))
+            else:
+                resumed = 0
+                my_uid = os.geteuid()
+                for pid, starttime in record.pids:
+                    cur = _read_proc_uid_and_starttime(pid, proc_root=proc_root)
+                    if cur is None or cur[0] != my_uid or cur[1] != starttime:
+                        continue
+                    try:
+                        os.kill(pid, signal.SIGCONT)
+                        resumed += 1
+                    except ProcessLookupError:
+                        continue
+                    except OSError as exc:
+                        raise IphoneBridgeError(
+                            f"Failed to resume PID {pid} for {clean_dev!r}: {exc}"
+                        ) from exc
+            with contextlib.suppress(OSError):
+                state_file.unlink(missing_ok=True)
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        return {
+            "device": clean_dev,
+            "method": record.method,
+            "resumed_processes": resumed,
+            "wake_ms": round(elapsed_ms, 2),
+        }
+
+    def list_frozen_devices(self) -> list[FrozenDeviceRecord]:
+        """List all currently recorded frozen native simulator devices."""
+        freeze_dir = self._paths.native_freeze_dir
+        if not freeze_dir.is_dir():
+            return []
+        records: list[FrozenDeviceRecord] = []
+        with _dir_advisory_lock(freeze_dir, ".freeze.lock"):
+            try:
+                candidates = sorted(freeze_dir.glob("*.json"))
+            except OSError:
+                return []
+            for path in candidates:
+                doc = _read_bounded_json_file(path, max_bytes=_MAX_FREEZE_STATE_BYTES)
+                rec = FrozenDeviceRecord.from_dict(doc)
+                if rec is not None:
+                    records.append(rec)
+        return records
+
+    # --- Tier 1: Saved Reflink Device States ---
+
+    def saved_list(self, *, sizes: bool = False, timeout: float = 30.0) -> dict[str, Any]:
+        args = ["saved", "list"]
+        if sizes:
+            args.append("--sizes")
+        args.append("--json")
+        return self._run_json(args, label="saved list", timeout=timeout)
+
+    def saved_save(
+        self,
+        device: str,
+        state_name: str,
+        *,
+        replace: bool = False,
+        timeout: float = 300.0,
+    ) -> str:
+        clean_dev = _validate_device_name(device)
+        clean_state = _validate_safe_name(state_name, "saved state name")
+        args = ["saved", "save", clean_dev, clean_state]
+        if replace:
+            args.append("--replace")
+        return self._run(args, timeout=timeout).strip()
+
+    def saved_restore(
+        self,
+        state_name: str,
+        new_device: str,
+        *,
+        replace: bool = False,
+        timeout: float = 300.0,
+    ) -> str:
+        clean_state = _validate_safe_name(state_name, "saved state name")
+        clean_dev = _validate_device_name(new_device)
+        args = ["saved", "restore", clean_state, clean_dev]
+        if replace:
+            args.append("--replace")
+        return self._run(args, timeout=timeout).strip()
+
+    def saved_delete(self, state_name: str, *, timeout: float = 60.0) -> str:
+        clean_state = _validate_safe_name(state_name, "saved state name")
+        return self._run(["saved", "delete", clean_state], timeout=timeout).strip()
+
+    # --- Tier 1: Host Limits & Memory Swap Control ---
+
+    def limits_status(self, *, timeout: float = 30.0) -> dict[str, Any]:
+        return self._run_json(["limits", "--json"], label="limits", timeout=timeout)
+
+    def limits_set(
+        self,
+        settings: Mapping[str, str],
+        *,
+        timeout: float = 30.0,
+    ) -> dict[str, Any]:
+        if not settings:
+            raise HostCheckError("Specify at least one KEY=VALUE setting for host limits")
+        pairs: list[str] = []
+        for k, v in settings.items():
+            ck, cv = _validate_limit_kv(k, v)
+            pairs.append(f"{ck}={cv}")
+        self._run(["limits", "set", *pairs], timeout=timeout)
+        return self.limits_status(timeout=timeout)
+
+    def limits_device(
+        self,
+        device: str,
+        *,
+        mem_max: str | None = None,
+        cpu_quota: str | None = None,
+        cpu_weight: int | None = None,
+        io_max: str | None = None,
+        io_iops: int | None = None,
+        timeout: float = 30.0,
+    ) -> str:
+        clean_dev = _validate_device_name(device)
+        args = ["limits", "device", clean_dev]
+        added = False
+        if mem_max is not None:
+            if not _LIMIT_VALUE_RE.match(mem_max):
+                raise HostCheckError(f"Invalid mem_max value: {mem_max!r}")
+            args.append(f"mem_max={mem_max}")
+            added = True
+        if cpu_quota is not None:
+            if not _LIMIT_VALUE_RE.match(cpu_quota):
+                raise HostCheckError(f"Invalid cpu_quota value: {cpu_quota!r}")
+            args.append(f"cpu_quota={cpu_quota}")
+            added = True
+        if cpu_weight is not None:
+            clean_w = _validate_non_neg_int(cpu_weight, label="cpu_weight", max_value=10_000)
+            args.append(f"cpu_weight={clean_w}")
+            added = True
+        if io_max is not None:
+            if not _LIMIT_VALUE_RE.match(io_max):
+                raise HostCheckError(f"Invalid io_max value: {io_max!r}")
+            args.append(f"io_max={io_max}")
+            added = True
+        if io_iops is not None:
+            clean_iops = _validate_non_neg_int(io_iops, label="io_iops", max_value=10_000_000)
+            args.append(f"io_iops={clean_iops}")
+            added = True
+        if not added:
+            raise HostCheckError(
+                "Specify at least one device cap: "
+                "mem_max, cpu_quota, cpu_weight, io_max, or io_iops"
+            )
+        return self._run(args, timeout=timeout).strip()
+
+    # --- Tier 1: Ultra-Fast Zero-Encode UI Automation, Live Streaming & Visual Diff ---
+
+    def snapshot(
+        self,
+        device: str,
+        *,
+        diff: bool = False,
+        all_elements: bool = False,
+        compact: bool = False,
+        ocr: bool = False,
+        as_json: bool = True,
+        timeout: float = 30.0,
+    ) -> dict[str, Any] | str:
+        clean_dev = _validate_device_name(device)
+        args = ["--phone", clean_dev, "snapshot"]
+        if diff:
+            args.append("--diff")
+        if all_elements:
+            args.append("--all")
+        if ocr:
+            args.append("--ocr")
+        if compact:
+            args.append("--compact")
+            return self._run_json(args, label="snapshot", timeout=timeout)
+        if as_json:
+            args.append("--json")
+            return self._run_json(args, label="snapshot", timeout=timeout)
+        return self._run(args, timeout=timeout).strip()
+
+    def tap(
+        self,
+        device: str,
+        target: str,
+        y: int | None = None,
+        *,
+        timeout: float = 30.0,
+    ) -> str:
+        clean_dev = _validate_device_name(device)
+        if y is not None:
+            if not isinstance(target, str) or not target.strip().isdigit():
+                raise IphoneBridgeError(f"Expected integer X coordinate, got {target!r}")
+            clean_x = _validate_non_neg_int(int(target.strip()), label="x", max_value=16_384)
+            clean_y = _validate_non_neg_int(y, label="y", max_value=16_384)
+            args = ["--phone", clean_dev, "tap", str(clean_x), str(clean_y)]
+        else:
+            args = ["--phone", clean_dev, "tap", _validate_non_flag_text(target, "tap target")]
+        return self._run(args, timeout=timeout).strip()
+
+    def type_text(
+        self,
+        device: str,
+        text: str,
+        *,
+        into: str | None = None,
+        clear: bool = False,
+        submit: bool = False,
+        keys: bool = False,
+        timeout: float = 30.0,
+    ) -> str:
+        clean_dev = _validate_device_name(device)
+        if not isinstance(text, str) or "\x00" in text:
+            raise IphoneBridgeError("Invalid text input (NUL bytes are not allowed)")
+        args = ["--phone", clean_dev, "type"]
+        if into is not None:
+            args.extend(["--into", _validate_non_flag_text(into, "target field")])
+        if clear:
+            args.append("--clear")
+        if submit:
+            args.append("--submit")
+        if keys:
+            args.append("--keys")
+        args.extend(["--", text])
+        return self._run(args, timeout=timeout).strip()
+
+    def wait_for(
+        self,
+        device: str,
+        target: str,
+        *,
+        gone: bool = False,
+        value: str | None = None,
+        wait_seconds: float = 15.0,
+    ) -> str:
+        clean_dev = _validate_device_name(device)
+        clean_target = _validate_non_flag_text(target, "wait target")
+        clean_wait = _validate_timeout(wait_seconds, label="wait_seconds", max_value=3600.0)
+        args = [
+            "--phone",
+            clean_dev,
+            "wait-for",
+            clean_target,
+            "--timeout",
+            str(math.ceil(clean_wait)),
+        ]
+        if gone:
+            args.append("--gone")
+        if value is not None:
+            args.extend(["--value", _validate_filter_text(value, "expected value")])
+        return self._run(args, timeout=clean_wait + 15.0).strip()
+
+    def expect(
+        self,
+        device: str,
+        target: str,
+        *,
+        gone: bool = False,
+        contains: str | None = None,
+        value: str | None = None,
+        wait_seconds: float = 10.0,
+    ) -> tuple[bool, str]:
+        clean_dev = _validate_device_name(device)
+        clean_target = _validate_non_flag_text(target, "expect target")
+        clean_wait = _validate_timeout(wait_seconds, label="wait_seconds", max_value=3600.0)
+        args = [
+            "--phone",
+            clean_dev,
+            "expect",
+            clean_target,
+            "--timeout",
+            str(math.ceil(clean_wait)),
+        ]
+        if gone:
+            args.append("--gone")
+        if contains is not None:
+            args.extend(["--contains", _validate_filter_text(contains, "contains")])
+        if value is not None:
+            args.extend(["--value", _validate_filter_text(value, "value")])
+        proc = _run_x86sim(
+            self.binary,
+            args,
+            timeout=clean_wait + 15.0,
+            env_overrides=self._effective_env(),
+            allowed_returncodes=frozenset({0, 1}),
+        )
+        return proc.returncode == 0, (proc.stdout.strip() or proc.stderr.strip())
+
+    def ax_audit(
+        self,
+        device: str,
+        *,
+        dynamic_type: bool = False,
+        all_rules: bool = False,
+        timeout: float = 60.0,
+    ) -> dict[str, Any]:
+        clean_dev = _validate_device_name(device)
+        args = ["ax-audit", clean_dev]
+        if dynamic_type:
+            args.append("--dynamic-type")
+        if all_rules:
+            args.append("--all")
+        args.append("--json")
+        return self._run_json(
+            args, label="ax-audit", timeout=timeout, allowed_returncodes=frozenset({0, 1})
+        )
+
+    def ps(
+        self,
+        device: str,
+        *,
+        filter_text: str | None = None,
+        sort_by: str | None = None,
+        timeout: float = 30.0,
+    ) -> dict[str, Any]:
+        clean_dev = _validate_device_name(device)
+        args = ["--phone", clean_dev, "ps"]
+        if filter_text is not None:
+            args.append(_validate_non_flag_text(filter_text, "process filter"))
+        if sort_by is not None:
+            if sort_by not in _VALID_PS_SORTS:
+                valid = ", ".join(sorted(_VALID_PS_SORTS))
+                raise HostCheckError(f"Invalid sort key {sort_by!r}; expected one of: {valid}")
+            args.extend(["--sort", sort_by])
+        args.append("--json")
+        return self._run_json(args, label="ps", timeout=timeout)
+
+    def logs(
+        self,
+        device: str,
+        target: str | None = None,
+        *,
+        lines: int | None = None,
+        timeout: float = 30.0,
+    ) -> str:
+        clean_dev = _validate_device_name(device)
+        args = ["--phone", clean_dev, "logs"]
+        if target is not None:
+            args.append(_validate_non_flag_text(target, "log target"))
+        if lines is not None:
+            clean_lines = _validate_non_neg_int(lines, label="lines", max_value=50_000)
+            if clean_lines < 1:
+                raise HostCheckError("lines must be >= 1")
+            args.extend(["--lines", str(clean_lines)])
+        return self._run(args, timeout=timeout).strip()
+
+    def fidelity(
+        self,
+        device: str,
+        mode: str | None = None,
+        *,
+        timeout: float = 30.0,
+    ) -> str:
+        clean_dev = _validate_device_name(device)
+        args = ["--phone", clean_dev, "fidelity"]
+        if mode is not None:
+            if mode not in _VALID_FIDELITY_MODES:
+                valid = ", ".join(sorted(_VALID_FIDELITY_MODES))
+                raise HostCheckError(f"Invalid fidelity mode {mode!r}; expected one of: {valid}")
+            args.append(mode)
+        return self._run(args, timeout=timeout).strip()
+
+    def compare_screen(
+        self,
+        device: str,
+        baseline_path: Path | str,
+        *,
+        tolerance: int | None = None,
+        threshold: str | None = None,
+        diff_out: Path | str | None = None,
+        record_missing: bool = False,
+        timeout: float = 45.0,
+    ) -> tuple[bool, dict[str, Any]]:
+        clean_dev = _validate_device_name(device)
+        baseline = _validate_path(baseline_path, "baseline PNG")
+        args = ["compare", clean_dev, str(baseline)]
+        if tolerance is not None:
+            clean_tol = _validate_non_neg_int(tolerance, label="tolerance", max_value=255)
+            args.extend(["--tolerance", str(clean_tol)])
+        if threshold is not None:
+            if not _THRESHOLD_RE.match(threshold.strip()):
+                raise HostCheckError(f"Invalid compare threshold: {threshold!r}")
+            args.extend(["--threshold", threshold.strip()])
+        if diff_out is not None:
+            diff_p = _validate_path(diff_out, "diff PNG")
+            args.extend(["--diff", str(diff_p)])
+        if record_missing:
+            args.append("--record-missing")
+        args.append("--json")
+        proc = _run_x86sim(
+            self.binary,
+            args,
+            timeout=timeout,
+            env_overrides=self._effective_env(),
+            allowed_returncodes=frozenset({0, 1}),
+        )
+        try:
+            doc = _strict_json_loads(proc.stdout)
+            if not isinstance(doc, dict):
+                raise ValueError("expected JSON object")
+        except (json.JSONDecodeError, ValueError) as exc:
+            raise HostCheckError(f"Failed to parse x86sim compare JSON: {exc}") from exc
+        return proc.returncode == 0, doc
+
+    def record_start(
+        self,
+        device: str,
+        out_path: Path | str,
+        *,
+        max_seconds: int = 300,
+        timeout: float = 30.0,
+    ) -> dict[str, Any]:
+        clean_dev = _validate_device_name(device)
+        out_p = _validate_path(out_path, "recording output")
+        clean_max = _validate_non_neg_int(max_seconds, label="max_seconds", max_value=300)
+        if clean_max < 1:
+            raise HostCheckError("max_seconds must be between 1 and 300")
+        return self._run_json(
+            ["record", clean_dev, "start", str(out_p), "--max", str(clean_max)],
+            label="record start",
+            timeout=timeout,
+        )
+
+    def record_stop(self, device: str, *, timeout: float = 60.0) -> dict[str, Any]:
+        clean_dev = _validate_device_name(device)
+        return self._run_json(["record", clean_dev, "stop"], label="record stop", timeout=timeout)
+
+    def record_status(self, device: str, *, timeout: float = 30.0) -> dict[str, Any]:
+        clean_dev = _validate_device_name(device)
+        return self._run_json(
+            ["record", clean_dev, "status"], label="record status", timeout=timeout
+        )
+
+    def serve_start(
+        self,
+        *,
+        background: bool = True,
+        listen: str | None = None,
+        tailscale: bool = False,
+        funnel: bool = False,
+        cloudflared: bool = False,
+        ttl: str | None = None,
+        timeout: float = 30.0,
+    ) -> str:
+        tunnels = sum(int(flag) for flag in (tailscale, funnel, cloudflared))
+        if tunnels > 1:
+            raise HostCheckError(
+                "Specify at most one tunnel: --tailscale, --funnel, or --cloudflared"
+            )
+        args = ["serve"]
+        if background:
+            args.append("--bg")
+        if listen is not None:
+            if not _LISTEN_ADDR_RE.match(listen.strip()) or listen.strip().startswith("-"):
+                raise HostCheckError(f"Invalid --listen address: {listen!r}")
+            args.extend(["--listen", listen.strip()])
+        if tailscale:
+            args.append("--tailscale")
+        elif funnel:
+            args.append("--funnel")
+        elif cloudflared:
+            args.append("--cloudflared")
+        if ttl is not None:
+            args.extend(["--ttl", _validate_duration(ttl, "ttl")])
+        return self._run(args, timeout=timeout).strip()
+
+    def serve_status(self, *, timeout: float = 30.0) -> str:
+        return self._run(["serve", "status"], timeout=timeout).strip()
+
+    def serve_stop(self, *, timeout: float = 30.0) -> str:
+        return self._run(["serve", "stop"], timeout=timeout).strip()
+
+    def serve_link(
+        self,
+        *,
+        device: str | None = None,
+        control: bool = False,
+        ttl: str | None = None,
+        timeout: float = 30.0,
+    ) -> str:
+        args = ["serve", "link"]
+        if device is not None:
+            args.extend(["--phone", _validate_device_name(device)])
+        if control:
+            args.append("--control")
+        if ttl is not None:
+            args.extend(["--ttl", _validate_duration(ttl, "ttl")])
+        return self._run(args, timeout=timeout).strip()
+
+    # --- Tier 2: Translator Profiles, AOT Features & App CPU Profiling ---
+
+    def translator_show(self, device: str, *, timeout: float = 30.0) -> str:
+        clean_dev = _validate_device_name(device)
+        return self._run(["translator", clean_dev, "show"], timeout=timeout).strip()
+
+    def translator_set(
+        self,
+        device: str,
+        settings: Mapping[str, str],
+        *,
+        program: str | None = None,
+        timeout: float = 30.0,
+    ) -> str:
+        clean_dev = _validate_device_name(device)
+        if not settings:
+            raise HostCheckError("Specify at least one X86SIM_A64_*=VALUE translator setting")
+        args = ["translator", clean_dev, "set"]
+        if program is not None:
+            args.extend(["--program", _validate_safe_name(program, "program name")])
+        for k, v in settings.items():
+            ck, cv = _validate_translator_kv(k, v)
+            args.append(f"{ck}={cv}")
+        return self._run(args, timeout=timeout).strip()
+
+    def translator_clear(self, device: str, *, timeout: float = 30.0) -> str:
+        clean_dev = _validate_device_name(device)
+        return self._run(["translator", clean_dev, "clear"], timeout=timeout).strip()
+
+    def translator_apply_preset(
+        self,
+        device: str,
+        preset: str,
+        *,
+        timeout: float = 30.0,
+    ) -> dict[str, Any]:
+        clean_dev = _validate_device_name(device)
+        if preset not in TRANSLATOR_PRESETS:
+            valid = ", ".join(sorted(TRANSLATOR_PRESETS))
+            raise HostCheckError(f"Unknown translator preset {preset!r}; expected one of: {valid}")
+        kv = TRANSLATOR_PRESETS[preset]
+        if not kv:
+            out = self.translator_clear(clean_dev, timeout=timeout)
+        else:
+            out = self.translator_set(clean_dev, kv, timeout=timeout)
+        return {
+            "device": clean_dev,
+            "preset": preset,
+            "settings": dict(kv),
+            "output": out,
+        }
+
+    def aot_config(self, *, timeout: float = 30.0) -> dict[str, Any]:
+        return self._run_json(["aot", "config"], label="aot config", timeout=timeout)
+
+    def aot_features_list(self, device: str, *, timeout: float = 30.0) -> dict[str, Any]:
+        clean_dev = _validate_device_name(device)
+        raw = self._run(["aot", "--device", clean_dev, "features", "list"], timeout=timeout)
+        preset, toggles = parse_aot_features_list(raw)
+        return {
+            "device": clean_dev,
+            "preset": preset,
+            "features": [t.to_dict() for t in toggles],
+        }
+
+    def aot_features_preset(self, device: str, preset: str, *, timeout: float = 30.0) -> str:
+        clean_dev = _validate_device_name(device)
+        if preset not in _VALID_POOL_PRESETS:
+            valid = ", ".join(sorted(_VALID_POOL_PRESETS))
+            raise HostCheckError(f"Invalid AOT feature preset {preset!r}; expected one of: {valid}")
+        return self._run(
+            ["aot", "--device", clean_dev, "features", "preset", preset], timeout=timeout
+        ).strip()
+
+    def aot_features_set(
+        self, device: str, feature: str, enabled: bool, *, timeout: float = 30.0
+    ) -> str:
+        clean_dev = _validate_device_name(device)
+        if not isinstance(feature, str) or not _FEATURE_NAME_RE.match(feature):
+            raise HostCheckError(f"Invalid AOT feature name: {feature!r}")
+        state = "on" if enabled else "off"
+        return self._run(
+            ["aot", "--device", clean_dev, "features", "set", feature, state], timeout=timeout
+        ).strip()
+
+    def profile_app(
+        self,
+        device: str,
+        target: str,
+        *,
+        seconds: int = 10,
+        out_path: Path | str | None = None,
+        fmt: str = "text",
+        timeout: float = 120.0,
+    ) -> str:
+        clean_dev = _validate_device_name(device)
+        clean_target = _validate_non_flag_text(target, "bundle_id or pid")
+        clean_secs = _validate_non_neg_int(seconds, label="seconds", max_value=300)
+        if clean_secs < 1:
+            raise HostCheckError("seconds must be between 1 and 300")
+        if fmt not in _VALID_PROFILE_FORMATS:
+            valid = ", ".join(sorted(_VALID_PROFILE_FORMATS))
+            raise HostCheckError(f"Invalid profile format {fmt!r}; expected one of: {valid}")
+        args = [
+            "profile",
+            clean_dev,
+            clean_target,
+            "--secs",
+            str(clean_secs),
+            "--format",
+            fmt,
+        ]
+        if out_path is not None:
+            args.extend(["--out", str(_validate_path(out_path, "profile output"))])
+        clean_timeout = _validate_timeout(timeout)
+        return self._run(args, timeout=max(clean_timeout, float(clean_secs) + 30.0)).strip()
+
+    # --- Tier 2: Incremental App Install with Mach-O AOT Cache Fingerprinting ---
+
+    def install_app_smart(
+        self,
+        device: str,
+        app_path: Path | str,
+        *,
+        if_changed: bool = False,
+        timeout: float = 300.0,
+    ) -> dict[str, Any]:
+        """Install an app bundle with Mach-O LC_UUID diffing and optional skip-if-unchanged."""
+        clean_dev = _validate_device_name(device)
+        local_path = _validate_path(app_path, "app bundle")
+        try:
+            resolved_app = local_path.resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            raise IphoneBridgeError(f"App path does not exist: {local_path}") from exc
+
+        fp: AppBundleFingerprint | None = None
+        diff: AppCacheDiff | None = None
+        if resolved_app.is_dir():
+            fp = inspect_app_bundle(resolved_app)
+            diff = diff_app_bundle_cache(self._paths, clean_dev, fp)
+            if if_changed and diff.identical:
+                return {
+                    "device": clean_dev,
+                    "app_path": str(resolved_app),
+                    "skipped": True,
+                    "reason": "bundle_unchanged",
+                    "fingerprint": fp.to_dict(),
+                    "diff": diff.to_dict(),
+                    "output": "",
+                }
+
+        out = self._run(
+            ["--phone", clean_dev, "install", str(resolved_app)],
+            timeout=timeout,
+        ).strip()
+        if fp is not None:
+            record_app_bundle_cache(self._paths, clean_dev, fp)
+        return {
+            "device": clean_dev,
+            "app_path": str(resolved_app),
+            "skipped": False,
+            "fingerprint": fp.to_dict() if fp is not None else None,
+            "diff": diff.to_dict() if diff is not None else None,
+            "output": out,
+        }
+
+    # --- Tier 3: Complete Mac-Free Dev Toolchain, XCTest, Network Mocking & Test Env ---
+
+    def dev_status(self, *, timeout: float = 30.0) -> dict[str, Any]:
+        return self._run_json(["dev", "status", "--json"], label="dev status", timeout=timeout)
+
+    def dev_setup(
+        self,
+        step: str = "all",
+        *,
+        mode: str | None = None,
+        xip_path: Path | str | None = None,
+        background: bool = False,
+        timeout: float = 1800.0,
+    ) -> str:
+        if step not in _VALID_DEV_SETUP_STEPS:
+            valid = ", ".join(sorted(_VALID_DEV_SETUP_STEPS))
+            raise HostCheckError(f"Invalid dev setup step {step!r}; expected one of: {valid}")
+        args = ["dev", "setup", step]
+        if mode is not None:
+            if mode not in _VALID_DEV_MODES:
+                valid = ", ".join(sorted(_VALID_DEV_MODES))
+                raise HostCheckError(f"Invalid dev setup mode {mode!r}; expected one of: {valid}")
+            args.extend(["--mode", mode])
+        if xip_path is not None:
+            resolved_xip = _validate_path(xip_path, "Xcode.xip")
+            args.extend(["--xip", str(resolved_xip)])
+        if background:
+            args.append("--bg")
+        return self._run(args, timeout=timeout).strip()
+
+    def dev_new(
+        self,
+        name: str,
+        *,
+        parent_dir: Path | str | None = None,
+        timeout: float = 60.0,
+    ) -> str:
+        clean_name = _validate_safe_name(name, "project name")
+        args = ["dev", "new", clean_name]
+        if parent_dir is not None:
+            args.append(str(_validate_path(parent_dir, "parent directory")))
+        return self._run(args, timeout=timeout).strip()
+
+    def dev_build(
+        self,
+        project_dir: Path | str | None = None,
+        *,
+        device: str | None = None,
+        platform_name: str | None = None,
+        release: bool = False,
+        timeout: float = 1800.0,
+    ) -> str:
+        args = ["dev", "build"]
+        if project_dir is not None:
+            args.append(str(_validate_path(project_dir, "project directory")))
+        if device is not None:
+            args.extend(["--phone", _validate_device_name(device)])
+        elif platform_name is not None:
+            if platform_name not in _VALID_DEV_PLATFORMS:
+                valid = ", ".join(sorted(_VALID_DEV_PLATFORMS))
+                raise HostCheckError(
+                    f"Invalid platform {platform_name!r}; expected one of: {valid}"
+                )
+            cli_plat = "xros" if platform_name == "visionos" else platform_name
+            args.extend(["--platform", cli_plat])
+        if release:
+            args.append("--release")
+        return self._run(args, timeout=timeout).strip()
+
+    def dev_run(
+        self,
+        project_dir: Path | str | None = None,
+        *,
+        device: str | None = None,
+        start: bool = False,
+        release: bool = False,
+        no_build: bool = False,
+        timeout: float = 1800.0,
+    ) -> str:
+        args = ["dev", "run"]
+        if project_dir is not None:
+            args.append(str(_validate_path(project_dir, "project directory")))
+        if device is not None:
+            args.extend(["--phone", _validate_device_name(device)])
+        if start:
+            args.append("--start")
+        if release:
+            args.append("--release")
+        if no_build:
+            args.append("--no-build")
+        return self._run(args, timeout=timeout).strip()
+
+    def dev_test(
+        self,
+        project_dir: Path | str | None = None,
+        *,
+        device: str | None = None,
+        start: bool = False,
+        xctest: bool = False,
+        timeout: float = 1800.0,
+    ) -> tuple[bool, str]:
+        args = ["dev", "test"]
+        if xctest:
+            args.append("--xctest")
+        if project_dir is not None:
+            args.append(str(_validate_path(project_dir, "project directory")))
+        if device is not None:
+            args.extend(["--phone", _validate_device_name(device)])
+        if start:
+            args.append("--start")
+        proc = _run_x86sim(
+            self.binary,
+            args,
+            timeout=timeout,
+            env_overrides=self._effective_env(),
+            allowed_returncodes=frozenset({0, 1}),
+        )
+        return proc.returncode == 0, (proc.stdout.strip() or proc.stderr.strip())
+
+    def dev_convert(
+        self,
+        xcodeproj: Path | str,
+        *,
+        target: str | None = None,
+        out_dir: Path | str | None = None,
+        bundle_id: str | None = None,
+        timeout: float = 120.0,
+    ) -> str:
+        proj_path = _validate_path(xcodeproj, "xcodeproj")
+        args = ["dev", "convert", str(proj_path)]
+        if target is not None:
+            args.extend(["--target", _validate_safe_name(target, "target")])
+        if out_dir is not None:
+            args.extend(["--out", str(_validate_path(out_dir, "output directory"))])
+        if bundle_id is not None:
+            args.extend(["--bundle-id", _validate_bundle_id(bundle_id)])
+        return self._run(args, timeout=timeout).strip()
+
+    def dev_metro(
+        self,
+        project_dir: Path | str | None = None,
+        *,
+        stop: bool = False,
+        timeout: float = 30.0,
+    ) -> str:
+        args = ["dev", "metro"]
+        if project_dir is not None:
+            args.append(str(_validate_path(project_dir, "project directory")))
+        if stop:
+            args.append("--stop")
+        return self._run(args, timeout=timeout).strip()
+
+    def dev_reload(self, *, timeout: float = 15.0) -> str:
+        return self._run(["dev", "reload"], timeout=timeout).strip()
+
+    def dev_ship(
+        self,
+        project_dir: Path | str | None = None,
+        *,
+        upload: bool = False,
+        simulator: bool = False,
+        mac: bool = False,
+        notarize: bool = False,
+        timeout: float = 1800.0,
+    ) -> str:
+        args = ["dev", "ship-mac" if mac else "ship"]
+        if project_dir is not None:
+            args.append(str(_validate_path(project_dir, "project directory")))
+        if mac:
+            if notarize:
+                args.append("--notarize")
+        else:
+            if upload:
+                args.append("--upload")
+            if simulator:
+                args.append("--simulator")
+        return self._run(args, timeout=timeout).strip()
+
+    def run_xctest(
+        self,
+        device: str,
+        *,
+        spm_dir: Path | str | None = None,
+        xctestrun: Path | str | None = None,
+        app_path: Path | str | None = None,
+        test_bundle: Path | str | None = None,
+        only_testing: str | None = None,
+        json_out: Path | str | None = None,
+        junit_out: Path | str | None = None,
+        timeout: float = 1800.0,
+    ) -> tuple[bool, str]:
+        clean_dev = _validate_device_name(device)
+        if spm_dir is None and xctestrun is None and app_path is None and test_bundle is None:
+            raise HostCheckError(
+                "Specify at least one test source: --spm, --xctestrun, --app, or --test-bundle"
+            )
+        args = ["test", clean_dev]
+        if spm_dir is not None:
+            args.extend(["--spm", str(_validate_path(spm_dir, "SwiftPM directory"))])
+        if xctestrun is not None:
+            args.extend(["--xctestrun", str(_validate_path(xctestrun, "xctestrun file"))])
+        if app_path is not None:
+            args.extend(["--app", str(_validate_path(app_path, "app bundle"))])
+        if test_bundle is not None:
+            args.extend(["--test-bundle", str(_validate_path(test_bundle, "xctest bundle"))])
+        if only_testing is not None:
+            args.extend(["--only-testing", _validate_non_flag_text(only_testing, "only_testing")])
+        if json_out is not None:
+            args.extend(["--json", str(_validate_path(json_out, "results JSON"))])
+        if junit_out is not None:
+            args.extend(["--junit", str(_validate_path(junit_out, "junit XML"))])
+        proc = _run_x86sim(
+            self.binary,
+            args,
+            timeout=timeout,
+            env_overrides=self._effective_env(),
+            allowed_returncodes=frozenset({0, 1}),
+        )
+        return proc.returncode == 0, (proc.stdout.strip() or proc.stderr.strip())
+
+    def net_capture(
+        self,
+        device: str,
+        bundle_id: str,
+        enabled: bool,
+        *,
+        relaunch: bool = False,
+        timeout: float = 30.0,
+    ) -> str:
+        clean_dev = _validate_device_name(device)
+        clean_bid = _validate_bundle_id(bundle_id)
+        args = ["net", clean_dev, "capture", clean_bid, "on" if enabled else "off"]
+        if relaunch:
+            args.append("--relaunch")
+        return self._run(args, timeout=timeout).strip()
+
+    def net_log(
+        self,
+        device: str,
+        *,
+        bundle_id: str | None = None,
+        filter_text: str | None = None,
+        timeout: float = 30.0,
+    ) -> str:
+        clean_dev = _validate_device_name(device)
+        args = ["net", clean_dev, "log"]
+        if bundle_id is not None:
+            args.append(_validate_bundle_id(bundle_id))
+        if filter_text is not None:
+            args.extend(["--filter", _validate_non_flag_text(filter_text, "net log filter")])
+        return self._run(args, timeout=timeout).strip()
+
+    def net_mock_add(
+        self,
+        device: str,
+        url: str,
+        *,
+        status_code: int = 200,
+        body: str | None = None,
+        latency_ms: int | None = None,
+        fail_kind: str | None = None,
+        timeout: float = 30.0,
+    ) -> str:
+        clean_dev = _validate_device_name(device)
+        clean_url = _validate_url(url)
+        clean_status = _validate_non_neg_int(status_code, label="status_code", max_value=599)
+        if clean_status < 100:
+            raise HostCheckError("HTTP status_code must be between 100 and 599")
+        args = ["net", clean_dev, "mock", "add", clean_url, "--status", str(clean_status)]
+        if body is not None:
+            if "\x00" in body:
+                raise HostCheckError("Mock response body cannot contain NUL bytes")
+            args.extend(["--body", body])
+        if latency_ms is not None:
+            clean_lat = _validate_non_neg_int(latency_ms, label="latency_ms", max_value=60_000)
+            args.extend(["--latency", str(clean_lat)])
+        if fail_kind is not None:
+            if fail_kind not in _VALID_NET_FAIL_KINDS:
+                valid = ", ".join(sorted(_VALID_NET_FAIL_KINDS))
+                raise HostCheckError(f"Invalid mock fail kind {fail_kind!r}; expected: {valid}")
+            args.extend(["--fail", fail_kind])
+        return self._run(args, timeout=timeout).strip()
+
+    def net_mock_list(self, device: str, *, timeout: float = 30.0) -> str:
+        clean_dev = _validate_device_name(device)
+        return self._run(["net", clean_dev, "mock", "list"], timeout=timeout).strip()
+
+    def net_mock_clear(self, device: str, *, timeout: float = 30.0) -> str:
+        clean_dev = _validate_device_name(device)
+        return self._run(["net", clean_dev, "mock", "clear"], timeout=timeout).strip()
+
+    def apply_env(
+        self,
+        device: str,
+        *,
+        appearance: str | None = None,
+        locale: str | None = None,
+        language: str | None = None,
+        timezone: str | None = None,
+        location: str | None = None,
+        grants: Sequence[str] = (),
+        keychain_reset: bool = False,
+        restart: bool = False,
+        timeout: float = 60.0,
+    ) -> dict[str, Any]:
+        clean_dev = _validate_device_name(device)
+        args = ["env", clean_dev]
+        if appearance is not None:
+            if appearance not in _VALID_APPEARANCES:
+                raise HostCheckError(f"Invalid appearance {appearance!r}; expected light or dark")
+            args.extend(["--appearance", appearance])
+        if language is not None:
+            if not _LOCALE_RE.match(language.strip()):
+                raise HostCheckError(f"Invalid language specification: {language!r}")
+            args.extend(["--language", language.strip()])
+        if locale is not None:
+            if not _LOCALE_RE.match(locale.strip()):
+                raise HostCheckError(f"Invalid locale specification: {locale!r}")
+            args.extend(["--locale", locale.strip()])
+        if timezone is not None:
+            if not _TIMEZONE_RE.match(timezone.strip()) or ".." in timezone:
+                raise HostCheckError(f"Invalid timezone: {timezone!r}")
+            args.extend(["--timezone", timezone.strip()])
+        if location is not None:
+            if not _LAT_LON_RE.match(location.strip()):
+                raise HostCheckError(f"Invalid location (expected LAT,LON): {location!r}")
+            args.extend(["--location", location.strip()])
+        for grant in grants:
+            if "=" not in grant:
+                raise HostCheckError(f"Invalid --grant {grant!r}; expected SERVICE=BUNDLEID")
+            svc, bid = grant.split("=", 1)
+            if svc not in _VALID_PRIVACY_SERVICES:
+                valid = ", ".join(sorted(_VALID_PRIVACY_SERVICES))
+                raise HostCheckError(f"Invalid privacy service {svc!r}; expected one of: {valid}")
+            _validate_bundle_id(bid)
+            args.extend(["--grant", f"{svc}={bid}"])
+        if keychain_reset:
+            args.append("--keychain-reset")
+        if restart:
+            args.append("--restart")
+        args.append("--json")
+        return self._run_json(args, label="env", timeout=timeout)

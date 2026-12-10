@@ -92,6 +92,12 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     "install_x86sim": ("simbox.x86sim", "install_x86sim"),
     "setup_x86sim_xcode_parts": ("simbox.x86sim", "setup_x86sim_xcode_parts"),
     "setup_x86sim_xcode_parts_from_vm": ("simbox.x86sim", "setup_x86sim_xcode_parts_from_vm"),
+    "register_turbo_parsers": ("simbox._turbo_cli", "register_turbo_parsers"),
+    "handle_host_command": ("simbox._turbo_cli", "handle_host_command"),
+    "handle_turbo_command": ("simbox._turbo_cli", "handle_turbo_command"),
+    "handle_dev_command": ("simbox._turbo_cli", "handle_dev_command"),
+    "NativeTurboClient": ("simbox.turbo", "NativeTurboClient"),
+    "audit_host_turbo": ("simbox.turbo", "audit_host_turbo"),
 }
 
 
@@ -1946,6 +1952,7 @@ def build_parser() -> argparse.ArgumentParser:
     _register_snapshot_parsers(subparsers)
     _register_iphone_parsers(subparsers)
     _register_native_parsers(subparsers)
+    _resolve_attr("register_turbo_parsers")(subparsers)
     _register_drivers_parsers(subparsers)
 
     return parser
@@ -2999,6 +3006,15 @@ def _handle_command(args: argparse.Namespace) -> int:
 
     if args.command == "native":
         return _handle_native_command(paths, args)
+
+    if args.command == "host":
+        return _resolve_attr("handle_host_command")(paths, args)
+
+    if args.command == "turbo":
+        return _resolve_attr("handle_turbo_command")(paths, args)
+
+    if args.command == "dev":
+        return _resolve_attr("handle_dev_command")(paths, args)
 
     if args.command == "drivers":
         return _handle_drivers_command(paths, args)
