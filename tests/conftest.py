@@ -38,6 +38,7 @@ def _isolate_host_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iter
         monkeypatch.setattr(tempfile, "tempdir", str(fake_tmpdir))
         monkeypatch.delenv("SIMBOX_HOME", raising=False)
         monkeypatch.delenv("SIMBOX_X86SIM_BIN", raising=False)
+        monkeypatch.delenv("APPIMAGE_EXTRACT_AND_RUN", raising=False)
         monkeypatch.delenv("X86SIM_DATA", raising=False)
         monkeypatch.delenv("X86SIM_CACHE", raising=False)
         monkeypatch.delenv("X86SIM_SCRATCH", raising=False)
@@ -73,4 +74,9 @@ def _isolate_host_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iter
         monkeypatch.setattr("simbox.doctor._SYS_THP_SHMEM_ENABLED", fake_sys / "thp_shmem_enabled")
         monkeypatch.setattr("simbox.doctor._SYS_KVM_HALT_POLL_NS", fake_sys / "kvm_halt_poll_ns")
         monkeypatch.setattr("simbox.doctor._SYS_KVM_AMD_AVIC", fake_sys / "kvm_amd_avic")
+        monkeypatch.setattr("simbox.x86sim._DEV_FUSE", tmp_path / "_isolated_dev_fuse")
+        monkeypatch.setattr("simbox.x86sim._DEV_UDMABUF", tmp_path / "_isolated_dev_udmabuf")
+        monkeypatch.setattr("simbox.x86sim._LIBFUSE2_FALLBACK_PATHS", ())
+        monkeypatch.setattr("simbox.x86sim._LDCONFIG_FALLBACK_PATHS", ())
+        monkeypatch.setattr("simbox.x86sim.shutil.which", lambda _name: None)
         yield

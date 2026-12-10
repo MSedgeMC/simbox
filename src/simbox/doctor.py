@@ -1804,16 +1804,36 @@ def _check_native_ios(
     hw_gpus = [gpu for gpu in gpus if not _is_software_vulkan_gpu(gpu)]
     if hw_gpus:
         primary = hw_gpus[0]
+        raw_vid = primary.get("vendor_id", "").strip().lower()
+        if raw_vid.startswith("0x"):
+            raw_vid = raw_vid[2:]
+        vid = raw_vid.lstrip("0")
+        pci_arg = f"{vid}:0000" if vid else ""
+        gpu_type_arg = (
+            "virtual" if primary.get("device_type") == "PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU" else ""
+        )
         vendor = classify_gpu_vendor(
-            pci=f"{primary.get('vendor_id', '').removeprefix('0x')}:0000",
+            pci=pci_arg,
             name=primary.get("device_name", ""),
             driver=primary.get("driver_name", ""),
+            gpu_type=gpu_type_arg,
         )
     else:
         vendor = "cpu"
     transport_note = describe_gpu_transport(vendor, udmabuf_shared=udmabuf_ok)
 
-    status = get_x86sim_status(paths)
+    try:
+        status = get_x86sim_status(paths)
+    except (OSError, ValueError, RuntimeError) as exc:
+        return CheckResult(
+            name="native_ios",
+            severity=Severity.WARN,
+            summary="Failed to inspect x86sim installation status",
+            detail=f"{exc} | Detected GPU transport: {transport_note}",
+            fix_hint=(
+                "Verify SIMBOX_HOME permissions and run 'simbox engine status --backend x86sim'."
+            ),
+        )
     if not status.installed or status.binary_path is None:
         return CheckResult(
             name="native_ios",

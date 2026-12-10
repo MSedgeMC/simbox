@@ -2,7 +2,7 @@
 
 > **Date:** 2026-12-10
 > **Target Host:** AMD Ryzen 7 PRO 5850U (Zen 3, 8C/16T, AVX2/FMA/BMI2/SHA-NI/VAES/VPCLMULQDQ, 15 GiB usable RAM), AMD Radeon Vega (RADV RENOIR, Mesa 26.2.5), Linux 7.2.15-4-omarchy, `/dev/kvm`, `/dev/udmabuf`, btrfs.
-> **Target Workloads:** Unmodified Apple **iOS 27.2 Simulator** (`iPhone 18 Pro` / `iPhone19,2`, `iPhone Duo` / `iPhone19,4` dual-display foldable, `iPad Pro 13" M5` / `iPad17,4`), Stock Apps, SwiftUI/UIKit, WebKit, and React Native / Expo (`x10x-app`).
+> **Target Workloads:** Unmodified Apple **iOS 27.2 Simulator** (`iPhone 18 Pro` / `iPhone19,2`, `iPhone Duo` / `iPhone19,4` dual-display foldable, `iPad Pro 13" M5` / `iPad17,4`), Stock Apps, SwiftUI/UIKit, WebKit, and React Native / Expo apps (`DemoApp`).
 
 ---
 
@@ -298,7 +298,7 @@ simbox CLI / Python API
 4. **Unified `simbox iphone` routing & `simbox doctor` checks:**
    - Add `x86sim` readiness check to `simbox doctor`.
    - Route `simbox iphone {boot,screenshot,screenshot-all,open-url,install,launch,posture}` directly to `x86sim` when targeting a native Linux device (preserving `simbox`'s strict RFC 2083 PNG validation, `dir_fd`-anchored atomic screenshot writes, and Duo posture switching `folded`/`unfolded`/`both` via `x86sim hinge` / `sim_fold`).
-   - Run first full end-to-end validation (once `macos27` QA finishes and frees >3 GiB RAM): boot `iPhone 18 Pro` (`24B8117`) and `iPhone Duo` (`24B91016s`), measure actual cold/warm boot time, 60 fps Metal rendering, Expo/RN `x10x-app` launch + Fast Refresh, and screenshot capture!
+   - Run first full end-to-end validation (once `macos27` QA finishes and frees >3 GiB RAM): boot `iPhone 18 Pro` (`24B8117`) and `iPhone Duo` (`24B91016s`), measure actual cold/warm boot time, 60 fps Metal rendering, Expo/RN `DemoApp` launch + Fast Refresh, and screenshot capture!
 
 ### Phase 2 — Closing the Last CPU Gap: `80% → 90–95%+` Native (Target: 2–4 Weeks)
 Contribute/maintain targeted patches on a thin `x86sim` (`linux/arm64jit` + `dynarmic`) fork/PR stream:
@@ -309,7 +309,7 @@ Contribute/maintain targeted patches on a thin `x86sim` (`linux/arm64jit` + `dyn
    - Add a lightweight leaf-call IR opcode in `dynarmic` (saves only caller-saved SysV registers without exiting `Jit::Run`, ~4 ns overhead vs ~50 ns `svc`).
    - Route `libsystem_m` (`sin`, `cos`, `tan`, `exp`, `log`, `pow`, `atan2`, `sqrt`, `cbrt`, `fma`) and `Accelerate`/`vDSP` vector kernels directly to native x86-64 AVX2/FMA `glibc libm` / `OpenBLAS` → lifts `perf.js.float-math` from **0.10× → ~0.80–1.0×**.
 3. **Multi-Block Superblock Tuning & Optional Native `libhermes`:**
-   - Benchmark `X86SIM_A64_SIDE_EXITS=2..4` + `X86SIM_A64_SKIP_RET=1` on `webcov` and `x10x-app` (eliminating cross-block spills in hot loops).
+   - Benchmark `X86SIM_A64_SIDE_EXITS=2..4` + `X86SIM_A64_SKIP_RET=1` on `webcov` and `DemoApp` (eliminating cross-block spills in hot loops).
    - Prototype native x86-64 `libhermes` JSI thunk for React Native / Expo apps so JS execution bypasses ARM64 translation entirely (**~95–100% native JS + 100% native RADV Metal**).
 
 ---
@@ -324,8 +324,8 @@ Executed directly through the new `simbox engine --backend x86sim` + `simbox nat
 | **One-time Shared AOT Image Build (`1,188` chunks / `10.94M` blocks)** | N/A | **38s** (`1,744 MB` shared RX x86-64 code) | — |
 | **Warm Boot to Home Screen (Total)** | ~3.5m VM + 48–143s sim (`~260–350s`) | **26.21s** hot-cache (`40.53s` 1st AOT boot) | **~10–13× faster** |
 | **RAM Footprint (Booted Device)** | `8,192 MiB` (fixed VM) | **`2,572–2,788 MiB`** (`26.9 MiB` GPU VRAM, `Shared (udmabuf)`) | **~3.1× less RAM** |
-| **App Install (`x10xDev-arm64.app`, RN/Expo)** | ~9m 46s (`586s`) | **`53.34s`** (includes `406 MB` / `1.83M` blocks app AOT) | **~11× faster** |
-| **App Launch (`com.x10xcapital.app.dev`)** | `46.3–63.7s` | **`0.87s`** (`870 ms`) | **~53–73× faster** |
+| **App Install (`DemoApp-arm64.app`, RN/Expo)** | ~9m 46s (`586s`) | **`53.34s`** (includes `406 MB` / `1.83M` blocks app AOT) | **~11× faster** |
+| **App Launch (`com.example.demoapp`)** | `46.3–63.7s` | **`0.87s`** (`870 ms`) | **~53–73× faster** |
 | **Safari `open-url https://example.com`** | ~15–30s | **`0.14s`** (`140 ms`) | **>100× faster** |
 | **Retina PNG Screenshot (RFC 2083 validated)** | `21.1–26.1s` | **`393.85 ms` median** (`389.9–399.4 ms`) | **~54–66× faster** |
 | **Shutdown** | `23.6–24.9s` (+ VM stop) | **`~1.5s`** | **~16× faster** |

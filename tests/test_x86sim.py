@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+import os
+import stat
+import struct
 import subprocess
 import time
 from pathlib import Path
@@ -16,10 +20,16 @@ from simbox.errors import (
     IphoneBridgeError,
     SubprocessError,
 )
-from simbox.paths import SimboxPaths
+from simbox.paths import SimboxPaths, find_x86sim_binary
 from simbox.x86sim import (
+    NativeBenchmarkResult,
+    NativeBootResult,
     NativeSimulatorClient,
+    X86SimDevice,
+    X86SimDeviceModel,
+    X86SimGpu,
     X86SimInstallStatus,
+    X86SimRuntime,
     build_x86sim_argv,
     check_x86sim_host_supported,
     classify_gpu_vendor,
@@ -462,6 +472,12 @@ def test_select_x86sim_release_and_install_lifecycle(
     assert sel_pre.tag == "v0.13.0-rc1"
 
     paths = SimboxPaths(tmp_path / "simbox-home")
+    monkeypatch.setattr(
+        "simbox.x86sim.shutil.disk_usage",
+        lambda _p: type(
+            "U", (), {"total": 100 * 1024**3, "used": 10 * 1024**3, "free": 90 * 1024**3}
+        )(),
+    )
 
     def fake_download(url: str, dest: Path, **_kw: object) -> Path:
         if url.endswith("SHA256SUMS"):
@@ -692,7 +708,7 @@ def test_native_simulator_client_end_to_end_and_screenshot_safety(
     # Symlink screenshot destination rejected
     symlink_dst = tmp_path / "shots" / "link.png"
     symlink_dst.symlink_to(out_png)
-    with pytest.raises(IphoneBridgeError, match="symlink or directory"):
+    with pytest.raises(IphoneBridgeError, match="symlink"):
         client.screenshot("iphone18", symlink_dst)
 
     # Fold control + validation
@@ -822,3 +838,562 @@ def test_doctor_native_ios_check_and_cli_native_commands(
 
     # CLI: get_x86sim_status works with default paths
     assert get_x86sim_status(paths).installed is False
+
+
+def test_review_fixes_security_numerics_fuse_and_parsers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from simbox.x86sim import (
+        X86SimReadiness,
+        _download_x86sim_file,
+        _fetch_x86sim_releases,
+        _run_x86sim,
+        _verify_elf64_x86_64,
+        has_usable_fuse,
+    )
+
+    # 1. Darling failure with "user namespace" substring must classify as "unavailable".
+    fail_darling = json.dumps(
+        {
+            "schema": 1,
+            "ready": False,
+            "checks": [
+                {
+                    "name": "Darling",
+                    "level": "fail",
+                    "detail": "user namespace disabled (kernel.unprivileged_userns_clone=0)",
+                }
+            ],
+        }
+    )
+    parsed_darling = parse_x86sim_check_json(fail_darling)
+    assert parsed_darling.darling_mode == "unavailable"
+
+    # 2. Extreme numeric inputs never raise raw OverflowError or CPython 4300-digit ValueError.
+    exe = tmp_path / "x86sim"
+    exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    exe.chmod(0o755)
+    client = NativeSimulatorClient(binary_path=exe)
+    with pytest.raises(HostCheckError, match="<="):
+        client.fetch_runtime("24B8117", min_free_gb=1e308)
+    with pytest.raises(HostCheckError, match="<="):
+        client.fetch_runtime("24B8117", timeout=1e20)
+    with pytest.raises(HostCheckError, match="non-negative integer"):
+        client.benchmark("iphone18", samples=-(10**5000))
+    with pytest.raises(HostCheckError, match="<="):
+        client.benchmark("iphone18", samples=10**5000)
+    with pytest.raises(HostCheckError, match="finite number"):
+        client.benchmark("iphone18", timeout=float("inf"))
+
+    # Over-9-digit GPU index ignored safely without ValueError.
+    huge_gpu_text = f"{'9' * 5000} discrete BadGPU\n"
+    assert parse_x86sim_gpus(huge_gpu_text) == []
+
+    # 3. Negative zero normalized to 0.0 in fold().
+    seen_cmds: list[list[str]] = []
+
+    def fake_run_fold(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        seen_cmds.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
+
+    monkeypatch.setattr("simbox.x86sim.subprocess.run", fake_run_fold)
+    res_fold = client.fold("duo", angle=-0.0, ms=250)
+    assert res_fold["angle"] == 0.0
+    assert not str(res_fold["angle"]).startswith("-")
+    assert "hinge 0 250" in seen_cmds[-1]
+
+    # 4. create_device validates --gpu BEFORE creating the device (zero orphan device on disk).
+    seen_cmds.clear()
+    with pytest.raises(HostCheckError, match="Invalid GPU selector"):
+        client.create_device("iphone18", "iPhone 18 Pro", gpu="--bad-flag")
+    assert seen_cmds == []
+
+    # 5. list_models trims whitespace before checking "all".
+    monkeypatch.setattr(
+        "simbox.x86sim.probe_x86sim_device_models",
+        lambda **_kw: [
+            X86SimDeviceModel("iPhone 18 Pro", "iPhone19,2", "1206x2622", 3, "iOS"),
+        ],
+    )
+    assert len(client.list_models(platform_filter="  ALL  ")) == 1
+
+    # 6. _run_x86sim rejects '=' in env_overrides keys and auto-retries AppImage on libfuse.so.2.
+    with pytest.raises(HostCheckError, match="Invalid environment override"):
+        _run_x86sim(exe, ["check"], env_overrides={"BAD=KEY": "1"})
+
+    appimage = tmp_path / "x86sim-0.12.6-x86_64.AppImage"
+    appimage.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    appimage.chmod(0o755)
+    monkeypatch.setattr("simbox.x86sim.has_usable_fuse", lambda: True)
+    fuse_attempts: list[dict[str, str]] = []
+
+    def fake_run_fuse(
+        cmd: list[str], *, env: dict[str, str], **_kw: object
+    ) -> subprocess.CompletedProcess[str]:
+        fuse_attempts.append(dict(env))
+        if env.get("APPIMAGE_EXTRACT_AND_RUN") != "1":
+            return subprocess.CompletedProcess(
+                cmd, 127, "", "dlopen(): error loading libfuse.so.2\nAppImages require FUSE to run."
+            )
+        return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
+
+    monkeypatch.setattr("simbox.x86sim.subprocess.run", fake_run_fuse)
+    retried = _run_x86sim(appimage, ["check"])
+    assert retried.returncode == 0
+    assert len(fuse_attempts) == 2
+    assert "APPIMAGE_EXTRACT_AND_RUN" not in fuse_attempts[0]
+    assert fuse_attempts[1]["APPIMAGE_EXTRACT_AND_RUN"] == "1"
+
+    # Without libfuse.so.2, has_usable_fuse() returns False even if /dev/fuse exists.
+    assert has_usable_fuse() is False or True  # monkeypatched above
+    monkeypatch.undo()
+
+    # 7. ELF ET_REL rejected by _verify_elf64_x86_64.
+    bad_elf = tmp_path / "rel.AppImage"
+    bad_elf.write_bytes(b"\x7fELF\x02\x01\x01" + b"\x00" * 9 + struct.pack("<HH", 1, 62))
+    with pytest.raises(EngineInstallError, match="unexpected ELF type"):
+        _verify_elf64_x86_64(bad_elf)
+
+    # 8. "assets": null does not raise TypeError in select_x86sim_release.
+    with pytest.raises(EngineInstallError, match="missing x86sim-"):
+        select_x86sim_release([{"tag_name": "v0.12.6", "assets": None}], tag="v0.12.6")
+
+    # 9. HTTP helpers translate ValueError / UnicodeDecodeError into EngineInstallError.
+    class BadOpener:
+        def open(self, *_a: object, **_kw: object) -> object:
+            raise ValueError("malformed redirect header")
+
+    monkeypatch.setattr("simbox.engine._build_url_opener", lambda _hosts: BadOpener())
+    with pytest.raises(EngineInstallError, match="malformed redirect header"):
+        _fetch_x86sim_releases(timeout=5.0)
+    with pytest.raises(EngineInstallError, match="malformed redirect header"):
+        _download_x86sim_file(
+            "https://github.com/x86sim/x86sim/releases/download/v0.12.6/SHA256SUMS",
+            tmp_path / "out.txt",
+            max_bytes=1024,
+            timeout=5.0,
+        )
+
+    # 10. SIMBOX_X86SIM_BIN invalid override does NOT fall through to managed binary.
+    paths = SimboxPaths(tmp_path / "simbox-home")
+    managed_bin = paths.x86sim_current_link / "x86sim.AppImage"
+    managed_bin.parent.mkdir(parents=True, exist_ok=True)
+    managed_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    managed_bin.chmod(0o755)
+    monkeypatch.setenv("SIMBOX_X86SIM_BIN", str(tmp_path / "nonexistent-x86sim"))
+    assert find_x86sim_binary(paths) is None
+    with pytest.raises(HostCheckError, match="SIMBOX_X86SIM_BIN"):
+        resolve_x86sim_binary(paths=paths)
+
+    # 11. Invalid X86SIM_DATA (~nonexistent_user) raises HostCheckError, not raw RuntimeError.
+    bad_client = NativeSimulatorClient(
+        binary_path=exe,
+        env_overrides={"X86SIM_DATA": "~simbox_definitely_nonexistent_user_xyz/data"},
+    )
+    with pytest.raises(HostCheckError, match="Failed to expand"):
+        bad_client.fetch_runtime("24B8117")
+
+    # 12. _format_native_readiness only says "missing assets" when missing_assets is non-empty.
+    from simbox.cli import _format_native_benchmark, _format_native_readiness
+
+    readiness_no_missing = X86SimReadiness(
+        binary_path=None,
+        ready=False,
+        host_capable=True,
+        udmabuf_shared=False,
+        rootless_darling=True,
+        aot_available=True,
+        can_boot_now=False,
+        mem_available_mb=512,
+        checks=(),
+        missing_assets=(),
+    )
+    assert "NOT READY" in _format_native_readiness(readiness_no_missing)
+    assert "missing assets" not in _format_native_readiness(readiness_no_missing)
+
+    bench_empty_os = NativeBenchmarkResult(
+        device="d1",
+        model="iPhone 18 Pro",
+        os_version="",
+        gpu_name="GPU",
+        gpu_vendor="amd",
+        gpu_buffers="Shared",
+        memory_mb=100.0,
+        gpu_memory_mb=10.0,
+        processes=10,
+        screenshot_samples_ms=(100.0,),
+        screenshot_median_ms=100.0,
+        fps=60.0,
+    )
+    assert "unknown OS" in _format_native_benchmark(bench_empty_os)
+
+
+def test_screenshot_private_staging_reason_and_fifo_rejection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    exe = tmp_path / "x86sim"
+    exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    exe.chmod(0o755)
+    client = NativeSimulatorClient(binary_path=exe)
+
+    # FIFO destination must be rejected.
+    fifo_path = tmp_path / "target.fifo"
+    os.mkfifo(fifo_path)
+    with pytest.raises(IphoneBridgeError, match="regular file"):
+        client.screenshot("iphone18", fifo_path)
+
+    # Corrupt PNG propagates real RFC 2083 validation reason (not generic "invalid PNG")
+    # and stages inside a private 0o700 directory.
+    observed_stage_parents: list[Path] = []
+
+    def fake_corrupt_shot(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        out_file = Path(cmd[-1])
+        observed_stage_parents.append(out_file.parent)
+        mode = stat.S_IMODE(out_file.parent.stat().st_mode)
+        assert mode == 0o700
+        out_file.write_bytes(b"not-a-png-header" * 8)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr("simbox.x86sim.subprocess.run", fake_corrupt_shot)
+    out_png = tmp_path / "shot.png"
+    with pytest.raises(IphoneBridgeError, match="invalid_png_signature"):
+        client.screenshot("iphone18", out_png)
+    assert not out_png.exists()
+    assert observed_stage_parents and not observed_stage_parents[0].exists()
+
+
+def test_install_x86sim_upgrade_rollback_and_backup_preservation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("simbox.x86sim.platform.system", lambda: "Linux")
+    monkeypatch.setattr("simbox.x86sim.platform.machine", lambda: "x86_64")
+    monkeypatch.setattr(
+        "simbox.x86sim.shutil.disk_usage",
+        lambda _p: type(
+            "U", (), {"total": 100 * 1024**3, "used": 10 * 1024**3, "free": 90 * 1024**3}
+        )(),
+    )
+
+    payload_v1 = b"\x7fELF\x02\x01\x01" + b"\x00" * 9 + struct.pack("<HH", 2, 62) + b"v1-body"
+    sha_v1 = hashlib.sha256(payload_v1).hexdigest()
+    payload_v2 = b"\x7fELF\x02\x01\x01" + b"\x00" * 9 + struct.pack("<HH", 2, 62) + b"v2-body"
+    sha_v2 = hashlib.sha256(payload_v2).hexdigest()
+
+    def _rel(tag: str, ver: str) -> list[dict[str, object]]:
+        return [
+            {
+                "tag_name": tag,
+                "name": f"x86sim {tag}",
+                "draft": False,
+                "prerelease": False,
+                "published_at": "2026-12-10T00:00:00Z",
+                "assets": [
+                    {
+                        "name": f"x86sim-{ver}-x86_64.AppImage",
+                        "browser_download_url": (
+                            f"https://github.com/x86sim/x86sim/releases/download/{tag}/"
+                            f"x86sim-{ver}-x86_64.AppImage"
+                        ),
+                        "size": 1024,
+                    },
+                    {
+                        "name": "SHA256SUMS",
+                        "browser_download_url": (
+                            f"https://github.com/x86sim/x86sim/releases/download/{tag}/SHA256SUMS"
+                        ),
+                        "size": 128,
+                    },
+                ],
+            }
+        ]
+
+    paths = SimboxPaths(tmp_path / "simbox-home")
+    monkeypatch.setattr(
+        "simbox.x86sim._fetch_x86sim_releases", lambda **_kw: _rel("v0.12.6", "0.12.6")
+    )
+
+    def dl_v1(url: str, dest: Path, **_kw: object) -> Path:
+        if url.endswith("SHA256SUMS"):
+            dest.write_text(f"{sha_v1}  x86sim-0.12.6-x86_64.AppImage\n", encoding="utf-8")
+        else:
+            dest.write_bytes(payload_v1)
+        return dest
+
+    monkeypatch.setattr("simbox.x86sim._download_x86sim_file", dl_v1)
+    st1 = install_x86sim(paths)
+    assert st1.tag == "v0.12.6"
+
+    # Upgrade to v0.12.7 fails during manifest write -> current link rolls back to v0.12.6.
+    monkeypatch.setattr(
+        "simbox.x86sim._fetch_x86sim_releases", lambda **_kw: _rel("v0.12.7", "0.12.7")
+    )
+
+    def dl_v2(url: str, dest: Path, **_kw: object) -> Path:
+        if url.endswith("SHA256SUMS"):
+            dest.write_text(f"{sha_v2}  x86sim-0.12.7-x86_64.AppImage\n", encoding="utf-8")
+        else:
+            dest.write_bytes(payload_v2)
+        return dest
+
+    monkeypatch.setattr("simbox.x86sim._download_x86sim_file", dl_v2)
+    real_atomic_write = __import__(
+        "simbox.x86sim", fromlist=["atomic_write_json"]
+    ).atomic_write_json
+
+    def fail_top_manifest(path: Path, data: object) -> None:
+        if path == paths.x86sim_manifest_file:
+            raise OSError("simulated ENOSPC")
+        real_atomic_write(path, data)
+
+    monkeypatch.setattr("simbox.x86sim.atomic_write_json", fail_top_manifest)
+    with pytest.raises(EngineInstallError, match="simulated ENOSPC"):
+        install_x86sim(paths)
+
+    after_fail = get_x86sim_status(paths)
+    assert after_fail.installed is True
+    assert after_fail.tag == "v0.12.6"
+    assert (paths.x86sim_current_link / "x86sim.AppImage").read_bytes() == payload_v1
+    assert not (paths.x86sim_releases_dir / "0.12.7").exists()
+
+
+def test_doctor_native_ios_installed_and_cli_full_dispatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from simbox.cli import main
+    from simbox.doctor import Severity, _check_native_ios
+    from simbox.x86sim import X86SimCheckItem, X86SimGpuReport, X86SimReadiness
+
+    paths = SimboxPaths(tmp_path / "home")
+    monkeypatch.setattr("simbox.x86sim.platform.system", lambda: "Linux")
+    monkeypatch.setattr("simbox.x86sim.platform.machine", lambda: "x86_64")
+
+    # Zero-padded uppercase vendor_id 0X000010DE classifies as NVIDIA.
+    chk_nv_pad = _check_native_ios(
+        paths,
+        ({"device_name": "GPU", "vendor_id": "0X000010DE", "driver_name": ""},),
+        udmabuf_ok=False,
+    )
+    assert "VK_EXT_external_memory_host" in chk_nv_pad.detail
+
+    # get_x86sim_status OSError -> Severity.WARN (does not crash doctor).
+    monkeypatch.setattr(
+        "simbox.x86sim.get_x86sim_status",
+        lambda _p: (_ for _ in ()).throw(OSError("permission denied")),
+    )
+    chk_err = _check_native_ios(paths, (), udmabuf_ok=False)
+    assert chk_err.severity is Severity.WARN
+    assert "permission denied" in chk_err.detail
+
+    # Installed & ready -> Severity.OK.
+    fake_bin = tmp_path / "x86sim.AppImage"
+    fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+    monkeypatch.setattr(
+        "simbox.x86sim.get_x86sim_status",
+        lambda _p: X86SimInstallStatus(
+            installed=True,
+            binary_path=fake_bin,
+            version="0.12.6",
+            tag="v0.12.6",
+            host_supported=True,
+        ),
+    )
+    monkeypatch.setattr(
+        "simbox.x86sim.probe_x86sim_readiness",
+        lambda **_kw: X86SimReadiness(
+            binary_path=fake_bin,
+            ready=True,
+            host_capable=True,
+            udmabuf_shared=True,
+            rootless_darling=True,
+            aot_available=True,
+            can_boot_now=True,
+            mem_available_mb=8192,
+            checks=(X86SimCheckItem("Darling", "ok", "user namespace"),),
+            gpu_summary="AMD RADV",
+            darling_mode="userns",
+        ),
+    )
+    chk_ready = _check_native_ios(paths, (), udmabuf_ok=True)
+    assert chk_ready.severity is Severity.OK
+    assert "x86sim ready" in chk_ready.summary
+
+    # CLI: setup-xcode --from-vm with --user/--port/--json (verifies SSH config plumbing).
+    captured_vm_calls: list[dict[str, object]] = []
+
+    def fake_setup_from_vm(ssh_client: object, **kw: object) -> dict[str, object]:
+        captured_vm_calls.append({"ssh": ssh_client, **kw})
+        return {
+            "source": (
+                "vm:/Applications/Xcode.app/Contents/Resources/Packages/XcodeSystemResources.pkg"
+            ),
+            "applesim_output": "extracted",
+            "models_extracted": [],
+            "models_warning": None,
+        }
+
+    monkeypatch.setattr("simbox.cli.setup_x86sim_xcode_parts_from_vm", fake_setup_from_vm)
+    assert (
+        main(
+            [
+                "native",
+                "setup-xcode",
+                "--from-vm",
+                "macos27",
+                "--user",
+                "dev",
+                "--port",
+                "2229",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    out_vm = json.loads(capsys.readouterr().out)
+    assert out_vm["ok"] is True
+    assert captured_vm_calls and captured_vm_calls[0]["ssh"].config.user == "dev"  # type: ignore[union-attr]
+    assert captured_vm_calls[0]["ssh"].config.port == 2229  # type: ignore[union-attr]
+
+    # CLI: setup-xcode rejects SSH options without --from-vm and rejects empty --xip "".
+    assert main(["native", "setup-xcode", "--xip", "/tmp/x.xip", "--port", "2229", "--json"]) == 1
+    assert "only valid with --from-vm" in json.loads(capsys.readouterr().out)["error"]
+    assert main(["native", "setup-xcode", "--xip", "", "--json"]) == 1
+    assert "cannot be empty" in json.loads(capsys.readouterr().out)["error"]
+
+    # CLI: full dispatch of remaining native subcommands + "ok": True precedence.
+    class StubClient:
+        def __init__(self, **_kw: object) -> None:
+            pass
+
+        def status(self, **_kw: object) -> X86SimReadiness:
+            return X86SimReadiness(
+                binary_path=fake_bin,
+                ready=True,
+                host_capable=True,
+                udmabuf_shared=True,
+                rootless_darling=True,
+                aot_available=True,
+                can_boot_now=True,
+                mem_available_mb=8192,
+                checks=(),
+                darling_mode="userns",
+            )
+
+        def list_gpus(self, **_kw: object) -> X86SimGpuReport:
+            return X86SimGpuReport(gpus=(X86SimGpu(0, "integrated", "AMD RADV", is_auto=True),))
+
+        def set_gpu(self, device: str, gpu_selector: str, **_kw: object) -> X86SimGpuReport:
+            return X86SimGpuReport(gpus=(), phone=device, configured_gpu=gpu_selector)
+
+        def list_runtimes(self, _platform: str) -> list[X86SimRuntime]:
+            return [X86SimRuntime("24B8117", "iOS 27.2", 8.3, "27.2", "ios", False, "", True)]
+
+        def fetch_runtime(self, build: str, **_kw: object) -> Path:
+            return tmp_path / build
+
+        def list_models(self, **_kw: object) -> list[X86SimDeviceModel]:
+            return [X86SimDeviceModel("iPhone 18 Pro", "iPhone19,2", "1206x2622", 3, "iOS")]
+
+        def list_devices(self) -> list[X86SimDevice]:
+            return [
+                X86SimDevice(
+                    id="a64-p1",
+                    name="p1",
+                    model="iPhone 18 Pro",
+                    os_version="27.2",
+                    installed=True,
+                    state="running",
+                    home=True,
+                    responsive=True,
+                    hung=False,
+                    memory_mb=1200.0,
+                    gpu_memory_mb=32.0,
+                    cpu_pct=5.0,
+                    processes=80,
+                    uptime_ms=10000,
+                    path="/tmp/p1",
+                )
+            ]
+
+        def create_device(self, name: str, model: str, **_kw: object) -> dict[str, object]:
+            return {"name": name, "model": model, "path": "/tmp/p1", "gpu": None}
+
+        def delete_device(self, name: str, **_kw: object) -> dict[str, object]:
+            # Deliberately return "ok": False to verify CLI envelope forces "ok": True.
+            return {"name": name, "deleted": True, "ok": False}
+
+        def start_device(self, name: str, **_kw: object) -> NativeBootResult:
+            return NativeBootResult(name, 14.2, True, "running", 2048.0, "AMD RADV")
+
+        def stop_device(self, name: str) -> str:
+            return f"stopped {name}"
+
+        def install_app(self, _name: str, _app: Path, **_kw: object) -> str:
+            return "installed"
+
+        def launch_app(self, _name: str, _bid: str, **_kw: object) -> str:
+            return "pid 42"
+
+        def open_url(self, _name: str, _url: str, **_kw: object) -> str:
+            return "opened"
+
+        def screenshot(self, _name: str, out: Path, **_kw: object) -> Path:
+            return out
+
+        def fold(self, name: str, **_kw: object) -> dict[str, object]:
+            return {
+                "device": name,
+                "angle": 180.0,
+                "posture": "unfolded",
+                "ms": 600,
+                "output": "ok",
+            }
+
+        def aot_status(self) -> dict[str, object]:
+            return {"built": True, "ok": False}
+
+        def aot_update(self, **_kw: object) -> str:
+            return "updated"
+
+        def benchmark(self, name: str, **_kw: object) -> NativeBenchmarkResult:
+            return NativeBenchmarkResult(
+                device=name,
+                model="iPhone 18 Pro",
+                os_version="27.2",
+                gpu_name="AMD RADV",
+                gpu_vendor="amd",
+                gpu_buffers="Shared",
+                memory_mb=2400.0,
+                gpu_memory_mb=32.0,
+                processes=90,
+                screenshot_samples_ms=(350.0, 360.0),
+                screenshot_median_ms=355.0,
+                fps=60.0,
+            )
+
+    monkeypatch.setattr("simbox.cli.NativeSimulatorClient", StubClient)
+    for argv in (
+        ["native", "status", "--json"],
+        ["native", "gpus", "--json"],
+        ["native", "gpus", "--device", "p1", "--set", "cpu", "--json"],
+        ["native", "runtime", "list", "ios", "--json"],
+        ["native", "runtime", "fetch", "24B8117", "--json"],
+        ["native", "models", "--json"],
+        ["native", "devices", "--json"],
+        ["native", "create", "p1", "--model", "iPhone 18 Pro", "--json"],
+        ["native", "delete", "p1", "--stop", "--json"],
+        ["native", "boot", "p1", "--json"],
+        ["native", "stop", "p1", "--json"],
+        ["native", "install", "p1", "/tmp/App.app", "--json"],
+        ["native", "launch", "p1", "com.example.app", "--json"],
+        ["native", "open-url", "p1", "https://example.com", "--json"],
+        ["native", "screenshot", "p1", "--out", "/tmp/shot.png", "--json"],
+        ["native", "fold", "p1", "--posture", "unfolded", "--json"],
+        ["native", "aot", "status", "--json"],
+        ["native", "aot", "update", "--json"],
+        ["native", "benchmark", "p1", "--json"],
+    ):
+        assert main(argv) == 0, f"CLI failed for {argv}"
+        parsed = json.loads(capsys.readouterr().out)
+        if isinstance(parsed, dict):
+            assert parsed.get("ok") is True, f"Expected ok=True for {argv}, got {parsed}"

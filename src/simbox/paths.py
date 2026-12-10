@@ -388,12 +388,22 @@ def find_engine_tool(tool_name: str, paths: SimboxPaths | None = None) -> Path |
 
 
 def find_x86sim_binary(paths: SimboxPaths | None = None) -> Path | None:
-    """Locate the managed or system `x86sim` binary / AppImage."""
-    env_bin = os.environ.get(SIMBOX_X86SIM_BIN_ENV, "").strip()
-    if env_bin and "\x00" not in env_bin and "\n" not in env_bin and "\r" not in env_bin:
-        expanded = _safe_expanduser(env_bin)
-        if expanded is not None and _is_executable_file(expanded):
-            return expanded
+    """Locate the managed or system `x86sim` binary / AppImage.
+
+    When ``SIMBOX_X86SIM_BIN`` is explicitly set to a non-empty value, it is treated
+    authoritatively (never silently falling back to another binary if the configured
+    path is invalid, missing, or non-executable).
+    """
+    raw_env_bin = os.environ.get(SIMBOX_X86SIM_BIN_ENV)
+    if raw_env_bin is not None:
+        env_bin = raw_env_bin.strip()
+        if env_bin:
+            if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in env_bin):
+                return None
+            expanded = _safe_expanduser(env_bin)
+            if expanded is not None and _is_executable_file(expanded):
+                return expanded
+            return None
 
     resolved_paths = paths or SimboxPaths()
     candidates: list[Path] = [

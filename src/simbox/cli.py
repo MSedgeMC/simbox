@@ -270,7 +270,11 @@ def _format_native_readiness(report: X86SimReadiness) -> str:
     state = (
         "READY"
         if report.ready
-        else ("HOST READY (missing assets)" if report.host_capable else "NOT READY")
+        else (
+            "HOST READY (missing assets)"
+            if (report.host_capable and report.missing_assets)
+            else "NOT READY"
+        )
     )
     lines = [
         f"simbox native (x86sim) — {state}",
@@ -389,7 +393,15 @@ def _format_native_boot(result: NativeBootResult) -> str:
 
 def _format_native_benchmark(result: NativeBenchmarkResult) -> str:
     fps_str = f"{result.fps:.1f} fps" if result.fps is not None else "unavailable"
-    os_label = result.os_version if " " in result.os_version else f"iOS {result.os_version}"
+    os_raw = result.os_version.strip()
+    if not os_raw:
+        os_label = "unknown OS"
+    elif " " in os_raw or any(
+        os_raw.lower().startswith(p) for p in ("ios", "ipados", "watchos", "tvos", "visionos")
+    ):
+        os_label = os_raw
+    else:
+        os_label = f"iOS {os_raw}"
     lines = [
         f"Native Simulator Benchmark — {result.device} ({result.model}, {os_label})",
         f"  GPU:               {result.gpu_name or 'unknown'} ({result.gpu_vendor})",
@@ -2607,13 +2619,7 @@ def _handle_native_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
             )
         include_3d = not args.no_3d_models
         if args.from_vm is not None:
-            vm_args = argparse.Namespace(
-                name=args.from_vm,
-                ssh_user=args.ssh_user,
-                port=args.port,
-                identity=args.identity,
-            )
-            ssh_cfg = _build_ssh_config(paths, vm_args)
+            ssh_cfg = _build_ssh_config(paths, args.from_vm, args)
             ssh_client = _resolve_attr("GuestSshClient")(ssh_cfg)
             res = _resolve_attr("setup_x86sim_xcode_parts_from_vm")(
                 ssh_client,
@@ -2622,7 +2628,12 @@ def _handle_native_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
                 timeout=args.timeout,
             )
         else:
-            raw_src = args.xip or args.pkg or args.xcode_app
+            if args.user is not None or args.port is not None or args.identity is not None:
+                raise SimboxError(
+                    "SSH options (--user, --port, --identity) are only valid with --from-vm",
+                    hint="Remove SSH flags when extracting from --xip, --pkg, or --xcode-app.",
+                )
+            raw_src = next(val for val in (args.xip, args.pkg, args.xcode_app) if val is not None)
             flag_name = sources[0]
             src_path = _require_cli_path(raw_src, flag_name, err_cls=IphoneBridgeError)
             res = _resolve_attr("setup_x86sim_xcode_parts")(
@@ -2691,7 +2702,7 @@ def _handle_native_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
     if args.native_cmd == "delete":
         deleted = client.delete_device(args.name, stop=args.stop)
         if args.json:
-            _print_json({"ok": True, **deleted})
+            _print_json({**deleted, "ok": True})
         else:
             print(f"Deleted native simulator {args.name}")
         return 0
@@ -2785,7 +2796,7 @@ def _handle_native_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
         if args.native_aot_cmd == "status":
             aot_doc = client.aot_status()
             if args.json:
-                _print_json({"ok": True, **aot_doc})
+                _print_json({**aot_doc, "ok": True})
             else:
                 _print_json(aot_doc)
             return 0
