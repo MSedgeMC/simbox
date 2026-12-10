@@ -1620,7 +1620,7 @@ class GuestSshClient:
     def _common_options(
         self,
         *,
-        _control_path: Path | None | _UnsetType = _UNSET,
+        _control_path: Path | _UnsetType | None = _UNSET,
     ) -> list[str]:
         opts = [
             "-F",
@@ -1682,7 +1682,7 @@ class GuestSshClient:
         self,
         remote_cmd: str,
         *,
-        _control_path: Path | None | _UnsetType = _UNSET,
+        _control_path: Path | _UnsetType | None = _UNSET,
     ) -> list[str]:
         """Build a safe ssh argv list with option-injection protection."""
         clean_cmd = self._validate_remote_cmd(remote_cmd)
@@ -1702,7 +1702,7 @@ class GuestSshClient:
         remote_path: str,
         *,
         recursive: bool = False,
-        _control_path: Path | None | _UnsetType = _UNSET,
+        _control_path: Path | _UnsetType | None = _UNSET,
     ) -> list[str]:
         """Build a safe scp upload argv list."""
         clean_remote = _validate_remote_path(remote_path)
@@ -1726,7 +1726,7 @@ class GuestSshClient:
         remote_path: str,
         local_path: Path,
         *,
-        _control_path: Path | None | _UnsetType = _UNSET,
+        _control_path: Path | _UnsetType | None = _UNSET,
     ) -> list[str]:
         """Build a safe scp download argv list."""
         clean_remote = _validate_remote_path(remote_path)
@@ -1813,7 +1813,7 @@ class GuestSshClient:
         self,
         *,
         timeout: float = 5.0,
-        _control_path: Path | None | _UnsetType = _UNSET,
+        _control_path: Path | _UnsetType | None = _UNSET,
     ) -> bool:
         """Probe ControlMaster via `-O check` and unlink dead socket so a single retry can run."""
         if timeout <= 0:
@@ -1888,7 +1888,7 @@ class GuestSshClient:
         timeout: float,
         action: str,
         retry_on_stale_mux: bool = False,
-        _control_path: Path | None | _UnsetType = _UNSET,
+        _control_path: Path | _UnsetType | None = _UNSET,
     ) -> subprocess.CompletedProcess[str]:
         clean_timeout = _validate_timeout_float(
             timeout, "timeout", max_value=_MAX_HOST_SSH_TIMEOUT_SECS

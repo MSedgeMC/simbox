@@ -729,7 +729,7 @@ def _check_engine(
     paths: SimboxPaths,
     profile: VmProfile | None = None,
     *,
-    engine_status: EngineStatus | None | _EngineStatusUnsetType = _ENGINE_STATUS_UNSET,
+    engine_status: EngineStatus | _EngineStatusUnsetType | None = _ENGINE_STATUS_UNSET,
 ) -> CheckResult:
     if engine_status is None:
         return CheckResult(
@@ -1444,7 +1444,7 @@ def _check_vm_storage() -> CheckResult:
 
 def _read_source_manifest_tb_size(
     paths: SimboxPaths,
-    engine_status: EngineStatus | None | _EngineStatusUnsetType = _ENGINE_STATUS_UNSET,
+    engine_status: EngineStatus | _EngineStatusUnsetType | None = _ENGINE_STATUS_UNSET,
 ) -> int | None:
     if isinstance(engine_status, _EngineStatusUnsetType):
         try:
@@ -1504,7 +1504,7 @@ def _valid_optimize_vm_name(reg_name: str | None) -> str | None:
 
 def _check_arm64_tcg(
     paths: SimboxPaths,
-    engine_status: EngineStatus | None | _EngineStatusUnsetType = _ENGINE_STATUS_UNSET,
+    engine_status: EngineStatus | _EngineStatusUnsetType | None = _ENGINE_STATUS_UNSET,
 ) -> CheckResult:
     discovery_errors: list[str] = []
     registered_labels: dict[Path, str] = {}
@@ -1551,7 +1551,7 @@ def _check_arm64_tcg(
         )
 
     is_arm64 = platform.machine().lower() in {"aarch64", "arm64"}
-    resolved_status: EngineStatus | None | _EngineStatusUnsetType = engine_status
+    resolved_status: EngineStatus | _EngineStatusUnsetType | None = engine_status
     if not is_arm64 and isinstance(resolved_status, _EngineStatusUnsetType):
         try:
             resolved_status = get_engine_status(paths)
