@@ -1489,3 +1489,40 @@ class TestWave6VmRegistryEnrichmentAndAdopt:
         assert updated_hybrid.arch == "x86_64"
         assert updated_hybrid.ssh_identity == "~/.ssh/simbox_ed25519"
         assert updated_hybrid.notes == "keep-hybrid"
+
+        # Stored ssh_port is preserved on unrelated updates even when vm.toml has another port;
+        # explicit ssh_port still overrides it.
+        custom_port_rec = mgr.register_existing_vm("hybrid27", ssh_port=2255)
+        assert custom_port_rec.ssh_port == 2255
+        notes_only_rec = mgr.register_existing_vm("hybrid27", notes="keep-port")
+        assert notes_only_rec.ssh_port == 2255
+
+        # Explicit empty network.forwards = [] clears stale forwards in state.json, whereas
+        # missing forwards metadata preserves existing forwards.
+        (hybrid_dir / "vm.toml").write_text(
+            'name = "hybrid27"\nprofile = "q35-x86_64"\n'
+            "[network]\nenabled = true\nssh_port = 2224\n"
+            '[[network.forwards]]\nprotocol = "tcp"\nbind = "loopback"\n'
+            "host_port = 8081\nguest_port = 8081\n",
+            encoding="utf-8",
+        )
+        with_fwd = mgr.register_existing_vm("hybrid27")
+        assert with_fwd.forwards == ("tcp:127.0.0.1:8081-:8081",)
+
+        # Removing [network.forwards] key -> metadata absent -> preserves existing forwards.
+        (hybrid_dir / "vm.toml").write_text(
+            'name = "hybrid27"\nprofile = "q35-x86_64"\n'
+            "[network]\nenabled = true\nssh_port = 2224\n",
+            encoding="utf-8",
+        )
+        preserved_fwd = mgr.register_existing_vm("hybrid27", notes="missing-fwds-key")
+        assert preserved_fwd.forwards == ("tcp:127.0.0.1:8081-:8081",)
+
+        # Setting explicit forwards = [] -> clears stored forwards!
+        (hybrid_dir / "vm.toml").write_text(
+            'name = "hybrid27"\nprofile = "q35-x86_64"\n'
+            "[network]\nenabled = true\nssh_port = 2224\nforwards = []\n",
+            encoding="utf-8",
+        )
+        cleared_fwd = mgr.register_existing_vm("hybrid27", notes="empty-fwds")
+        assert cleared_fwd.forwards == ()

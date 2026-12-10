@@ -303,6 +303,11 @@ def _format_simulator_list(devices: Sequence[SimulatorDevice]) -> str:
 
 
 def _format_unwedge_result(result: UnwedgeResult) -> str:
+    if result.skipped_reason:
+        return (
+            f"Skipped unwedge on {result.target}: {result.skipped_reason} "
+            f"(scanned {result.scanned} launcher(s))."
+        )
     if not result.killed_pids:
         return (
             f"No wedged xpcproxy_sim launchers found on {result.target} "

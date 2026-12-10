@@ -59,6 +59,7 @@ _MAX_POSTURE_SETTLE_SECONDS = 30.0
 _DEFAULT_POSTURE_SETTLE_SECONDS = 1.0
 _DEFAULT_UNWEDGE_MIN_AGE_SECONDS = 15
 _DEFAULT_UNWEDGE_MAX_RSS_KB = 4096
+_PRE_UNWEDGE_BUDGET_SECONDS = 5.0
 _MAX_UNWEDGE_AGE_SECONDS = 86400
 _MAX_UNWEDGE_RSS_KB = 65536
 _WAIT_READY_AUTH_FAIL_THRESHOLD = 3
@@ -3490,15 +3491,19 @@ class UnwedgeResult:
     killed_pids: tuple[int, ...]
     killed_labels: tuple[str, ...]
     scanned: int
+    skipped_reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "target": self.target,
             "killed_pids": list(self.killed_pids),
             "killed_labels": list(self.killed_labels),
             "killed_count": len(self.killed_pids),
             "scanned": self.scanned,
         }
+        if self.skipped_reason is not None:
+            data["skipped_reason"] = self.skipped_reason
+        return data
 
 
 def _validate_unwedge_int(value: int, label: str, *, minimum: int, maximum: int) -> int:
@@ -3555,18 +3560,14 @@ def _build_unwedge_shell_script(
     if not isinstance(include_daemons, bool):
         raise IphoneBridgeError(f"include_daemons must be a boolean, got {include_daemons!r}")
     udid_filter = ""
-    if udid is not None and udid != "booted":
+    if udid is not None:
+        if udid == "booted":
+            raise IphoneBridgeError(
+                "Resolve 'booted' to a concrete simulator UDID before running unwedge"
+            )
         udid_filter = validate_udid(udid).upper()
     inc_flag = 1 if include_daemons else 0
 
-    awk_uuid_re = (
-        "[0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F]-"
-        "[0-9A-F][0-9A-F][0-9A-F][0-9A-F]-"
-        "[0-9A-F][0-9A-F][0-9A-F][0-9A-F]-"
-        "[0-9A-F][0-9A-F][0-9A-F][0-9A-F]-"
-        "[0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F]"
-        "[0-9A-F][0-9A-F][0-9A-F][0-9A-F]"
-    )
     awk_prog = (
         "function etime_secs(et, d_parts, hms, days, rest, n, has_dash, i) {"
         "  if (et !~ /^[0-9:-]+$/) return -1;"
@@ -3602,7 +3603,6 @@ def _build_unwedge_shell_script(
         '  if (comm == "launchd_sim" || comm ~ /\\/launchd_sim$/) {'
         "    launchd_all[pid] = 1;"
         '    launchd_key[pid] = pid ":" ppid ":" uid;'
-        "    launchd_count++;"
         "    next;"
         "  }"
         '  if (comm == "xpcproxy_sim" || comm ~ /\\/xpcproxy_sim$/) {'
@@ -3624,9 +3624,6 @@ def _build_unwedge_shell_script(
         "  args = strip_cols($0, 3);"
         "  if (is_ld) {"
         "    upper_args = toupper(args);"
-        f"    if (upper_args ~ /{awk_uuid_re}/) {{"
-        "      saw_udid_arg = 1;"
-        "    }"
         '    if (target_udid != "" && index(upper_args, target_udid) > 0) {'
         "      launchd_udid[pid] = 1;"
         "      has_udid_match = 1;"
@@ -3652,15 +3649,18 @@ def _build_unwedge_shell_script(
         "}"
         "END {"
         "  scanned = 0;"
+        '  if (target_udid != "" && !has_udid_match) {'
+        '    printf "SKIPPED\\tno_matching_launchd_sim\\n";'
+        '    printf "SCANNED\\t0\\n";'
+        "    exit 0;"
+        "  }"
         "  for (k = 1; k <= idx; k++) {"
         "    if (!x_has_args[k]) continue;"
         "    p = x_ppid[k];"
         "    in_scope = 0;"
         '    if (target_udid == "") {'
         "      if (p in launchd_all) in_scope = 1;"
-        "    } else if (has_udid_match) {"
-        "      if (p in launchd_udid) in_scope = 1;"
-        "    } else if (launchd_count == 1 && !saw_udid_arg && (p in launchd_all)) {"
+        "    } else if (p in launchd_udid) {"
         "      in_scope = 1;"
         "    }"
         "    if (!in_scope) continue;"
@@ -3691,6 +3691,8 @@ def _build_unwedge_shell_script(
         "while IFS=$'\\t' read -r _kind _a _b; do "
         'if [ "$_kind" = "SCANNED" ]; then '
         'printf "SCANNED\\t%s\\n" "$_a"; '
+        'elif [ "$_kind" = "SKIPPED" ]; then '
+        'printf "SKIPPED\\t%s\\n" "$_a"; '
         'elif [ "$_kind" = "TARGET" ]; then '
         'case "$_a" in ""|0|1|*[!0-9]*) continue ;; esac; '
         'if kill -KILL "$_a" 2>/dev/null; then '
@@ -3703,10 +3705,11 @@ def _build_unwedge_shell_script(
 
 
 def parse_unwedge_output(output: str, target: str) -> UnwedgeResult:
-    """Parse structured `KILLED`/`SCANNED` output from `_build_unwedge_shell_script`."""
+    """Parse structured `KILLED`/`SCANNED`/`SKIPPED` output from `_build_unwedge_shell_script`."""
     killed_pids: list[int] = []
     killed_labels: list[str] = []
     scanned = 0
+    skipped_reason: str | None = None
     for raw_line in output.splitlines():
         line = raw_line.strip()
         if not line:
@@ -3719,11 +3722,14 @@ def parse_unwedge_output(output: str, target: str) -> UnwedgeResult:
             parts[0] == "SCANNED" and len(parts) >= 2 and parts[1].isascii() and parts[1].isdigit()
         ):
             scanned = int(parts[1])
+        elif parts[0] == "SKIPPED" and len(parts) >= 2 and parts[1]:
+            skipped_reason = parts[1]
     return UnwedgeResult(
         target=target,
         killed_pids=tuple(killed_pids),
         killed_labels=tuple(killed_labels),
         scanned=scanned,
+        skipped_reason=skipped_reason,
     )
 
 
@@ -3774,10 +3780,16 @@ class IphoneBridge:
         )
         return parse_simctl_devices(proc.stdout)
 
-    def _resolve_target(self, target: str, *, timeout: float = _SIMCTL_LIST_TIMEOUT) -> str:
+    def _resolve_target(
+        self,
+        target: str,
+        *,
+        timeout: float = _SIMCTL_LIST_TIMEOUT,
+        resolve_booted: bool = False,
+    ) -> str:
         if not isinstance(target, str) or not target.strip():
             raise IphoneBridgeError("Simulator target must be a non-empty UDID, 'booted', or name")
-        if target == "booted" or _UUID_RE.match(target):
+        if _UUID_RE.match(target) or (target == "booted" and not resolve_booted):
             return validate_udid(target)
 
         clean_timeout = _validate_timeout_float(timeout, "timeout")
@@ -3851,7 +3863,11 @@ class IphoneBridge:
         )
         if not isinstance(include_daemons, bool):
             raise IphoneBridgeError(f"include_daemons must be a boolean, got {include_daemons!r}")
-        udid = self._resolve_target(target, timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout))
+        udid = self._resolve_target(
+            target,
+            timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout),
+            resolve_booted=True,
+        )
         raw_cmd = _build_unwedge_shell_script(
             min_age_seconds=clean_age,
             max_rss_kb=clean_rss,
@@ -3965,11 +3981,15 @@ class IphoneBridge:
         clean_timeout = _validate_timeout_float(timeout, "timeout")
         if not isinstance(auto_unwedge, bool):
             raise IphoneBridgeError(f"auto_unwedge must be a boolean, got {auto_unwedge!r}")
-        udid = self._resolve_target(target, timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout))
         clean_bundle = validate_bundle_id(bundle_id)
         for arg in args:
             if not isinstance(arg, str) or "\x00" in arg:
                 raise IphoneBridgeError(f"Invalid launch argument: {arg!r}")
+        udid = self._resolve_target(
+            target,
+            timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout),
+            resolve_booted=auto_unwedge,
+        )
         simctl_args = " ".join(
             [
                 "launch",
@@ -3979,22 +3999,27 @@ class IphoneBridge:
             ]
         )
         launch_cmd = _simctl_cmd(simctl_args)
+        wrapped_launch = _wrap_guest_timeout(launch_cmd, clean_timeout)
         if auto_unwedge:
+            pre_budget = min(_PRE_UNWEDGE_BUDGET_SECONDS, max(1.0, clean_timeout))
             pre_unwedge = _build_unwedge_shell_script(
                 min_age_seconds=_DEFAULT_UNWEDGE_MIN_AGE_SECONDS,
                 max_rss_kb=_DEFAULT_UNWEDGE_MAX_RSS_KB,
                 include_daemons=False,
                 udid=udid,
             )
-            raw_cmd = f"( {pre_unwedge} ) >/dev/null 2>&1 || true; {launch_cmd}"
+            wrapped_pre = _wrap_guest_timeout(pre_unwedge, pre_budget)
+            remote_cmd = f"( {wrapped_pre} ) >/dev/null 2>&1 || true; {wrapped_launch}"
+            host_timeout = min(
+                _MAX_HOST_SSH_TIMEOUT_SECS,
+                clean_timeout + pre_budget + _GUEST_TIMEOUT_GRACE_SECONDS,
+            )
         else:
-            raw_cmd = launch_cmd
+            remote_cmd = wrapped_launch
+            host_timeout = clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS
 
         try:
-            proc = self.ssh.run(
-                _wrap_guest_timeout(raw_cmd, clean_timeout),
-                timeout=clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
-            )
+            proc = self.ssh.run(remote_cmd, timeout=host_timeout)
             return proc.stdout.strip()
         except SshError as exc:
             if not (auto_unwedge and _is_guest_timeout_error(exc.message)):
@@ -4017,7 +4042,7 @@ class IphoneBridge:
                 clean_bundle,
             )
             proc = self.ssh.run(
-                _wrap_guest_timeout(launch_cmd, clean_timeout),
+                wrapped_launch,
                 timeout=clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
             )
             return proc.stdout.strip()
@@ -4034,25 +4059,34 @@ class IphoneBridge:
         clean_timeout = _validate_timeout_float(timeout, "timeout")
         if not isinstance(auto_unwedge, bool):
             raise IphoneBridgeError(f"auto_unwedge must be a boolean, got {auto_unwedge!r}")
-        udid = self._resolve_target(target, timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout))
         clean_url = validate_open_url(url)
+        udid = self._resolve_target(
+            target,
+            timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout),
+            resolve_booted=auto_unwedge,
+        )
         open_cmd = _simctl_cmd(f"openurl {shlex.quote(udid)} {shlex.quote(clean_url)}")
+        wrapped_open = _wrap_guest_timeout(open_cmd, clean_timeout)
         if auto_unwedge:
+            pre_budget = min(_PRE_UNWEDGE_BUDGET_SECONDS, max(1.0, clean_timeout))
             pre_unwedge = _build_unwedge_shell_script(
                 min_age_seconds=_DEFAULT_UNWEDGE_MIN_AGE_SECONDS,
                 max_rss_kb=_DEFAULT_UNWEDGE_MAX_RSS_KB,
                 include_daemons=False,
                 udid=udid,
             )
-            raw_cmd = f"( {pre_unwedge} ) >/dev/null 2>&1 || true; {open_cmd}"
+            wrapped_pre = _wrap_guest_timeout(pre_unwedge, pre_budget)
+            remote_cmd = f"( {wrapped_pre} ) >/dev/null 2>&1 || true; {wrapped_open}"
+            host_timeout = min(
+                _MAX_HOST_SSH_TIMEOUT_SECS,
+                clean_timeout + pre_budget + _GUEST_TIMEOUT_GRACE_SECONDS,
+            )
         else:
-            raw_cmd = open_cmd
+            remote_cmd = wrapped_open
+            host_timeout = clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS
 
         try:
-            proc = self.ssh.run(
-                _wrap_guest_timeout(raw_cmd, clean_timeout),
-                timeout=clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
-            )
+            proc = self.ssh.run(remote_cmd, timeout=host_timeout)
             return proc.stdout.strip() or f"Opened {clean_url} on {udid}"
         except SshError as exc:
             if not (auto_unwedge and _is_guest_timeout_error(exc.message)):
@@ -4074,7 +4108,7 @@ class IphoneBridge:
                 udid,
             )
             proc = self.ssh.run(
-                _wrap_guest_timeout(open_cmd, clean_timeout),
+                wrapped_open,
                 timeout=clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
             )
             return proc.stdout.strip() or f"Opened {clean_url} on {udid}"

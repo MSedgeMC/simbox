@@ -169,7 +169,8 @@ if rt_doc is not None:
         if (dev_proc is not None and dev_proc.returncode == 0)
         else None
     )
-    if dev_doc is not None and isinstance(dev_doc.get("devices"), dict):
+    devices_discovered = dev_doc is not None and isinstance(dev_doc.get("devices"), dict)
+    if devices_discovered and dev_doc is not None:
         for _rt, devs in dev_doc["devices"].items():
             if not isinstance(devs, list):
                 continue
@@ -189,7 +190,7 @@ if rt_doc is not None:
 
     selected_devicetype = ""
     no_supported_iphone = False
-    if not existing_udid and selected_rt_obj is not None:
+    if devices_discovered and not existing_udid and selected_rt_obj is not None:
         supported = selected_rt_obj.get("supportedDeviceTypes")
         has_supported_list = isinstance(supported, list)
         if has_supported_list:
@@ -232,7 +233,9 @@ if rt_doc is not None:
     sim_booted = existing_state == "Booted"
     boot_status = "skipped"
 
-    if not sim_udid:
+    if not devices_discovered:
+        boot_status = "device_discovery_failed"
+    elif not sim_udid:
         if selected_runtime and selected_devicetype:
             create_proc = run_simctl(["create", target_name, selected_devicetype, selected_runtime])
             if create_proc is not None and create_proc.returncode == 0:

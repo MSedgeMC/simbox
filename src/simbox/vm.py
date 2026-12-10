@@ -1118,10 +1118,10 @@ class VmManager:
 
             if validated_port is not None:
                 eff_port = validated_port
-            elif isinstance(toml_meta.get("ssh_port"), int):
-                eff_port = int(toml_meta["ssh_port"])
             elif existing is not None:
                 eff_port = existing.ssh_port
+            elif isinstance(toml_meta.get("ssh_port"), int):
+                eff_port = int(toml_meta["ssh_port"])
             else:
                 eff_port = default_port
 
@@ -1138,12 +1138,12 @@ class VmManager:
             eff_notes = (
                 notes if notes is not None else (existing.notes if existing is not None else "")
             )
-            toml_forwards = tuple(toml_meta.get("forwards", ()))
-            eff_forwards = (
-                toml_forwards
-                if toml_forwards
-                else (existing.forwards if existing is not None else ())
-            )
+            if "forwards" in toml_meta:
+                eff_forwards = tuple(toml_meta["forwards"])
+            elif existing is not None:
+                eff_forwards = existing.forwards
+            else:
+                eff_forwards = ()
             eff_created = (
                 existing.created_at
                 if existing is not None and existing.created_at
