@@ -11,6 +11,7 @@ Unmodified ARM64 **iOS, iPadOS, watchOS, tvOS & visionOS 27.2** simulators (zero
 [![Linux](https://img.shields.io/badge/platform-Linux%20x86__64%20%7C%20ARM64-2c2c2e?style=flat)](#hardware-portability)
 
 <p>
+  <a href="#live-demos">Live Demos</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="#quickstart">Quickstart</a> ·
   <a href="#architecture">Architecture</a> ·
@@ -30,6 +31,45 @@ Unmodified ARM64 **iOS, iPadOS, watchOS, tvOS & visionOS 27.2** simulators (zero
 </table>
 
 </div>
+
+---
+
+## Live Demos
+
+Every clip below was captured live at 1080p60 on a single `x86_64` Linux laptop (AMD Ryzen 7 5800H · Radeon Vega `RADV` · `/dev/udmabuf`):
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/assets/demos/iphone-duo.gif" alt="Foldable iPhone Duo on Linux" width="100%" /><br />
+      <b>Foldable iPhone Duo (iOS 27.2 · 3D Hinge, Zero VM)</b>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/assets/demos/ios-iphone18max.gif" alt="iPhone 18 Pro Max iOS 27.2 on Linux" width="100%" /><br />
+      <b>iPhone 18 Pro Max (iOS 27.2 · Face ID, 60fps Metal)</b>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/assets/demos/ipados-ipad-pro-m5.gif" alt="iPad Pro M5 iPadOS 27.2 on Linux" width="100%" /><br />
+      <b>iPad Pro 13-inch M5 (iPadOS 27.2 · Landscape &amp; Trackpad)</b>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/assets/demos/watchos-watch-ultra-4.gif" alt="Apple Watch Ultra 4 watchOS 27.2 on Linux" width="100%" /><br />
+      <b>Apple Watch Ultra 4 (watchOS 27.2 · Crown, Double Tap, Action)</b>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/assets/demos/tvos-apple-tv-4k.gif" alt="Apple TV 4K tvOS 27.2 on Linux" width="100%" /><br />
+      <b>Apple TV 4K (tvOS 27.2 · 4K 3840×2160 &amp; Siri Remote)</b>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/assets/demos/macos-26-kvm.gif" alt="macOS 26 Tahoe KVM on Linux" width="100%" /><br />
+      <b>macOS 26.7.3 Tahoe KVM (Live Desktop · 0% CPU Standby &amp; Wake)</b>
+    </td>
+  </tr>
+</table>
 
 ---
 
