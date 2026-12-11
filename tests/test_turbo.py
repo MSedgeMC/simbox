@@ -190,8 +190,8 @@ def test_freeze_and_thaw_cgroup_v2_and_sigstop_fallback(
     uid = os.geteuid()
 
     # Keep synthetic fixture PIDs isolated from the pytest runner's real PID/PPID.
-    monkeypatch.setattr("simbox.turbo.os.getpid", lambda: 1001)
-    monkeypatch.setattr("simbox.turbo.os.getppid", lambda: 1000)
+    monkeypatch.setattr("os.getpid", lambda: 1001)
+    monkeypatch.setattr("os.getppid", lambda: 1000)
 
     fake_proc = tmp_path / "proc"
     fake_cg = tmp_path / "cgroup"
@@ -266,9 +266,9 @@ def test_freeze_and_thaw_cgroup_v2_and_sigstop_fallback(
             return
         real_close(fd)
 
-    monkeypatch.setattr("simbox.turbo.os.pidfd_open", fake_pidfd_open)
-    monkeypatch.setattr("simbox.turbo.signal.pidfd_send_signal", fake_pidfd_send_signal)
-    monkeypatch.setattr("simbox.turbo.os.close", fake_close)
+    monkeypatch.setattr("os.pidfd_open", fake_pidfd_open, raising=False)
+    monkeypatch.setattr("signal.pidfd_send_signal", fake_pidfd_send_signal, raising=False)
+    monkeypatch.setattr("os.close", fake_close)
 
     rec_sig = client.freeze_device("iphone18", proc_root=fake_proc, cgroup_root=fake_cg)
     assert rec_sig.method == "sigstop"
@@ -306,19 +306,19 @@ def test_audit_host_turbo_multi_vendor_amd_intel_nvidia_arm64(
     mounts.write_text("/dev/nvme0n1p2 / btrfs rw 0 0\n")
     cpuinfo = fake_sys / "cpuinfo"
 
-    monkeypatch.setattr("simbox.turbo._SYS_KSM_DIR", ksm_dir)
-    monkeypatch.setattr("simbox.turbo._SYS_THP_ENABLED", thp)
-    monkeypatch.setattr("simbox.turbo._SYS_KVM_AMD_AVIC", avic)
-    monkeypatch.setattr("simbox.turbo._SYS_KVM_INTEL_APICV", apicv)
-    monkeypatch.setattr("simbox.turbo._PROC_IO_URING_DISABLED", uring)
-    monkeypatch.setattr("simbox.turbo._PROC_SWAPS", swaps)
-    monkeypatch.setattr("simbox.turbo._PROC_MOUNTS", mounts)
-    monkeypatch.setattr("simbox.turbo._PROC_CPUINFO", cpuinfo)
-    monkeypatch.setattr("simbox.turbo.has_usable_udmabuf", lambda: True)
+    monkeypatch.setattr("simbox.turbo.host_tune._SYS_KSM_DIR", ksm_dir)
+    monkeypatch.setattr("simbox.turbo.host_tune._SYS_THP_ENABLED", thp)
+    monkeypatch.setattr("simbox.turbo.host_tune._SYS_KVM_AMD_AVIC", avic)
+    monkeypatch.setattr("simbox.turbo.host_tune._SYS_KVM_INTEL_APICV", apicv)
+    monkeypatch.setattr("simbox.turbo.host_tune._PROC_IO_URING_DISABLED", uring)
+    monkeypatch.setattr("simbox.turbo.host_tune._PROC_SWAPS", swaps)
+    monkeypatch.setattr("simbox.turbo.host_tune._PROC_MOUNTS", mounts)
+    monkeypatch.setattr("simbox.turbo.host_tune._PROC_CPUINFO", cpuinfo)
+    monkeypatch.setattr("simbox.turbo.host_tune.has_usable_udmabuf", lambda: True)
 
     # 1. AMD CPU + AMD RADV GPU + apply_userspace=True -> 100% score & env.sh created.
     cpuinfo.write_text("vendor_id\t: AuthenticAMD\n")
-    monkeypatch.setattr("simbox.turbo.platform.machine", lambda: "x86_64")
+    monkeypatch.setattr("platform.machine", lambda: "x86_64")
     rep_amd = audit_host_turbo(
         paths,
         gpus=({"vendor_id": "0x1002", "device_name": "AMD Radeon", "driver_name": "radv"},),
@@ -332,7 +332,7 @@ def test_audit_host_turbo_multi_vendor_amd_intel_nvidia_arm64(
 
     # 2. Intel CPU + NVIDIA GPU (udmabuf False still optimal for NVIDIA!).
     cpuinfo.write_text("vendor_id\t: GenuineIntel\n")
-    monkeypatch.setattr("simbox.turbo.has_usable_udmabuf", lambda: False)
+    monkeypatch.setattr("simbox.turbo.host_tune.has_usable_udmabuf", lambda: False)
     nv_paths = SimboxPaths(tmp_path / "nv-home")
     rep_nv = audit_host_turbo(
         nv_paths,
@@ -348,10 +348,10 @@ def test_audit_host_turbo_multi_vendor_amd_intel_nvidia_arm64(
     cpuinfo.write_text("Features\t: fp asimd\n")
     fake_kvm = fake_sys / "dev_kvm"
     fake_kvm.write_text("", encoding="utf-8")
-    monkeypatch.setattr("simbox.turbo._DEV_KVM", fake_kvm)
-    monkeypatch.setattr("simbox.turbo.os.access", lambda _p, _m: True)
-    monkeypatch.setattr("simbox.turbo.os.sysconf", lambda _k: 16384)
-    monkeypatch.setattr("simbox.turbo.platform.machine", lambda: "aarch64")
+    monkeypatch.setattr("simbox.turbo.host_tune._DEV_KVM", fake_kvm)
+    monkeypatch.setattr("os.access", lambda _p, _m: True)
+    monkeypatch.setattr("os.sysconf", lambda _k: 16384)
+    monkeypatch.setattr("platform.machine", lambda: "aarch64")
     rep_arm = audit_host_turbo(paths, gpus=(), apply_userspace=False)
     assert rep_arm.cpu_vendor == "arm64"
     assert any(it.key == "kvm_irq_accel" and "ARM64" in it.title for it in rep_arm.items)
@@ -728,7 +728,8 @@ def test_adversarial_security_and_correctness_regressions(
 ) -> None:
     from simbox.cli import main
     from simbox.errors import SubprocessError
-    from simbox.turbo import _detect_reflink_fstype, apply_host_shader_cache
+    from simbox.turbo import apply_host_shader_cache
+    from simbox.turbo.host_tune import _detect_reflink_fstype
     from simbox.x86sim import NativeSimulatorClient
 
     paths = SimboxPaths(tmp_path / "simbox-home")
@@ -757,8 +758,8 @@ def test_adversarial_security_and_correctness_regressions(
     (paths.native_freeze_dir / "iphone18.json").unlink()
 
     # P0 #1: Symlinked cgroup dir & foreign PID in cgroup.procs refuse cgroup freeze.
-    monkeypatch.setattr("simbox.turbo.os.getpid", lambda: 1001)
-    monkeypatch.setattr("simbox.turbo.os.getppid", lambda: 1000)
+    monkeypatch.setattr("os.getpid", lambda: 1001)
+    monkeypatch.setattr("os.getppid", lambda: 1000)
     uid = os.geteuid()
     fake_proc = tmp_path / "proc2"
     fake_cg = tmp_path / "cg2"
@@ -801,12 +802,13 @@ def test_adversarial_security_and_correctness_regressions(
         real_close2(fd)
 
     with monkeypatch.context() as mp:
-        mp.setattr("simbox.turbo.os.pidfd_open", _fake_open2)
+        mp.setattr("os.pidfd_open", _fake_open2, raising=False)
         mp.setattr(
-            "simbox.turbo.signal.pidfd_send_signal",
+            "signal.pidfd_send_signal",
             lambda fd, s: killed.append((fake_fds[fd], int(s))),
+            raising=False,
         )
-        mp.setattr("simbox.turbo.os.close", _fake_close2)
+        mp.setattr("os.close", _fake_close2)
         rec_pool1 = client.freeze_device(
             "pool-1", proc_root=fake_proc, cgroup_root=fake_cg, exclusive_cgroup=True
         )
@@ -948,7 +950,7 @@ def test_adversarial_security_and_correctness_regressions(
 
     # Round 2 #1: Dotted device-name collision, .slice rejection, child sub-cgroup,
     # empty cgroup.procs, and oversized/multi-chunk cgroup.procs all fail closed!
-    from simbox.turbo import _cgroup_leaf_matches_device, _open_dedicated_cgroup_freeze_fd
+    from simbox.turbo.freeze import _cgroup_leaf_matches_device, _open_dedicated_cgroup_freeze_fd
 
     assert _cgroup_leaf_matches_device("x86sim-pool.scope", "pool") is True
     assert _cgroup_leaf_matches_device("x86sim-pool.service", "pool") is True
@@ -1085,7 +1087,7 @@ def test_coderabbit_major_and_minor_turbo_regressions(
     state_file.write_text(json.dumps(rec_perm.to_dict()), encoding="utf-8")
     with monkeypatch.context() as mp:
         mp.setattr(
-            "simbox.turbo._open_dedicated_cgroup_handles",
+            "simbox.turbo.freeze._open_dedicated_cgroup_handles",
             lambda *_a, **_kw: (_ for _ in ()).throw(IphoneBridgeError("Permission denied")),
         )
         with pytest.raises(IphoneBridgeError, match="Permission denied"):
@@ -1108,7 +1110,7 @@ def test_coderabbit_major_and_minor_turbo_regressions(
     # 4. Serialized AOT cache byte-limit eviction preserves existing entries when a giant entry
     #    cannot fit, and evicts oldest entries until serialized JSON fits!
     with monkeypatch.context() as mp:
-        mp.setattr("simbox.turbo._MAX_AOT_CACHE_INDEX_BYTES", 900)
+        mp.setattr("simbox.turbo.macho._MAX_AOT_CACHE_INDEX_BYTES", 900)
         small_fp1 = AppBundleFingerprint(
             app_path="/a.app",
             bundle_name="A.app",
@@ -1147,7 +1149,7 @@ def test_coderabbit_major_and_minor_turbo_regressions(
     app_ok.mkdir()
     (app_ok / "Ok").write_bytes(_make_macho64_bytes(uuid.uuid4()))
     with monkeypatch.context() as mp:
-        mp.setattr("simbox.turbo._MAX_BUNDLE_WALK_FILES", 0)
+        mp.setattr("simbox.turbo.macho._MAX_BUNDLE_WALK_FILES", 0)
         mp.setattr(
             "subprocess.run",
             lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, "installed ok\n", ""),
@@ -1164,7 +1166,7 @@ def test_coderabbit_major_and_minor_turbo_regressions(
             lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, "installed ok\n", ""),
         )
         mp.setattr(
-            "simbox.turbo.record_app_bundle_cache",
+            "simbox.turbo.runtime.record_app_bundle_cache",
             lambda *_a, **_kw: (_ for _ in ()).throw(HostCheckError("disk full")),
         )
         res_cache_err = client.install_app_smart("iphone18", app_ok, if_changed=False)
@@ -1175,8 +1177,8 @@ def test_coderabbit_major_and_minor_turbo_regressions(
     # 6. Explicit MESA_SHADER_CACHE_DISABLE=true marks shader cache tunable even after --apply.
     with monkeypatch.context() as mp:
         mp.setenv("MESA_SHADER_CACHE_DISABLE", "true")
-        mp.setattr("simbox.turbo.platform.machine", lambda: "x86_64")
-        mp.setattr("simbox.turbo.has_usable_udmabuf", lambda: True)
+        mp.setattr("platform.machine", lambda: "x86_64")
+        mp.setattr("simbox.turbo.host_tune.has_usable_udmabuf", lambda: True)
         rep_dis = audit_host_turbo(
             SimboxPaths(tmp_path / "dis-home"),
             gpus=({"vendor_id": "0x1002", "device_name": "AMD", "driver_name": "radv"},),
@@ -1238,14 +1240,14 @@ def test_coderabbit_major_and_minor_turbo_regressions(
     (kb_leaf / "cgroup.events").write_text("populated 1\nfrozen 0\n", encoding="utf-8")
 
     with monkeypatch.context() as mp:
-        mp.setattr("simbox.turbo.os.getpid", lambda: 1001)
-        mp.setattr("simbox.turbo.os.getppid", lambda: 1000)
+        mp.setattr("os.getpid", lambda: 1001)
+        mp.setattr("os.getppid", lambda: 1000)
         mp.setattr(
             "subprocess.run",
             lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, '{"processes":[]}', ""),
         )
         mp.setattr(
-            "simbox.turbo._wait_cgroup_frozen",
+            "simbox.turbo.freeze._wait_cgroup_frozen",
             lambda *_a, **_kw: (_ for _ in ()).throw(KeyboardInterrupt()),
         )
         with pytest.raises(KeyboardInterrupt):
@@ -1256,23 +1258,23 @@ def test_coderabbit_major_and_minor_turbo_regressions(
     assert not (paths.native_freeze_dir / "kbdev.json").exists()
 
     # If both revert and state-file save fail, error reports manual echo 0 > <cg_file> recovery!
-    from simbox.turbo import _CgroupFreezeUncertainError
+    from simbox.turbo.freeze import _CgroupFreezeUncertainError
 
     with monkeypatch.context() as mp:
-        mp.setattr("simbox.turbo.os.getpid", lambda: 1001)
-        mp.setattr("simbox.turbo.os.getppid", lambda: 1000)
+        mp.setattr("os.getpid", lambda: 1001)
+        mp.setattr("os.getppid", lambda: 1000)
         mp.setattr(
             "subprocess.run",
             lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, '{"processes":[]}', ""),
         )
         mp.setattr(
-            "simbox.turbo._write_cgroup_freeze_value",
+            "simbox.turbo.pool._write_cgroup_freeze_value",
             lambda *_a, **_kw: (_ for _ in ()).throw(
                 _CgroupFreezeUncertainError("uncertain", cgroup_dev=1, cgroup_ino=2)
             ),
         )
         mp.setattr(
-            "simbox.turbo.atomic_write_json",
+            "simbox.turbo.pool.atomic_write_json",
             lambda *_a, **_kw: (_ for _ in ()).throw(OSError("ENOSPC")),
         )
         with pytest.raises(IphoneBridgeError, match=r"echo 0 > .*cgroup\.freeze"):
@@ -1288,7 +1290,7 @@ def test_coderabbit_major_and_minor_turbo_regressions(
     existing_env = unk_paths.shader_cache_dir / "env.sh"
     existing_env.write_text("export MESA_SHADER_CACHE_DIR=/keep\n", encoding="utf-8")
     with monkeypatch.context() as mp:
-        mp.setattr("simbox.turbo.platform.machine", lambda: "x86_64")
+        mp.setattr("platform.machine", lambda: "x86_64")
         rep_unk = audit_host_turbo(unk_paths, gpus=(), apply_userspace=True, vulkan_probe_ok=False)
     assert rep_unk.gpu_vendor == "unknown"
     assert rep_unk.applied_actions == ()
@@ -1342,7 +1344,7 @@ def test_coderabbit_major_and_minor_turbo_regressions(
         assert r_v1["skipped"] is False
         # Oversized v2 triggers scan-limit fallback and invalidates cached v1!
         with monkeypatch.context() as mp2:
-            mp2.setattr("simbox.turbo._MAX_BUNDLE_WALK_FILES", 1)
+            mp2.setattr("simbox.turbo.macho._MAX_BUNDLE_WALK_FILES", 1)
             r_v2 = client.install_app_smart("iphone18", revert_app, if_changed=True)
         assert r_v2["skipped"] is False
         assert r_v2["cache_updated"] is False
