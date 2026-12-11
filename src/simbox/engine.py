@@ -579,6 +579,21 @@ def _build_url_opener(allowed_hosts: frozenset[str]) -> urllib.request.OpenerDir
     return urllib.request.build_opener(handler_cls(allowed_hosts, max_redirects=_MAX_REDIRECTS))
 
 
+def _declared_content_length(resp: Any) -> int | None:
+    """Return a valid non-negative Content-Length header from a response, if declared."""
+    headers = getattr(resp, "headers", None)
+    if headers is None:
+        return None
+    raw = headers.get("Content-Length")
+    if raw is None:
+        return None
+    try:
+        declared = int(str(raw).strip())
+    except ValueError:
+        return None
+    return declared if declared >= 0 else None
+
+
 def _read_bounded_stream(
     resp: Any,
     *,
@@ -605,6 +620,12 @@ def _read_bounded_stream(
             sink.write(chunk)
         else:
             chunks.append(chunk)
+    declared = _declared_content_length(resp)
+    if declared is not None and total_bytes < declared:
+        raise EngineInstallError(
+            f"Download from {url} was truncated: received {total_bytes} of "
+            f"{declared} bytes declared by Content-Length"
+        )
     return b"" if sink is not None else b"".join(chunks)
 
 
