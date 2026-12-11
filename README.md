@@ -2,8 +2,8 @@
 
 # simbox
 
-**Run Apple’s entire ecosystem at near-native speed on Linux.**
-Unmodified ARM64 **iOS, iPadOS, watchOS, tvOS & visionOS 27.2** simulators (zero macOS VM), full **Mac-free SwiftUI / XCTest / React Native / Flutter** builds, and **instant-wake macOS 26 & 27 KVM** — all from one source-available CLI *(non-commercial use only)*.
+**The all-in-one Linux orchestrator & performance layer for Apple’s ecosystem.**
+Built on top of [`x86sim`](https://github.com/x86sim/x86sim), [`reims-vgpu`](https://github.com/steelbrain/reims-vgpu), and [`xtool`](https://github.com/xtool-org/xtool) — unifying unmodified ARM64 **iOS, iPadOS, watchOS, tvOS & visionOS 27.2** simulators (zero macOS VM), full **Mac-free SwiftUI / XCTest / React Native / Flutter** builds, and **instant-wake macOS 26 & 27 KVM** behind one source-available CLI *(non-commercial use only)*.
 
 [![CI](https://github.com/anshpay/simbox/actions/workflows/ci.yml/badge.svg)](https://github.com/anshpay/simbox/actions/workflows/ci.yml)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-18181b?style=flat)](https://www.python.org/downloads/)
@@ -234,6 +234,19 @@ simbox vm standby-bench macos26 --wait-ssh
 | **Intel GPU (`ANV`)** (`x86_64`) | Vulkan Metal acceleration (`Iris Xe`, `Arc`, `UHD`) | `reims-vgpu` Vulkan Metal + KVM | Mesa 4 GiB shader cache + APICv / EPT probe |
 | **Headless / CI CPU** (`x86_64`) | Bundled `lavapipe` software Vulkan (`--gpu cpu`) | Headless QEMU (`--headless`, QMP `screendump`) | Works without `/dev/dri` or `/dev/fuse` |
 | **ARM64 Linux** (`aarch64`) | Cleanly detects `aarch64` and routes to native KVM `macos27-arm64` | **Native ARM64 KVM** `macos27-arm64` + Metal | Detects native `aarch64` KVM automatically |
+
+---
+
+## Credits & Built On
+
+`simbox` stands on the shoulders of extraordinary low-level open-source systems engineering. Huge shoutout to the upstream projects that make running Apple’s stack on Linux possible:
+
+- **[`x86sim`](https://github.com/x86sim/x86sim)** — the ARM64 binary translator, Metal-over-Vulkan runtime, and zero-VM Apple 27.2 Simulator engine powering `simbox native`, `simbox turbo`, and `simbox dev`.
+- **[`reims-vgpu`](https://github.com/steelbrain/reims-vgpu)** (by `@steelbrain`) — the paravirtualized Vulkan Metal GPU, `reims-ctl`, and Ambrosia `vmapple` / QEMU integration powering `simbox vm` for macOS 26 & 27.
+- **[`xtool`](https://github.com/xtool-org/xtool)** — cross-platform Swift/Darwin SDK tooling for building, signing, and packaging iOS apps on Linux.
+- **[`Darling`](https://www.darlinghq.org/)** & **[`QEMU`](https://www.qemu.org/)** — rootless Darwin userland execution and KVM/TCG virtualization foundations.
+
+`simbox` focuses on the orchestration, reliability, host tuning, QMP zero-CPU standby/wake, multi-GPU portability, and unified developer UX layer tying them together.
 
 ---
 
