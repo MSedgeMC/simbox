@@ -37,6 +37,17 @@ def _isolate_host_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iter
         monkeypatch.setenv("TMPDIR", str(fake_tmpdir))
         monkeypatch.setattr(tempfile, "tempdir", str(fake_tmpdir))
         monkeypatch.delenv("SIMBOX_HOME", raising=False)
+        monkeypatch.delenv("SIMBOX_CONFIG", raising=False)
+        monkeypatch.delenv("SIMBOX_STRUCTURED_EXIT_CODES", raising=False)
+        monkeypatch.delenv("NO_COLOR", raising=False)
+        monkeypatch.delenv("SIMBOX_GPU", raising=False)
+        monkeypatch.delenv("SIMBOX_PROFILE", raising=False)
+        monkeypatch.delenv("SIMBOX_VM_NAME", raising=False)
+        monkeypatch.delenv("SIMBOX_DEVICE", raising=False)
+        monkeypatch.delenv("SIMBOX_SSH_USER", raising=False)
+        monkeypatch.delenv("SIMBOX_TIMEOUT", raising=False)
+        monkeypatch.delenv("SIMBOX_X86SIM_TAG", raising=False)
+        monkeypatch.delenv("SIMBOX_REIMS_TAG", raising=False)
         monkeypatch.delenv("SIMBOX_X86SIM_BIN", raising=False)
         monkeypatch.delenv("APPIMAGE_EXTRACT_AND_RUN", raising=False)
         monkeypatch.delenv("X86SIM_DATA", raising=False)
@@ -61,12 +72,14 @@ def _isolate_host_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iter
         monkeypatch.setenv("SIMBOX_GUEST_STATE_DIR", str(tmp_path / "_isolated_guest_state"))
         monkeypatch.setattr("simbox.paths._OPT_REIMS_DIR", fake_opt)
         monkeypatch.setattr("simbox.paths.shutil.which", lambda _name: None)
-        monkeypatch.setattr("simbox.engine._SPICE_LIB_CANDIDATES", ())
-        monkeypatch.setattr("simbox.engine._LDCONFIG_FALLBACK_PATHS", ())
-        monkeypatch.setattr("simbox.engine._PROC_MEMINFO", tmp_path / "_isolated_proc_meminfo")
-        monkeypatch.setattr("simbox.optimize._JEMALLOC_FALLBACK_CANDIDATES", ())
-        monkeypatch.setattr("simbox.optimize._JEMALLOC_LDCONFIG_FALLBACK_PATHS", ())
-        monkeypatch.setattr("simbox.optimize._TRUSTED_SYSTEM_LIB_ROOTS", ())
+        monkeypatch.setattr("simbox.engine.libs._SPICE_LIB_CANDIDATES", ())
+        monkeypatch.setattr("simbox.engine.libs._LDCONFIG_FALLBACK_PATHS", ())
+        monkeypatch.setattr(
+            "simbox.engine.patches._PROC_MEMINFO", tmp_path / "_isolated_proc_meminfo"
+        )
+        monkeypatch.setattr("simbox.optimize.jemalloc._JEMALLOC_FALLBACK_CANDIDATES", ())
+        monkeypatch.setattr("simbox.optimize.jemalloc._JEMALLOC_LDCONFIG_FALLBACK_PATHS", ())
+        monkeypatch.setattr("simbox.optimize.jemalloc._TRUSTED_SYSTEM_LIB_ROOTS", ())
         fake_sys = tmp_path / "_isolated_sys"
         monkeypatch.setattr("simbox.doctor._PROC_CPUINFO", tmp_path / "_isolated_proc_cpuinfo")
         monkeypatch.setattr("simbox.doctor._PROC_SWAPS", tmp_path / "_isolated_proc_swaps")
@@ -75,29 +88,38 @@ def _isolate_host_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iter
         monkeypatch.setattr("simbox.doctor._SYS_THP_SHMEM_ENABLED", fake_sys / "thp_shmem_enabled")
         monkeypatch.setattr("simbox.doctor._SYS_KVM_HALT_POLL_NS", fake_sys / "kvm_halt_poll_ns")
         monkeypatch.setattr("simbox.doctor._SYS_KVM_AMD_AVIC", fake_sys / "kvm_amd_avic")
-        monkeypatch.setattr("simbox.x86sim._DEV_FUSE", tmp_path / "_isolated_dev_fuse")
-        monkeypatch.setattr("simbox.x86sim._DEV_UDMABUF", tmp_path / "_isolated_dev_udmabuf")
-        monkeypatch.setattr("simbox.x86sim._LIBFUSE2_FALLBACK_PATHS", ())
-        monkeypatch.setattr("simbox.x86sim._LDCONFIG_FALLBACK_PATHS", ())
-        monkeypatch.setattr("simbox.x86sim.shutil.which", lambda _name: None)
+        monkeypatch.setattr("simbox.native.models._DEV_FUSE", tmp_path / "_isolated_dev_fuse")
+        monkeypatch.setattr("simbox.native.models._DEV_UDMABUF", tmp_path / "_isolated_dev_udmabuf")
+        monkeypatch.setattr("simbox.native.models._LIBFUSE2_FALLBACK_PATHS", ())
+        monkeypatch.setattr("simbox.native.models._LDCONFIG_FALLBACK_PATHS", ())
+        monkeypatch.setattr("simbox.native.models.shutil.which", lambda _name: None)
         monkeypatch.delenv("MESA_SHADER_CACHE_DIR", raising=False)
         monkeypatch.delenv("__GL_SHADER_DISK_CACHE_PATH", raising=False)
-        monkeypatch.setattr("simbox.turbo._PROC_ROOT", tmp_path / "_isolated_proc")
-        monkeypatch.setattr("simbox.turbo._PROC_CPUINFO", tmp_path / "_isolated_proc_cpuinfo")
-        monkeypatch.setattr("simbox.turbo._PROC_SWAPS", tmp_path / "_isolated_proc_swaps")
-        monkeypatch.setattr("simbox.turbo._PROC_MOUNTS", tmp_path / "_isolated_proc_mounts")
-        monkeypatch.setattr("simbox.turbo._SYS_CGROUP_ROOT", tmp_path / "_isolated_cgroup")
-        monkeypatch.setattr("simbox.turbo._SYS_KSM_DIR", fake_sys / "ksm")
-        monkeypatch.setattr("simbox.turbo._SYS_THP_ENABLED", fake_sys / "thp_enabled")
-        monkeypatch.setattr("simbox.turbo._SYS_KVM_AMD_AVIC", fake_sys / "kvm_amd_avic")
-        monkeypatch.setattr("simbox.turbo._SYS_KVM_INTEL_APICV", fake_sys / "kvm_intel_apicv")
+        monkeypatch.setattr("simbox.turbo.freeze._PROC_ROOT", tmp_path / "_isolated_proc")
         monkeypatch.setattr(
-            "simbox.turbo._PROC_IO_URING_DISABLED", tmp_path / "_isolated_io_uring_disabled"
+            "simbox.turbo.host_tune._PROC_CPUINFO", tmp_path / "_isolated_proc_cpuinfo"
         )
-        monkeypatch.setattr("simbox.turbo._DEV_KVM", tmp_path / "_isolated_dev_kvm")
+        monkeypatch.setattr("simbox.turbo.host_tune._PROC_SWAPS", tmp_path / "_isolated_proc_swaps")
+        monkeypatch.setattr(
+            "simbox.turbo.host_tune._PROC_MOUNTS", tmp_path / "_isolated_proc_mounts"
+        )
+        monkeypatch.setattr("simbox.turbo.freeze._SYS_CGROUP_ROOT", tmp_path / "_isolated_cgroup")
+        monkeypatch.setattr("simbox.turbo.host_tune._SYS_KSM_DIR", fake_sys / "ksm")
+        monkeypatch.setattr("simbox.turbo.host_tune._SYS_THP_ENABLED", fake_sys / "thp_enabled")
+        monkeypatch.setattr("simbox.turbo.host_tune._SYS_KVM_AMD_AVIC", fake_sys / "kvm_amd_avic")
+        monkeypatch.setattr(
+            "simbox.turbo.host_tune._SYS_KVM_INTEL_APICV", fake_sys / "kvm_intel_apicv"
+        )
+        monkeypatch.setattr(
+            "simbox.turbo.host_tune._PROC_IO_URING_DISABLED",
+            tmp_path / "_isolated_io_uring_disabled",
+        )
+        monkeypatch.setattr("simbox.turbo.host_tune._DEV_KVM", tmp_path / "_isolated_dev_kvm")
         monkeypatch.setattr(
             "simbox.doctor._SYS_KVM_INTEL_APICV", fake_sys / "kvm_intel_enable_apicv"
         )
         monkeypatch.setattr("simbox.doctor._SYS_KVM_INTEL_EPT", fake_sys / "kvm_intel_ept")
-        monkeypatch.setattr("simbox.optimize._SYS_PCI_DEVICES_ROOT", fake_sys / "pci_devices")
+        monkeypatch.setattr(
+            "simbox.optimize.jemalloc._SYS_PCI_DEVICES_ROOT", fake_sys / "pci_devices"
+        )
         yield

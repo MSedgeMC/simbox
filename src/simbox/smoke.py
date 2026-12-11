@@ -14,9 +14,11 @@ from pathlib import Path
 from typing import Any, TypedDict
 
 from simbox._png import ADAM7_PASSES, parse_and_validate_png_file
+from simbox.core.fs import fsync_dir
+from simbox.core.validate import has_control_chars, validate_vm_name
 from simbox.errors import IphoneBridgeError, SimboxError
 from simbox.iphone import (
-    _MAX_GUEST_TIMEOUT_SECS,
+    MAX_GUEST_TIMEOUT_SECS,
     IphoneBridge,
     SimulatorDevice,
     resolve_simulator_device,
@@ -25,7 +27,10 @@ from simbox.iphone import (
     validate_open_url,
 )
 from simbox.paths import SimboxPaths
-from simbox.vm import validate_vm_name
+
+_MAX_GUEST_TIMEOUT_SECS = MAX_GUEST_TIMEOUT_SECS
+_fsync_dir = fsync_dir
+_has_control_chars = has_control_chars
 
 _ADAM7_PASSES = ADAM7_PASSES
 _MAX_UNIQUE_COLOR_WITNESSES = 256
@@ -37,13 +42,9 @@ _BLANK_FRAME_RETRIES = 2
 _BLANK_FRAME_RETRY_DELAY = 1.5
 
 
-def _has_control_chars(value: str) -> bool:
-    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
-
-
 def _validate_local_path(path: Path | str, label: str) -> Path:
     raw = str(path)
-    if not raw or "\x00" in raw or "\n" in raw or "\r" in raw or _has_control_chars(raw):
+    if not raw or "\x00" in raw or "\n" in raw or "\r" in raw or has_control_chars(raw):
         raise IphoneBridgeError(f"Invalid {label} path: {raw!r}")
     return Path(raw)
 
@@ -54,20 +55,6 @@ def _expand_local_path(path: Path | str, label: str) -> Path:
         return raw.expanduser()
     except (RuntimeError, OSError) as exc:
         raise IphoneBridgeError(f"Failed to expand {label} path {raw}: {exc}") from exc
-
-
-def _fsync_dir(directory: Path) -> None:
-    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-    try:
-        dir_fd = os.open(directory, flags)
-    except OSError:
-        return
-    try:
-        os.fsync(dir_fd)
-    except OSError:
-        pass
-    finally:
-        os.close(dir_fd)
 
 
 def _read_bounded_plist_file(path: Path) -> bytes:
@@ -339,7 +326,7 @@ def _unfilter_scanline(
     raise ValueError(f"Unsupported PNG filter type {filter_type}")
 
 
-def _inspect_scanline(
+def _inspect_scanline(  # noqa: C901
     cur_row: bytes,
     *,
     width: int,
@@ -377,7 +364,8 @@ def _inspect_scanline(
         return spread >= early_exit_spread
 
     if color_type == 3:
-        assert palette is not None
+        if palette is None:
+            raise ValueError("Indexed PNG scanline missing PLTE palette")
         pal_len = len(palette)
         trns_len = len(trns_palette) if trns_palette is not None else 0
         if bit_depth == 8:
@@ -1075,7 +1063,8 @@ def run_iphone_smoke_test(
                 f"Simulator screenshot failed non-blank validation ({reason})",
             )
 
-        assert captured_actual is not None and captured_tmp is not None
+        if captured_actual is None or captured_tmp is None:
+            raise IphoneBridgeError("Screenshot capture finished without producing a PNG artifact")
         attempt_note = f" (attempt {capture_attempt})" if capture_attempt > 1 else ""
         steps.append(
             {

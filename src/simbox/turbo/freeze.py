@@ -1,0 +1,1230 @@
+"""Zero-CPU cgroup v2 & pidfd freeze/thaw primitives and shared turbo validators."""
+
+from __future__ import annotations
+
+import contextlib
+import errno
+import fcntl
+import ipaddress
+import json
+import logging
+import os
+import re
+import shlex
+import stat
+import time
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from simbox.core.validate import has_control_chars, strict_json_loads
+from simbox.errors import HostCheckError, IphoneBridgeError
+from simbox.native import validate_non_neg_int, validate_path
+
+logger = logging.getLogger("simbox.turbo")
+
+_has_control_chars = has_control_chars
+_strict_json_loads = strict_json_loads
+_validate_non_neg_int = validate_non_neg_int
+_validate_path = validate_path
+
+_PROC_ROOT = Path("/proc")
+_SYS_CGROUP_ROOT = Path("/sys/fs/cgroup")
+_MAX_FREEZE_STATE_BYTES = 128 * 1024
+
+
+# Strict single-token validators (no overlapping quantifiers; O(N) guaranteed).
+_SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+_LIMIT_VALUE_RE = re.compile(r"^[A-Za-z0-9._%:/-]{0,64}\Z")
+_NON_EMPTY_LIMIT_VALUE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._%:/-]{0,63}\Z")
+_DURATION_RE = re.compile(r"^[1-9][0-9]{0,5}(?:[smhd])?\Z")
+_LISTEN_ADDR_RE = re.compile(r"^[A-Za-z0-9.:\[\]-]{1,128}\Z")
+_TRANSLATOR_KEY_RE = re.compile(r"^X86SIM_A64_[A-Z0-9_]{1,64}\Z")
+_TRANSLATOR_VAL_RE = re.compile(r"^[A-Za-z0-9._:/-]{0,128}\Z")
+_FEATURE_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}\Z")
+_FILTER_TOKEN_RE = re.compile(r"^[^\x00-\x1f\x7f]{1,256}\Z")
+_ASCII_COORD_RE = re.compile(r"^[0-9]{1,5}\Z")
+_LOCALE_RE = re.compile(
+    r"^[A-Za-z]{2,8}(?:[_-][A-Za-z0-9]{1,8}){0,3}(?:,[A-Za-z0-9_-]{2,16}){0,6}\Z"
+)
+_TIMEZONE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_./+-]{0,63}\Z")
+_LAT_LON_RE = re.compile(r"^-?[0-9]{1,3}(?:\.[0-9]{1,8})?,-?[0-9]{1,3}(?:\.[0-9]{1,8})?\Z")
+_THRESHOLD_RE = re.compile(r"^[0-9]{1,7}(?:\.[0-9]{1,4})?%?\Z")
+_FEATURE_LINE_RE = re.compile(
+    r"^\[([ xX])\]\s+([a-z][a-z0-9_-]*)\s+~\s*([0-9]{1,9})\s*MB\s+\(([^)]+)\)\s+(.+)$"
+)
+_MAX_LINUX_PID = (1 << 31) - 1
+_MAX_STARTTIME_TICKS = (1 << 64) - 1
+
+_VALID_POOL_PRESETS: frozenset[str] = frozenset({"full", "lean", "minimal"})
+_VALID_RESET_MODES: frozenset[str] = frozenset({"none", "apps", "restart", "erase"})
+_VALID_PRIORITIES: frozenset[str] = frozenset({"background", "normal", "high"})
+_VALID_KSM_MODES: frozenset[str] = frozenset({"on", "off", "idle", "boot"})
+_VALID_FIDELITY_MODES: frozenset[str] = frozenset({"high", "fast"})
+_VALID_PS_SORTS: frozenset[str] = frozenset({"pid", "name", "cpu", "rss", "pss"})
+_VALID_PROFILE_FORMATS: frozenset[str] = frozenset({"speedscope", "gecko", "text"})
+_VALID_LIMIT_KEYS: frozenset[str] = frozenset(
+    {
+        "X86SIM_MAX_DEVICES",
+        "X86SIM_MIN_FREE_MEM",
+        "X86SIM_MAX_LOAD",
+        "X86SIM_TOTAL_MEM_MAX",
+        "X86SIM_DEVICE_SWAP",
+        "X86SIM_COUNT_WATCHES",
+    }
+)
+_VALID_DEV_SETUP_STEPS: frozenset[str] = frozenset(
+    {
+        "all",
+        "swift",
+        "swift-frontend",
+        "toolchain",
+        "sdk",
+        "repair",
+        "verify",
+        "lldb",
+        "cocoapods",
+        "swiftbuild",
+        "carthage",
+        "xcodegen",
+        "tuist",
+        "rust",
+        "dotnet",
+        "flutter",
+        "xcode",
+    }
+)
+_VALID_DEV_MODES: frozenset[str] = frozenset({"full", "no-xcode"})
+_VALID_DEV_PLATFORMS: frozenset[str] = frozenset({"ios", "tvos", "watchos", "xros", "visionos"})
+_VALID_DEV_NOSDK_COMMANDS: frozenset[str] = frozenset(
+    {
+        "cc",
+        "rncc",
+        "swiftc",
+        "swiftui-build",
+        "flutter-build",
+        "ship",
+        "rn-build",
+        "rn-js",
+        "chk-undef",
+        "dumpgen",
+        "fixplist",
+        "setmin",
+    }
+)
+_UDID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{3,63}\Z")
+_HOSTNAME_RE = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\.?\Z"
+)
+_IPSW_BUILD_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+_IPV6_SCOPE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}\Z")
+_DART_DEFINE_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,127}\Z")
+_ENV_VAR_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}\Z")
+_MAX_PASSTHROUGH_ARGS = 128
+_MAX_PASSTHROUGH_ARG_LEN = 4096
+_VALID_APPEARANCES: frozenset[str] = frozenset({"light", "dark"})
+_VALID_NET_FAIL_KINDS: frozenset[str] = frozenset(
+    {"timeout", "offline", "dns", "reset", "tls", "refused"}
+)
+_VALID_PRIVACY_SERVICES: frozenset[str] = frozenset(
+    {
+        "location",
+        "location-always",
+        "calendar",
+        "contacts",
+        "photos",
+        "microphone",
+        "motion",
+        "reminders",
+        "siri",
+        "camera",
+        "homekit",
+        "all",
+    }
+)
+
+# Zero-fork portable translator optimization presets backed by native x86sim translator.conf.
+TRANSLATOR_PRESETS: dict[str, dict[str, str]] = {
+    "balanced": {},
+    "performance": {
+        "X86SIM_A64_SIDE_EXITS": "2",
+        "X86SIM_A64_SKIP_RET": "1",
+    },
+    "aggressive": {
+        "X86SIM_A64_SIDE_EXITS": "4",
+        "X86SIM_A64_SKIP_RET": "1",
+    },
+    "debug": {
+        "X86SIM_A64_SIDE_EXITS": "0",
+        "X86SIM_A64_SKIP_RET": "0",
+    },
+}
+
+
+def _validate_safe_name(value: str, label: str) -> str:
+    if not isinstance(value, str) or not _SAFE_NAME_RE.match(value):
+        raise IphoneBridgeError(
+            f"Invalid {label}: {value!r}",
+            hint="Use 1-64 ASCII alphanumeric characters, dots, underscores, or hyphens.",
+        )
+    return value
+
+
+def _validate_filter_text(value: str, label: str) -> str:
+    if not isinstance(value, str) or not value.strip() or not _FILTER_TOKEN_RE.match(value):
+        raise IphoneBridgeError(f"Invalid {label}: {value!r}")
+    return value
+
+
+def _validate_value_text(value: str, label: str) -> str:
+    """Validate an exact-match UI value string (allows empty string to match cleared fields)."""
+    if not isinstance(value, str) or len(value) > 1024 or _has_control_chars(value):
+        raise IphoneBridgeError(f"Invalid {label}: {value!r}")
+    return value
+
+
+def _validate_xcode_target_name(value: str, label: str = "target") -> str:
+    """Validate a nonblank Xcode target name (allows spaces, forbids flags & control chars)."""
+    if (
+        not isinstance(value, str)
+        or not value.strip()
+        or len(value) > 256
+        or _has_control_chars(value)
+        or value.lstrip().startswith("-")
+    ):
+        raise IphoneBridgeError(f"Invalid {label}: {value!r}")
+    return value
+
+
+def _validate_non_flag_text(value: str, label: str) -> str:
+    clean = _validate_filter_text(value, label)
+    if clean.lstrip().startswith("-"):
+        raise IphoneBridgeError(f"Invalid {label} (cannot start with '-'): {value!r}")
+    return clean
+
+
+def _validate_abs_path_arg(path: Path | str, label: str) -> str:
+    """Validate and normalize a path argument to an absolute path (guaranteed leading '/')."""
+    return str(_validate_path(path, label).absolute())
+
+
+def _validate_udid(udid: str, label: str = "UDID") -> str:
+    if not isinstance(udid, str) or not _UDID_RE.match(udid):
+        raise HostCheckError(
+            f"Invalid device {label}: {udid!r}",
+            hint="Expected a 4-64 character alphanumeric/hyphen Apple device UDID.",
+        )
+    return udid
+
+
+def _validate_device_host(host: str, label: str = "host") -> str:
+    if (
+        not isinstance(host, str)
+        or not host
+        or len(host) > 255
+        or _has_control_chars(host)
+        or any(ch.isspace() for ch in host)
+        or host.startswith("-")
+        or ".." in host
+    ):
+        raise HostCheckError(f"Invalid {label}: {host!r}")
+    inner = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    if "%" in inner:
+        addr_part, scope_part = inner.split("%", 1)
+        if not _IPV6_SCOPE_RE.match(scope_part):
+            raise HostCheckError(f"Invalid IPv6 scope identifier in {label}: {host!r}")
+        try:
+            ip_obj = ipaddress.ip_address(addr_part)
+        except ValueError as exc:
+            raise HostCheckError(f"Invalid {label}: {host!r}") from exc
+        if not isinstance(ip_obj, ipaddress.IPv6Address):
+            raise HostCheckError(f"Scope identifier only valid for IPv6 in {label}: {host!r}")
+        return f"{addr_part}%{scope_part}"
+    try:
+        ipaddress.ip_address(inner)
+        return inner
+    except ValueError:
+        pass
+    if not _HOSTNAME_RE.match(host):
+        raise HostCheckError(
+            f"Invalid {label}: {host!r}",
+            hint="Provide a valid IPv4/IPv6 address or RFC hostname (e.g. iphone.ts.net).",
+        )
+    return host
+
+
+def _validate_tcp_port(port: int, label: str = "port") -> int:
+    clean = _validate_non_neg_int(port, label=label, max_value=65535)
+    if clean < 1:
+        raise HostCheckError(f"{label} must be between 1 and 65535")
+    return clean
+
+
+def _validate_ipsw_build(value: str) -> str:
+    if not isinstance(value, str):
+        raise HostCheckError(f"Invalid --ipsw value: {value!r}")
+    if value == "":
+        return ""
+    if ".." in value or not _IPSW_BUILD_RE.match(value):
+        raise HostCheckError(
+            f"Invalid --ipsw build identifier: {value!r}",
+            hint=(
+                "Omit the value for latest iOS, or supply an alphanumeric build ID (e.g. 24B8117)."
+            ),
+        )
+    return value
+
+
+def _validate_dart_define(pair: str) -> str:
+    if (
+        not isinstance(pair, str)
+        or "=" not in pair
+        or len(pair) > _MAX_PASSTHROUGH_ARG_LEN
+        or _has_control_chars(pair)
+    ):
+        raise HostCheckError(f"Invalid Flutter dart-define {pair!r}; expected KEY=VALUE")
+    key, _val = pair.split("=", 1)
+    if not _DART_DEFINE_KEY_RE.match(key):
+        raise HostCheckError(
+            f"Invalid Flutter dart-define key {key!r}",
+            hint="Keys must start with an ASCII letter or underscore.",
+        )
+    return pair
+
+
+def _validate_passthrough_args(
+    args: Sequence[str],
+    *,
+    label: str,
+    require_non_empty: bool = False,
+) -> list[str]:
+    if isinstance(args, (str, bytes)) or not isinstance(args, Sequence):
+        raise HostCheckError(f"{label} must be a sequence of string arguments")
+    if require_non_empty and not args:
+        raise HostCheckError(f"At least one argument is required for {label}")
+    if len(args) > _MAX_PASSTHROUGH_ARGS:
+        raise HostCheckError(f"Too many arguments for {label} (max {_MAX_PASSTHROUGH_ARGS})")
+    cleaned: list[str] = []
+    for item in args:
+        if (
+            not isinstance(item, str)
+            or not item
+            or len(item) > _MAX_PASSTHROUGH_ARG_LEN
+            or _has_control_chars(item)
+        ):
+            raise HostCheckError(f"Invalid argument for {label}: {item!r}")
+        cleaned.append(item)
+    return cleaned
+
+
+def parse_dev_env_exports(raw: str) -> dict[str, str]:
+    """Parse POSIX `export KEY='VALUE'` lines emitted by `x86sim dev env`."""
+    parsed: dict[str, str] = {}
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        try:
+            tokens = shlex.split(stripped)
+        except ValueError:
+            continue
+        if len(tokens) == 2 and tokens[0] == "export" and "=" in tokens[1]:
+            key, val = tokens[1].split("=", 1)
+            if _ENV_VAR_KEY_RE.match(key):
+                parsed[key] = val
+    return parsed
+
+
+def _parse_bounded_ascii_int(
+    token: str,
+    *,
+    min_val: int = 0,
+    max_val: int = (1 << 63) - 1,
+) -> int | None:
+    if not token or len(token) > 20 or not token.isascii() or not token.isdigit():
+        return None
+    val = int(token)
+    if val < min_val or val > max_val:
+        return None
+    return val
+
+
+def _validate_duration(value: str, label: str = "duration") -> str:
+    if not isinstance(value, str) or not _DURATION_RE.match(value.strip()):
+        raise HostCheckError(
+            f"Invalid {label}: {value!r}",
+            hint="Use a positive duration such as 30m, 2h, 1d, or seconds (e.g. 1800).",
+        )
+    return value.strip()
+
+
+def _validate_translator_kv(key: str, value: str) -> tuple[str, str]:
+    if not isinstance(key, str) or not _TRANSLATOR_KEY_RE.match(key):
+        raise HostCheckError(
+            f"Invalid translator setting key {key!r}",
+            hint="Translator keys must match X86SIM_A64_* (uppercase ASCII letters/digits/_).",
+        )
+    if not isinstance(value, str) or not _TRANSLATOR_VAL_RE.match(value):
+        raise HostCheckError(f"Invalid translator setting value for {key}: {value!r}")
+    return key, value
+
+
+def _validate_limit_kv(key: str, value: str) -> tuple[str, str]:
+    if not isinstance(key, str) or key not in _VALID_LIMIT_KEYS:
+        valid = ", ".join(sorted(_VALID_LIMIT_KEYS))
+        raise HostCheckError(
+            f"Unsupported host limit key {key!r}",
+            hint=f"Allowed keys: {valid}",
+        )
+    if not isinstance(value, str) or not _LIMIT_VALUE_RE.match(value):
+        raise HostCheckError(f"Invalid value for host limit {key}: {value!r}")
+    return key, value
+
+
+def _read_bounded_sysfs_text(path: Path, *, max_bytes: int = 16384) -> str | None:
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = -1
+    try:
+        fd = os.open(path, open_flags)
+        chunks: list[bytes] = []
+        total = 0
+        while total < max_bytes:
+            chunk = os.read(fd, min(4096, max_bytes - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        return b"".join(chunks).decode("utf-8", errors="replace").strip()
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def _read_bounded_json_file(path: Path, *, max_bytes: int) -> dict[str, Any]:
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = -1
+    try:
+        fd = os.open(path, open_flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            return {}
+        chunks: list[bytes] = []
+        total = 0
+        while total <= max_bytes:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                return {}
+            chunks.append(chunk)
+        parsed = _strict_json_loads(b"".join(chunks).decode("utf-8"))
+        return parsed if isinstance(parsed, dict) else {}
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return {}
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+@contextlib.contextmanager
+def _dir_advisory_lock(directory: Path, lock_name: str) -> Iterator[None]:
+    lock_path = directory / lock_name
+    open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = -1
+    locked = False
+    try:
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            fd = os.open(lock_path, open_flags, 0o600)
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise HostCheckError(f"Lock path is not a regular file: {lock_path}")
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            locked = True
+        except HostCheckError:
+            raise
+        except OSError as exc:
+            raise HostCheckError(f"Failed to acquire lock {lock_path}: {exc}") from exc
+        yield
+    finally:
+        if fd >= 0:
+            try:
+                if locked:
+                    with contextlib.suppress(OSError):
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+
+
+# ---------------------------------------------------------------------------
+# Pillar 1: Paused Device Freeze / Thaw (<300ms wake, 0% idle CPU)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class FrozenDeviceRecord:
+    """Persisted metadata for a frozen Linux-native simulator device."""
+
+    device: str
+    method: str  # "cgroup_v2" | "sigstop"
+    frozen_at: str
+    cgroup_freeze_file: str | None = None
+    pids: tuple[tuple[int, int], ...] = ()  # (pid, starttime_ticks)
+    cgroup_dev: int | None = None
+    cgroup_ino: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "device": self.device,
+            "method": self.method,
+            "frozen_at": self.frozen_at,
+            "cgroup_freeze_file": self.cgroup_freeze_file,
+            "pids": [{"pid": p, "starttime": st} for p, st in self.pids],
+        }
+        if self.cgroup_dev is not None and self.cgroup_ino is not None:
+            payload["cgroup_dev"] = self.cgroup_dev
+            payload["cgroup_ino"] = self.cgroup_ino
+        return payload
+
+    @classmethod
+    def from_dict(cls, doc: Mapping[str, Any]) -> FrozenDeviceRecord | None:
+        device = doc.get("device")
+        method = doc.get("method")
+        frozen_at = doc.get("frozen_at")
+        if (
+            not isinstance(device, str)
+            or not _SAFE_NAME_RE.match(device)
+            or not isinstance(method, str)
+            or method not in {"cgroup_v2", "sigstop"}
+            or not isinstance(frozen_at, str)
+        ):
+            return None
+        raw_cg = doc.get("cgroup_freeze_file")
+        cg_file: str | None = None
+        if (
+            isinstance(raw_cg, str)
+            and raw_cg.startswith("/")
+            and raw_cg.endswith("/cgroup.freeze")
+            and ".." not in raw_cg
+            and not _has_control_chars(raw_cg)
+        ):
+            cg_file = raw_cg
+        raw_dev = doc.get("cgroup_dev")
+        raw_ino = doc.get("cgroup_ino")
+        cg_dev: int | None = None
+        cg_ino: int | None = None
+        if (
+            isinstance(raw_dev, int)
+            and not isinstance(raw_dev, bool)
+            and raw_dev >= 0
+            and isinstance(raw_ino, int)
+            and not isinstance(raw_ino, bool)
+            and raw_ino >= 0
+        ):
+            cg_dev = raw_dev
+            cg_ino = raw_ino
+        parsed_pids: list[tuple[int, int]] = []
+        raw_pids = doc.get("pids")
+        if isinstance(raw_pids, list):
+            for entry in raw_pids:
+                if not isinstance(entry, dict):
+                    continue
+                p = entry.get("pid")
+                st = entry.get("starttime")
+                if (
+                    isinstance(p, int)
+                    and not isinstance(p, bool)
+                    and 1 < p <= _MAX_LINUX_PID
+                    and isinstance(st, int)
+                    and not isinstance(st, bool)
+                    and 0 <= st <= _MAX_STARTTIME_TICKS
+                ):
+                    parsed_pids.append((p, st))
+        return cls(
+            device=device,
+            method=method,
+            frozen_at=frozen_at,
+            cgroup_freeze_file=cg_file,
+            pids=tuple(parsed_pids),
+            cgroup_dev=cg_dev,
+            cgroup_ino=cg_ino,
+        )
+
+
+def _read_pidfd_pid(pidfd: int, *, proc_root: Path | None = None) -> int | None:
+    """Read the numeric PID bound to an open pidfd via procfs fdinfo, or None if reaped/absent."""
+    root = proc_root if proc_root is not None else _PROC_ROOT
+    fdinfo_path = root / "self" / "fdinfo" / str(pidfd)
+    text = _read_bounded_sysfs_text(fdinfo_path, max_bytes=4096)
+    if text is None:
+        return None
+    for line in text.splitlines():
+        if line.startswith("Pid:"):
+            tok = line.partition(":")[2].strip()
+            return _parse_bounded_ascii_int(tok, min_val=1, max_val=_MAX_LINUX_PID)
+    return None
+
+
+def _open_verified_pidfd(
+    pid: int,
+    expected_uid: int,
+    expected_starttime: int,
+    *,
+    proc_root: Path | None = None,
+) -> int | None:
+    """Open a pidfd and verify UID + start-time against that handle (PID-reuse safe)."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or not (1 < pid <= _MAX_LINUX_PID):
+        return None
+    pidfd = -1
+    try:
+        try:
+            pidfd = os.pidfd_open(pid, 0)
+        except ProcessLookupError:
+            return None
+        cur = _read_proc_uid_and_starttime(pid, proc_root=proc_root)
+        if cur is None or cur[0] != expected_uid or cur[1] != expected_starttime:
+            return None
+        # Verify the open pidfd is still attached to the same live PID (not reaped/reused).
+        # On real Linux (proc_root is None), require a matching /proc/self/fdinfo/<pidfd>.
+        # In synthetic proc_root unit tests, enforce it whenever self/fdinfo/<pidfd> exists.
+        if proc_root is None or (proc_root / "self" / "fdinfo" / str(pidfd)).exists():
+            bound_pid = _read_pidfd_pid(pidfd, proc_root=proc_root)
+            if bound_pid != pid:
+                return None
+        out_fd, pidfd = pidfd, -1
+        return out_fd
+    finally:
+        if pidfd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(pidfd)
+
+
+def _read_proc_uid_and_starttime(
+    pid: int, *, proc_root: Path | None = None
+) -> tuple[int, int] | None:
+    """Return (real_uid, starttime_ticks) for a live Linux PID, or None if unavailable."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or not (1 < pid <= _MAX_LINUX_PID):
+        return None
+    root = proc_root if proc_root is not None else _PROC_ROOT
+    status_txt = _read_bounded_sysfs_text(root / str(pid) / "status", max_bytes=8192)
+    stat_txt = _read_bounded_sysfs_text(root / str(pid) / "stat", max_bytes=4096)
+    if not status_txt or not stat_txt:
+        return None
+    uid_val: int | None = None
+    for line in status_txt.splitlines():
+        if line.startswith("Uid:"):
+            parts = line.split()
+            if len(parts) >= 2:
+                uid_val = _parse_bounded_ascii_int(parts[1], min_val=0, max_val=(1 << 32) - 1)
+            break
+    if uid_val is None:
+        return None
+    # /proc/<pid>/stat format: "<pid> (<comm>) <state> <field4> ... <field22=starttime>"
+    rparen = stat_txt.rfind(")")
+    if rparen < 0:
+        return None
+    after = stat_txt[rparen + 1 :].split()
+    # Field 3 is after[0] (state), so field 22 (starttime) is after[19].
+    if len(after) < 20:
+        return None
+    start_ticks = _parse_bounded_ascii_int(after[19], min_val=0, max_val=_MAX_STARTTIME_TICKS)
+    if start_ticks is None:
+        return None
+    return uid_val, start_ticks
+
+
+def _read_proc_cmdline_args(pid: int, *, proc_root: Path | None = None) -> list[str]:
+    if isinstance(pid, bool) or not isinstance(pid, int) or not (1 < pid <= _MAX_LINUX_PID):
+        return []
+    root = proc_root if proc_root is not None else _PROC_ROOT
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = -1
+    try:
+        fd = os.open(root / str(pid) / "cmdline", open_flags)
+        raw = os.read(fd, 16384)
+        if not raw:
+            return []
+        return [part.decode("utf-8", errors="replace") for part in raw.split(b"\x00") if part]
+    except OSError:
+        return []
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def _read_proc_cgroup_v2_relpath(pid: int, *, proc_root: Path | None = None) -> str | None:
+    if isinstance(pid, bool) or not isinstance(pid, int) or not (1 < pid <= _MAX_LINUX_PID):
+        return None
+    root = proc_root if proc_root is not None else _PROC_ROOT
+    txt = _read_bounded_sysfs_text(root / str(pid) / "cgroup", max_bytes=4096)
+    if not txt:
+        return None
+    for line in txt.splitlines():
+        if line.startswith("0::"):
+            rel = line[3:].strip()
+            if rel.startswith("/") and ".." not in rel and not _has_control_chars(rel):
+                return rel
+    return None
+
+
+def _build_device_marker_re(device_name: str) -> re.Pattern[str]:
+    return re.compile(
+        rf"(?:^|[/\s=])(?:device|run)-a64-{re.escape(device_name)}(?=$|[/\s:])",
+        re.IGNORECASE,
+    )
+
+
+def _is_x86sim_runtime_executable(argv0: str, exe_target: str = "") -> bool:
+    for candidate in (exe_target, argv0):
+        if not candidate:
+            continue
+        low = candidate.lower()
+        base = Path(low).name
+        if (
+            base in {"x86sim", "x86sim.appimage", "mtlvk", "darling", "simhost", "launchd_sim"}
+            or base.startswith("x86sim-")
+            or "/x86sim/" in low
+            or "/runtimeroot/" in low
+            or "/darling-prefix/" in low
+        ):
+            return True
+    return False
+
+
+def _pid_belongs_to_x86sim_device(
+    args: Sequence[str],
+    device_name: str,
+    *,
+    exe_target: str = "",
+    from_device_ps: bool = False,
+) -> bool:
+    if not args:
+        return False
+    marker_re = _build_device_marker_re(device_name)
+    cmdline = " ".join(args)
+    if marker_re.search(cmdline):
+        return from_device_ps or _is_x86sim_runtime_executable(args[0], exe_target)
+    if from_device_ps:
+        return (
+            _is_x86sim_runtime_executable(args[0], exe_target)
+            and "/runtimeroot/" in cmdline.lower()
+        )
+    return False
+
+
+def _discover_device_pids(
+    device_name: str,
+    *,
+    ps_pids: Sequence[int] = (),
+    proc_root: Path | None = None,
+) -> list[tuple[int, int]]:
+    """Return validated (pid, starttime) tuples owned by the current UID for device_name."""
+    root = proc_root if proc_root is not None else _PROC_ROOT
+    my_uid = os.geteuid()
+    self_pid = os.getpid()
+    parent_pid = os.getppid()
+    excluded = {1, self_pid, parent_pid}
+    found: dict[int, int] = {}
+
+    def _read_exe(p: int) -> str:
+        try:
+            return os.readlink(root / str(p) / "exe")
+        except OSError:
+            return ""
+
+    # 1. Validate explicit PIDs reported by `x86sim --phone <name> ps --json`
+    for pid in ps_pids:
+        if (
+            isinstance(pid, bool)
+            or not isinstance(pid, int)
+            or not (1 < pid <= _MAX_LINUX_PID)
+            or pid in excluded
+        ):
+            continue
+        info = _read_proc_uid_and_starttime(pid, proc_root=root)
+        if info is None or info[0] != my_uid:
+            continue
+        args = _read_proc_cmdline_args(pid, proc_root=root)
+        if _pid_belongs_to_x86sim_device(
+            args, device_name, exe_target=_read_exe(pid), from_device_ps=True
+        ):
+            found[pid] = info[1]
+
+    # 2. Scan proc_root for x86sim/darling/simhost executables strictly matching device-a64-<name>.
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        entries = []
+    for entry in entries:
+        scanned_pid = _parse_bounded_ascii_int(entry.name, min_val=2, max_val=_MAX_LINUX_PID)
+        if scanned_pid is None or scanned_pid in excluded or scanned_pid in found:
+            continue
+        args = _read_proc_cmdline_args(scanned_pid, proc_root=root)
+        if not _pid_belongs_to_x86sim_device(
+            args, device_name, exe_target=_read_exe(scanned_pid), from_device_ps=False
+        ):
+            continue
+        info = _read_proc_uid_and_starttime(scanned_pid, proc_root=root)
+        if info is not None and info[0] == my_uid:
+            found[scanned_pid] = info[1]
+
+    return sorted(found.items())
+
+
+def _cgroup_leaf_matches_device(leaf_name: str, device_name: str) -> bool:
+    leaf = leaf_name.lower()
+    dev = device_name.lower()
+    for tok in (f"x86sim-{dev}", f"device-a64-{dev}"):
+        if leaf in {tok, f"{tok}.scope", f"{tok}.service"}:
+            return True
+    return False
+
+
+class _CgroupGoneError(IphoneBridgeError):
+    """Internal signal that a previously recorded cgroup v2 directory no longer exists."""
+
+
+class _CgroupFreezeUncertainError(IphoneBridgeError):
+    """Internal signal that freeze write happened but waiting and undo both failed."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        cgroup_dev: int,
+        cgroup_ino: int,
+        cause: BaseException | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.cgroup_dev = cgroup_dev
+        self.cgroup_ino = cgroup_ino
+        self.cause = cause
+
+
+def _open_dedicated_cgroup_handles(
+    freeze_file: Path,
+    device_name: str,
+    *,
+    cgroup_root: Path | None = None,
+    open_mode: int = os.O_WRONLY,
+    allowed_pids: frozenset[int] | None = None,
+    expected_identity: tuple[int, int] | None = None,
+) -> tuple[int, int, int, int]:
+    """Validate and open ``(freeze_fd, cg_dir_fd, st_dev, st_ino)`` via zero-symlink traversal."""
+    raw = str(freeze_file)
+    if not raw.startswith("/") or ".." in freeze_file.parts or _has_control_chars(raw):
+        raise IphoneBridgeError(f"Refusing invalid cgroup.freeze path: {freeze_file}")
+    if freeze_file.name != "cgroup.freeze":
+        raise IphoneBridgeError(f"Refusing non-cgroup.freeze path: {freeze_file}")
+
+    cg_root = cgroup_root if cgroup_root is not None else _SYS_CGROUP_ROOT
+    try:
+        resolved_root = cg_root.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise IphoneBridgeError(f"cgroup root unavailable ({cg_root}): {exc}") from exc
+
+    try:
+        rel_parts = freeze_file.relative_to(resolved_root).parts
+    except ValueError:
+        try:
+            rel_parts = freeze_file.relative_to(cg_root).parts
+        except ValueError as exc:
+            raise IphoneBridgeError(
+                f"Refusing cgroup.freeze outside {cg_root}: {freeze_file}"
+            ) from exc
+
+    # Must have at least <device-leaf>/cgroup.freeze
+    if len(rel_parts) < 2 or rel_parts[-1] != "cgroup.freeze":
+        raise IphoneBridgeError(f"Refusing top-level cgroup.freeze path: {freeze_file}")
+    leaf_dir_name = rel_parts[-2]
+    if not _cgroup_leaf_matches_device(leaf_dir_name, device_name):
+        raise IphoneBridgeError(
+            f"Refusing shared/non-device cgroup leaf {leaf_dir_name!r} for device {device_name!r}"
+        )
+
+    dir_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    root_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+    cur_fd = -1
+    next_fd = -1
+    file_fd = -1
+    try:
+        cur_fd = os.open(resolved_root, root_flags)
+        for part in rel_parts[:-1]:
+            if not part or part in {".", ".."} or "/" in part:
+                raise IphoneBridgeError(f"Invalid cgroup path component: {part!r}")
+            next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+            prev_fd, cur_fd, next_fd = cur_fd, next_fd, -1
+            os.close(prev_fd)
+
+        cg_dir_st = os.fstat(cur_fd)
+        if (
+            expected_identity is not None
+            and (cg_dir_st.st_dev, cg_dir_st.st_ino) != expected_identity
+        ):
+            raise _CgroupGoneError(
+                f"Recorded cgroup {freeze_file.parent} identity changed "
+                f"(expected {expected_identity}, found {(cg_dir_st.st_dev, cg_dir_st.st_ino)})"
+            )
+
+        if allowed_pids is not None:
+            # Refuse cgroups with descendant sub-cgroups (cgroup.freeze is recursive in v2).
+            for child_name in os.listdir(cur_fd):
+                child_st = os.lstat(child_name, dir_fd=cur_fd)
+                if stat.S_ISDIR(child_st.st_mode):
+                    raise IphoneBridgeError(
+                        f"Refusing to freeze cgroup {leaf_dir_name!r}: "
+                        f"contains child sub-cgroup {child_name!r}"
+                    )
+
+            procs_flags = (
+                os.O_RDONLY
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+            )
+            procs_fd = -1
+            try:
+                procs_fd = os.open("cgroup.procs", procs_flags, dir_fd=cur_fd)
+                procs_st = os.fstat(procs_fd)
+                if not stat.S_ISREG(procs_st.st_mode):
+                    raise IphoneBridgeError("cgroup.procs is not a regular file")
+                # Loop reads until EOF (kernfs seq_file yields <= 1 PAGE_SIZE per read).
+                max_procs_bytes = 65536
+                chunks: list[bytes] = []
+                total_read = 0
+                while True:
+                    chunk = os.read(procs_fd, 4096)
+                    if not chunk:
+                        break
+                    total_read += len(chunk)
+                    if total_read > max_procs_bytes:
+                        raise IphoneBridgeError(
+                            f"Refusing to freeze cgroup {leaf_dir_name!r}: "
+                            f"cgroup.procs exceeded {max_procs_bytes} bytes"
+                        )
+                    chunks.append(chunk)
+                raw_procs = b"".join(chunks).decode("utf-8", errors="replace")
+            finally:
+                if procs_fd >= 0:
+                    with contextlib.suppress(OSError):
+                        os.close(procs_fd)
+            forbidden = {1, os.getpid(), os.getppid()}
+            seen_allowed = False
+            for line in raw_procs.splitlines():
+                tok = line.strip()
+                if not tok:
+                    continue
+                cg_pid = _parse_bounded_ascii_int(tok, min_val=1, max_val=_MAX_LINUX_PID)
+                if cg_pid is None or cg_pid in forbidden or cg_pid not in allowed_pids:
+                    raise IphoneBridgeError(
+                        f"Refusing to freeze cgroup {leaf_dir_name!r}: "
+                        f"contains non-device PID {tok!r}"
+                    )
+                seen_allowed = True
+            if not seen_allowed:
+                raise IphoneBridgeError(
+                    f"Refusing to freeze cgroup {leaf_dir_name!r}: cgroup.procs is empty"
+                )
+
+        freeze_flags = (
+            open_mode
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        file_fd = os.open("cgroup.freeze", freeze_flags, dir_fd=cur_fd)
+        st = os.fstat(file_fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise IphoneBridgeError(f"cgroup.freeze is not a regular file: {freeze_file}")
+        out_file_fd, file_fd = file_fd, -1
+        out_dir_fd, cur_fd = cur_fd, -1
+        return out_file_fd, out_dir_fd, cg_dir_st.st_dev, cg_dir_st.st_ino
+    except IphoneBridgeError:
+        raise
+    except FileNotFoundError as exc:
+        raise _CgroupGoneError(f"cgroup.freeze no longer exists: {freeze_file}") from exc
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            raise _CgroupGoneError(f"cgroup.freeze no longer exists: {freeze_file}") from exc
+        raise IphoneBridgeError(
+            f"Failed to open dedicated cgroup.freeze {freeze_file}: {exc}"
+        ) from exc
+    finally:
+        for fd_to_close in (file_fd, next_fd, cur_fd):
+            if fd_to_close >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(fd_to_close)
+
+
+def _open_dedicated_cgroup_freeze_fd(
+    freeze_file: Path,
+    device_name: str,
+    *,
+    cgroup_root: Path | None = None,
+    open_mode: int = os.O_WRONLY,
+    allowed_pids: frozenset[int] | None = None,
+) -> int:
+    """Validate and open a dedicated device cgroup.freeze file via zero-symlink traversal."""
+    freeze_fd, dir_fd, _dev, _ino = _open_dedicated_cgroup_handles(
+        freeze_file,
+        device_name,
+        cgroup_root=cgroup_root,
+        open_mode=open_mode,
+        allowed_pids=allowed_pids,
+    )
+    with contextlib.suppress(OSError):
+        os.close(dir_fd)
+    return freeze_fd
+
+
+def _read_cgroup_events_frozen(cg_dir_fd: int) -> bool | None:
+    """Read ``frozen`` state from ``cgroup.events`` anchored to ``cg_dir_fd``."""
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = -1
+    try:
+        fd = os.open("cgroup.events", flags, dir_fd=cg_dir_fd)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        raw = os.read(fd, 4096).decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+    for line in raw.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0] == "frozen":
+            if parts[1] == "1":
+                return True
+            if parts[1] == "0":
+                return False
+    return None
+
+
+def _wait_cgroup_frozen(cg_dir_fd: int, *, timeout: float = 5.0) -> bool:
+    """Wait until ``cgroup.events`` reports ``frozen 1`` within ``timeout`` seconds."""
+    deadline = time.monotonic() + max(0.05, timeout)
+    while True:
+        state = _read_cgroup_events_frozen(cg_dir_fd)
+        if state is True:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.02)
+
+
+def _find_dedicated_cgroup_freeze_file(
+    pids: Sequence[tuple[int, int]],
+    device_name: str,
+    *,
+    proc_root: Path | None = None,
+    cgroup_root: Path | None = None,
+) -> Path | None:
+    """Return a validated, writable device-dedicated cgroup v2 `cgroup.freeze` file, or None."""
+    if not pids:
+        return None
+    p_root = proc_root if proc_root is not None else _PROC_ROOT
+    cg_root = cgroup_root if cgroup_root is not None else _SYS_CGROUP_ROOT
+    rel_paths: set[str] = set()
+    for pid, _ in pids:
+        rel = _read_proc_cgroup_v2_relpath(pid, proc_root=p_root)
+        if rel is None:
+            return None
+        rel_paths.add(rel)
+    if len(rel_paths) != 1:
+        return None
+    rel = next(iter(rel_paths))
+    try:
+        resolved_root = cg_root.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    candidate = resolved_root / rel.lstrip("/") / "cgroup.freeze"
+    allowed = frozenset(p for p, _ in pids)
+    fd = -1
+    try:
+        fd = _open_dedicated_cgroup_freeze_fd(
+            candidate,
+            device_name,
+            cgroup_root=resolved_root,
+            open_mode=os.O_WRONLY,
+            allowed_pids=allowed,
+        )
+        return candidate
+    except IphoneBridgeError:
+        return None
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def _write_cgroup_freeze_value(
+    freeze_file: Path,
+    value: str,
+    *,
+    device_name: str,
+    cgroup_root: Path | None = None,
+    allowed_pids: frozenset[int] | None = None,
+    wait_frozen_timeout: float | None = None,
+    expected_identity: tuple[int, int] | None = None,
+) -> tuple[int, int]:
+    if value not in {"0", "1"}:
+        raise HostCheckError(f"Invalid cgroup.freeze value: {value!r}")
+    fd, cg_dir_fd, cg_dev, cg_ino = _open_dedicated_cgroup_handles(
+        freeze_file,
+        device_name,
+        cgroup_root=cgroup_root,
+        open_mode=os.O_WRONLY,
+        allowed_pids=allowed_pids,
+        expected_identity=expected_identity,
+    )
+    try:
+        try:
+            os.write(fd, f"{value}\n".encode("ascii"))
+        except OSError as exc:
+            raise IphoneBridgeError(f"Failed to write {value!r} to {freeze_file}: {exc}") from exc
+
+        if value == "1" and wait_frozen_timeout is not None:
+
+            def _try_revert_freeze() -> bool:
+                with contextlib.suppress(OSError):
+                    os.lseek(fd, 0, os.SEEK_SET)
+                try:
+                    os.write(fd, b"0\n")
+                    return True
+                except OSError:
+                    return False
+
+            try:
+                reached = _wait_cgroup_frozen(cg_dir_fd, timeout=wait_frozen_timeout)
+            except BaseException as wait_exc:
+                if _try_revert_freeze():
+                    raise
+                raise _CgroupFreezeUncertainError(
+                    f"Interrupted while waiting for cgroup {freeze_file.parent} to reach frozen=1 "
+                    "and failed to revert cgroup.freeze to 0; freeze state was recorded so "
+                    f"you can recover with 'simbox turbo thaw {device_name}'",
+                    cgroup_dev=cg_dev,
+                    cgroup_ino=cg_ino,
+                    cause=wait_exc,
+                ) from wait_exc
+
+            if not reached:
+                if _try_revert_freeze():
+                    raise IphoneBridgeError(
+                        f"Timed out waiting for cgroup {freeze_file.parent} to reach frozen=1 "
+                        f"within {wait_frozen_timeout:.1f}s; freeze request was reverted"
+                    )
+                raise _CgroupFreezeUncertainError(
+                    f"Timed out waiting for cgroup {freeze_file.parent} to reach frozen=1 "
+                    "and failed to revert cgroup.freeze to 0; freeze state was recorded so "
+                    f"you can recover with 'simbox turbo thaw {device_name}'",
+                    cgroup_dev=cg_dev,
+                    cgroup_ino=cg_ino,
+                )
+        return cg_dev, cg_ino
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        with contextlib.suppress(OSError):
+            os.close(cg_dir_fd)
+
+
+# Public aliases for clean sibling imports
+MAX_FREEZE_STATE_BYTES = _MAX_FREEZE_STATE_BYTES
+MAX_LINUX_PID = _MAX_LINUX_PID
+MAX_STARTTIME_TICKS = _MAX_STARTTIME_TICKS
+MAX_PASSTHROUGH_ARGS = _MAX_PASSTHROUGH_ARGS
+NON_EMPTY_LIMIT_VALUE_RE = _NON_EMPTY_LIMIT_VALUE_RE
+VALID_POOL_PRESETS = _VALID_POOL_PRESETS
+VALID_RESET_MODES = _VALID_RESET_MODES
+VALID_PRIORITIES = _VALID_PRIORITIES
+VALID_KSM_MODES = _VALID_KSM_MODES
+VALID_FIDELITY_MODES = _VALID_FIDELITY_MODES
+VALID_PS_SORTS = _VALID_PS_SORTS
+VALID_PROFILE_FORMATS = _VALID_PROFILE_FORMATS
+VALID_LIMIT_KEYS = _VALID_LIMIT_KEYS
+VALID_DEV_SETUP_STEPS = _VALID_DEV_SETUP_STEPS
+VALID_DEV_MODES = _VALID_DEV_MODES
+VALID_DEV_PLATFORMS = _VALID_DEV_PLATFORMS
+VALID_DEV_NOSDK_COMMANDS = _VALID_DEV_NOSDK_COMMANDS
+VALID_APPEARANCES = _VALID_APPEARANCES
+VALID_NET_FAIL_KINDS = _VALID_NET_FAIL_KINDS
+VALID_PRIVACY_SERVICES = _VALID_PRIVACY_SERVICES
+LISTEN_ADDR_RE = _LISTEN_ADDR_RE
+FEATURE_NAME_RE = _FEATURE_NAME_RE
+ASCII_COORD_RE = _ASCII_COORD_RE
+LOCALE_RE = _LOCALE_RE
+TIMEZONE_RE = _TIMEZONE_RE
+LAT_LON_RE = _LAT_LON_RE
+THRESHOLD_RE = _THRESHOLD_RE
+FEATURE_LINE_RE = _FEATURE_LINE_RE
+CgroupGoneError = _CgroupGoneError
+CgroupFreezeUncertainError = _CgroupFreezeUncertainError
+validate_safe_name = _validate_safe_name
+validate_filter_text = _validate_filter_text
+validate_value_text = _validate_value_text
+validate_xcode_target_name = _validate_xcode_target_name
+validate_non_flag_text = _validate_non_flag_text
+validate_abs_path_arg = _validate_abs_path_arg
+validate_udid = _validate_udid
+validate_device_host = _validate_device_host
+validate_tcp_port = _validate_tcp_port
+validate_ipsw_build = _validate_ipsw_build
+validate_dart_define = _validate_dart_define
+validate_passthrough_args = _validate_passthrough_args
+parse_bounded_ascii_int = _parse_bounded_ascii_int
+validate_duration = _validate_duration
+validate_translator_kv = _validate_translator_kv
+validate_limit_kv = _validate_limit_kv
+read_bounded_sysfs_text = _read_bounded_sysfs_text
+read_bounded_json_file = _read_bounded_json_file
+dir_advisory_lock = _dir_advisory_lock
+read_pidfd_pid = _read_pidfd_pid
+open_verified_pidfd = _open_verified_pidfd
+read_proc_uid_and_starttime = _read_proc_uid_and_starttime
+read_proc_cmdline_args = _read_proc_cmdline_args
+read_proc_cgroup_v2_relpath = _read_proc_cgroup_v2_relpath
+discover_device_pids = _discover_device_pids
+open_dedicated_cgroup_handles = _open_dedicated_cgroup_handles
+open_dedicated_cgroup_freeze_fd = _open_dedicated_cgroup_freeze_fd
+read_cgroup_events_frozen = _read_cgroup_events_frozen
+wait_cgroup_frozen = _wait_cgroup_frozen
+find_dedicated_cgroup_freeze_file = _find_dedicated_cgroup_freeze_file
+write_cgroup_freeze_value = _write_cgroup_freeze_value

@@ -10,7 +10,7 @@ from typing import Any
 from simbox.errors import ProfileError
 
 _VALID_PROTOCOLS = ("tcp", "udp")
-_VALID_BINDS = ("127.0.0.1", "0.0.0.0")
+_VALID_BINDS = ("127.0.0.1", "0.0.0.0")  # noqa: S104  # explicit bind address allowlist for QEMU hostfwd
 _RESOLUTION_RE = re.compile(r"^[1-9][0-9]{2,4}x[1-9][0-9]{2,4}\Z")
 
 

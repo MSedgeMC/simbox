@@ -13,8 +13,9 @@ jobs:
   lint-and-test:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
-        python-version: ["3.12", "3.13"]
+        python-version: ["3.12", "3.13", "3.14"]
 
     steps:
       - uses: actions/checkout@v4
@@ -35,5 +36,60 @@ jobs:
       - name: Ruff format check
         run: ruff format --check .
 
-      - name: Pytest
-        run: pytest
+      - name: Mypy static type check
+        run: mypy src/simbox
+
+      - name: Pytest with coverage
+        run: pytest -n auto --cov=simbox --cov-report=term-missing
+
+  shell-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Bash 3.2 compatibility syntax check
+        run: |
+          for f in src/simbox/guest/*.sh; do
+            bash -O compat32 -n "$f" || exit 1
+          done
+
+      - name: ShellCheck guest scripts
+        run: shellcheck src/simbox/guest/*.sh
+
+  wheel-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build wheel and sdist
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build --outdir dist
+
+      - name: Non-editable wheel install smoke test
+        run: |
+          python -m venv /tmp/simbox-wheel-venv
+          /tmp/simbox-wheel-venv/bin/pip install --no-deps dist/*.whl
+          /tmp/simbox-wheel-venv/bin/simbox --version
+          /tmp/simbox-wheel-venv/bin/simbox --help >/dev/null
+          /tmp/simbox-wheel-venv/bin/simbox completion bash | bash -n
+          /tmp/simbox-wheel-venv/bin/python - <<'PY'
+          import importlib.resources
+          pkg_root = importlib.resources.files("simbox")
+          assert pkg_root.joinpath("py.typed").is_file(), "py.typed missing from wheel"
+          guest = importlib.resources.files("simbox.guest")
+          for name in (
+              "bootstrap-simulator.sh",
+              "debloat-macos.sh",
+              "install-driver-overlay.sh",
+          ):
+              asset = guest.joinpath(name)
+              assert asset.is_file(), f"missing guest asset in wheel: {name}"
+              assert len(asset.read_text(encoding="utf-8")) > 100
+          print("Wheel smoke test passed.")
+          PY

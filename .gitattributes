@@ -1,0 +1,20 @@
+# Default text line ending normalization
+* text=auto eol=lf
+
+# Explicit text files
+*.py text eol=lf
+*.sh text eol=lf
+*.toml text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+*.plist text eol=lf
+
+# Binary media assets
+*.png binary
+*.gif binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.ico binary

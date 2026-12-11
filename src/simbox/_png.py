@@ -8,9 +8,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from simbox.core.fs import MAX_PNG_FILE_BYTES
+
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 MIN_PNG_BYTES = 67
-MAX_PNG_FILE_BYTES = 100 * 1024 * 1024  # 100 MiB
 MAX_PNG_PIXELS = 64_000_000  # 64 MP cap
 MAX_DECOMPRESSED_BYTES = 256 * 1024 * 1024  # 256 MiB cap
 VALID_FILTER_BYTES = b"\x00\x01\x02\x03\x04"
@@ -139,7 +140,7 @@ def read_regular_png_bytes(
     return data, err
 
 
-def parse_and_validate_png_bytes(data: bytes) -> tuple[ParsedPng | None, dict[str, Any]]:
+def parse_and_validate_png_bytes(data: bytes) -> tuple[ParsedPng | None, dict[str, Any]]:  # noqa: C901
     """Validate raw PNG bytes per RFC 2083 (structure, CRCs, zlib, scanline filter bytes)."""
     if len(data) < MIN_PNG_BYTES:
         return None, {"reason": "file_too_small", "file_size": len(data)}
@@ -208,7 +209,8 @@ def parse_and_validate_png_bytes(data: bytes) -> tuple[ParsedPng | None, dict[st
             if seen_trns:
                 return None, {"reason": "duplicate_trns", "file_size": len(data)}
             seen_trns = True
-            assert ihdr is not None
+            if ihdr is None:
+                return None, {"reason": "trns_before_ihdr", "file_size": len(data)}
             bd = ihdr[2]
             ct = ihdr[3]
             max_trns_sample = (1 << bd) - 1 if bd in (1, 2, 4, 8, 16) else None
