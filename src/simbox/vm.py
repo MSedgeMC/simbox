@@ -1123,9 +1123,6 @@ class VmManager:
         validated_prof = get_profile(profile_name) if profile_name is not None else None
         validated_port = _validate_port(ssh_port, "ssh_port") if ssh_port is not None else None
         validated_user = validate_ssh_user(ssh_user) if ssh_user is not None else None
-        validated_default_user = (
-            validate_ssh_user(default_ssh_user) if default_ssh_user is not None else "simbox"
-        )
         validated_identity = (
             _validate_ssh_identity(ssh_identity) if ssh_identity is not None else None
         )
@@ -1178,11 +1175,14 @@ class VmManager:
             else:
                 eff_port = default_port
 
-            eff_user = (
-                validated_user
-                if validated_user is not None
-                else (existing.ssh_user if existing is not None else validated_default_user)
-            )
+            if validated_user is not None:
+                eff_user = validated_user
+            elif existing is not None:
+                eff_user = existing.ssh_user
+            elif default_ssh_user is not None:
+                eff_user = validate_ssh_user(default_ssh_user)
+            else:
+                eff_user = "simbox"
             eff_identity = (
                 validated_identity
                 if validated_identity is not None

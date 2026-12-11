@@ -88,12 +88,24 @@ class TestShellCompletions:
 
     def test_bash_completion_passes_bash_syntax_check(self) -> None:
         script = generate_completion(build_parser(), "bash")
-        bash = _REAL_SHUTIL_WHICH("bash") or "/bin/bash"
+        controlled_env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
+        bash = _REAL_SHUTIL_WHICH("bash", path=controlled_env["PATH"])
+        if bash is None:
+            pytest.skip("system bash not found in /usr/bin:/bin")
+        compat_probe = subprocess.run(
+            [bash, "-O", "compat32", "-c", "true"],
+            capture_output=True,
+            env=controlled_env,
+            timeout=10,
+            check=False,
+        )
+        argv = [bash, "-O", "compat32", "-n"] if compat_probe.returncode == 0 else [bash, "-n"]
         proc = subprocess.run(
-            [bash, "-n"],
+            argv,
             input=script,
             text=True,
             capture_output=True,
+            env=controlled_env,
             timeout=10,
             check=False,
         )
