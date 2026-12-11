@@ -61,9 +61,11 @@ def _isolate_host_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iter
         monkeypatch.setenv("SIMBOX_GUEST_STATE_DIR", str(tmp_path / "_isolated_guest_state"))
         monkeypatch.setattr("simbox.paths._OPT_REIMS_DIR", fake_opt)
         monkeypatch.setattr("simbox.paths.shutil.which", lambda _name: None)
-        monkeypatch.setattr("simbox.engine._SPICE_LIB_CANDIDATES", ())
-        monkeypatch.setattr("simbox.engine._LDCONFIG_FALLBACK_PATHS", ())
-        monkeypatch.setattr("simbox.engine._PROC_MEMINFO", tmp_path / "_isolated_proc_meminfo")
+        monkeypatch.setattr("simbox.engine.libs._SPICE_LIB_CANDIDATES", ())
+        monkeypatch.setattr("simbox.engine.libs._LDCONFIG_FALLBACK_PATHS", ())
+        monkeypatch.setattr(
+            "simbox.engine.patches._PROC_MEMINFO", tmp_path / "_isolated_proc_meminfo"
+        )
         monkeypatch.setattr("simbox.optimize._JEMALLOC_FALLBACK_CANDIDATES", ())
         monkeypatch.setattr("simbox.optimize._JEMALLOC_LDCONFIG_FALLBACK_PATHS", ())
         monkeypatch.setattr("simbox.optimize._TRUSTED_SYSTEM_LIB_ROOTS", ())

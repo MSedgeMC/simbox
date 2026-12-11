@@ -20,32 +20,7 @@ from unittest.mock import patch
 import pytest
 
 from simbox.engine import (
-    _ALLOWED_API_HOSTS,
-    _ALLOWED_DOWNLOAD_HOSTS,
     _AllowlistedRedirectHandler,
-    _append_native_encoded_rustflags,
-    _append_native_rustflags,
-    _atomic_update_symlink,
-    _configure_has_march,
-    _configure_tri_state_flag,
-    _detect_host_ram_bytes,
-    _detect_install_ctl_host_key,
-    _download_to_file,
-    _extract_target_cpu_from_tokens,
-    _fetch_releases,
-    _find_qemu_configure_block,
-    _hash_regular_file_sha256,
-    _normalize_extracted_release,
-    _parse_ldconfig_spice_path,
-    _patch_install_ctl_disable_spice,
-    _patch_install_ctl_perf_flags,
-    _patch_reims_ctl_tcg_tb_size,
-    _pkg_config_exists,
-    _rust_env_targets_native_cpu,
-    _source_install_lock,
-    _tokenize_configure_block,
-    _validate_git_ref,
-    _validate_https_url,
     check_engine_libs,
     detect_spice_openssl_mismatch,
     get_engine_status,
@@ -58,6 +33,34 @@ from simbox.engine import (
     should_disable_spice_for_source_build,
     verify_sha256,
 )
+from simbox.engine.libs import _parse_ldconfig_spice_path
+from simbox.engine.patches import (
+    _append_native_encoded_rustflags,
+    _append_native_rustflags,
+    _configure_has_march,
+    _configure_tri_state_flag,
+    _detect_host_ram_bytes,
+    _detect_install_ctl_host_key,
+    _extract_target_cpu_from_tokens,
+    _find_qemu_configure_block,
+    _patch_install_ctl_disable_spice,
+    _patch_install_ctl_perf_flags,
+    _patch_reims_ctl_tcg_tb_size,
+    _pkg_config_exists,
+    _rust_env_targets_native_cpu,
+    _tokenize_configure_block,
+)
+from simbox.engine.prebuilt import (
+    _ALLOWED_API_HOSTS,
+    _ALLOWED_DOWNLOAD_HOSTS,
+    _atomic_update_symlink,
+    _download_to_file,
+    _fetch_releases,
+    _normalize_extracted_release,
+    _validate_https_url,
+)
+from simbox.engine.source_build import _source_install_lock, _validate_git_ref
+from simbox.engine.status import _hash_regular_file_sha256
 from simbox.errors import (
     ChecksumMismatchError,
     DiskSpaceError,
@@ -431,7 +434,7 @@ class TestReleaseSelectionAndNetworkHardening:
                     return _FakeHttpResponse([b'{"tag_name": "v1.0.0+rc1"}'])
                 return _FakeHttpResponse([b'[{"tag_name": "v1.0.0"}]'])
 
-        with patch("simbox.engine._build_url_opener", return_value=FakeOpener()):
+        with patch("simbox.engine.prebuilt._build_url_opener", return_value=FakeOpener()):
             listed = _fetch_releases()
             tagged = _fetch_releases(tag="v1.0.0+rc1")
 
@@ -452,7 +455,7 @@ class TestReleaseSelectionAndNetworkHardening:
                 return _FakeHttpResponse([b"a" * 64, b"b" * 64])
 
         with (
-            patch("simbox.engine._build_url_opener", return_value=OversizeOpener()),
+            patch("simbox.engine.prebuilt._build_url_opener", return_value=OversizeOpener()),
             pytest.raises(EngineInstallError, match="size limit"),
         ):
             _download_to_file(url, dest, max_bytes=100)
@@ -464,7 +467,7 @@ class TestReleaseSelectionAndNetworkHardening:
                 return _FakeHttpResponse([b"partial", b"more"], interrupt_after=1)
 
         with (
-            patch("simbox.engine._build_url_opener", return_value=InterruptOpener()),
+            patch("simbox.engine.prebuilt._build_url_opener", return_value=InterruptOpener()),
             pytest.raises(KeyboardInterrupt),
         ):
             _download_to_file(url, dest, max_bytes=1024)
@@ -472,8 +475,8 @@ class TestReleaseSelectionAndNetworkHardening:
 
         # Wall-clock deadline exceeded -> raises EngineInstallError and cleans up
         with (
-            patch("simbox.engine._build_url_opener", return_value=OversizeOpener()),
-            patch("simbox.engine.time.monotonic", side_effect=[100.0, 200.0]),
+            patch("simbox.engine.prebuilt._build_url_opener", return_value=OversizeOpener()),
+            patch("time.monotonic", side_effect=[100.0, 200.0]),
             pytest.raises(EngineInstallError, match="wall-clock deadline"),
         ):
             _download_to_file(url, dest, timeout=10.0, max_bytes=1024)
@@ -485,7 +488,7 @@ class TestReleaseSelectionAndNetworkHardening:
                 return _FakeHttpResponse([b"\xff\xfe\xfd"])
 
         with (
-            patch("simbox.engine._build_url_opener", return_value=BadUtf8Opener()),
+            patch("simbox.engine.prebuilt._build_url_opener", return_value=BadUtf8Opener()),
             pytest.raises(EngineInstallError),
         ):
             _fetch_releases()
@@ -581,14 +584,14 @@ class TestSafeExtractTarGz:
         archive_many = tmp_path / "many.tar.gz"
         entries = [(tarfile.TarInfo(f"f{i}.txt"), b"x") for i in range(5)]
         _build_tar_gz(archive_many, entries)
-        monkeypatch.setattr("simbox.engine.MAX_ARCHIVE_MEMBERS", 3)
+        monkeypatch.setattr("simbox.core.archive.MAX_ARCHIVE_MEMBERS", 3)
         with pytest.raises(UnsafeArchiveError, match="exceeding limit"):
             safe_extract_tar_gz(archive_many, tmp_path / "d1")
 
         archive_big = tmp_path / "big.tar.gz"
         _build_tar_gz(archive_big, [(tarfile.TarInfo("big.bin"), b"x" * 200)])
-        monkeypatch.setattr("simbox.engine.MAX_ARCHIVE_MEMBERS", 100)
-        monkeypatch.setattr("simbox.engine.MAX_ARCHIVE_UNCOMPRESSED_BYTES", 100)
+        monkeypatch.setattr("simbox.core.archive.MAX_ARCHIVE_MEMBERS", 100)
+        monkeypatch.setattr("simbox.core.archive.MAX_ARCHIVE_UNCOMPRESSED_BYTES", 100)
         with pytest.raises(UnsafeArchiveError, match="uncompressed size"):
             safe_extract_tar_gz(archive_big, tmp_path / "d2")
 
@@ -720,7 +723,7 @@ class TestLddParsingAndChecks:
         _atomic_update_symlink(paths.engine_current_link, Path("releases") / "1.0.0")
 
         monkeypatch.setattr(
-            "simbox.engine.shutil.which",
+            "shutil.which",
             lambda name: "/usr/bin/ldd" if name == "ldd" else None,
         )
         fake_proc = subprocess.CompletedProcess(
@@ -729,7 +732,7 @@ class TestLddParsingAndChecks:
             stdout="\tlibslirp.so.0 => not found\n",
             stderr="",
         )
-        with patch("simbox.engine.subprocess.run", return_value=fake_proc) as mock_run:
+        with patch("subprocess.run", return_value=fake_proc) as mock_run:
             results = check_engine_libs(paths)
 
         ctl_res = next(r for r in results if r.binary_name == "reims-ctl")
@@ -838,9 +841,9 @@ class TestEngineInstallLifecycle:
             return dest
 
         with (
-            patch("simbox.engine._ensure_free_disk_space"),
-            patch("simbox.engine._fetch_releases", return_value=releases),
-            patch("simbox.engine._download_to_file", side_effect=fake_download),
+            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("simbox.engine.prebuilt._fetch_releases", return_value=releases),
+            patch("simbox.engine.prebuilt._download_to_file", side_effect=fake_download),
         ):
             status_v1 = install_prebuilt_engine(paths, tag="v1.0.0")
             assert status_v1.installed is True
@@ -866,7 +869,7 @@ class TestEngineInstallLifecycle:
             current_v2_blob["sha"] = sha_v2_new
             with (
                 patch(
-                    "simbox.engine._atomic_update_symlink",
+                    "simbox.engine.prebuilt._atomic_update_symlink",
                     side_effect=EngineInstallError("symlink failed"),
                 ),
                 pytest.raises(EngineInstallError, match="symlink failed"),
@@ -918,9 +921,9 @@ class TestEngineInstallLifecycle:
             return dest
 
         with (
-            patch("simbox.engine._ensure_free_disk_space"),
-            patch("simbox.engine._fetch_releases", return_value=releases),
-            patch("simbox.engine._download_to_file", side_effect=fake_download),
+            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("simbox.engine.prebuilt._fetch_releases", return_value=releases),
+            patch("simbox.engine.prebuilt._download_to_file", side_effect=fake_download),
             pytest.raises(ChecksumMismatchError),
         ):
             install_prebuilt_engine(paths)
@@ -932,7 +935,7 @@ class TestEngineInstallLifecycle:
         paths = SimboxPaths(home=tmp_path)
         low_disk = type("Usage", (), {"free": 1024**3})()
         with (
-            patch("simbox.engine.shutil.disk_usage", return_value=low_disk),
+            patch("shutil.disk_usage", return_value=low_disk),
             pytest.raises(DiskSpaceError),
         ):
             install_prebuilt_engine(paths)
@@ -960,9 +963,9 @@ class TestEngineInstallLifecycle:
     def test_install_from_source_requires_bash_and_git(self, tmp_path: Path) -> None:
         paths = SimboxPaths(home=tmp_path / "simbox")
         with (
-            patch("simbox.engine._ensure_free_disk_space"),
+            patch("simbox.core.fs.ensure_free_disk_space"),
             patch(
-                "simbox.engine.shutil.which",
+                "shutil.which",
                 side_effect=lambda name: "/usr/bin/git" if name == "git" else None,
             ),
             pytest.raises(EngineInstallError, match="bash is required"),
@@ -1000,14 +1003,14 @@ class TestEngineInstallLifecycle:
             return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
         with (
-            patch("simbox.engine.platform.system", return_value="Linux"),
-            patch("simbox.engine.platform.machine", return_value="x86_64"),
-            patch("simbox.engine._ensure_free_disk_space"),
+            patch("platform.system", return_value="Linux"),
+            patch("platform.machine", return_value="x86_64"),
+            patch("simbox.core.fs.ensure_free_disk_space"),
             patch(
-                "simbox.engine.shutil.which",
+                "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
             ),
-            patch("simbox.engine._run_checked", side_effect=fake_run),
+            patch("simbox.engine.source_build._run_checked", side_effect=fake_run),
         ):
             status = install_engine_from_source(paths, ref="master")
 
@@ -1050,14 +1053,14 @@ class TestEngineInstallLifecycle:
             return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
         with (
-            patch("simbox.engine.platform.system", return_value="Linux"),
-            patch("simbox.engine.platform.machine", return_value="x86_64"),
-            patch("simbox.engine._ensure_free_disk_space"),
+            patch("platform.system", return_value="Linux"),
+            patch("platform.machine", return_value="x86_64"),
+            patch("simbox.core.fs.ensure_free_disk_space"),
             patch(
-                "simbox.engine.shutil.which",
+                "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
             ),
-            patch("simbox.engine._run_checked", side_effect=fake_run),
+            patch("simbox.engine.source_build._run_checked", side_effect=fake_run),
         ):
             install_engine_from_source(paths, ref=sha)
 
@@ -1071,14 +1074,14 @@ class TestEngineInstallLifecycle:
         # Second call updates existing checkout with `-- <ref>`
         recorded.clear()
         with (
-            patch("simbox.engine.platform.system", return_value="Linux"),
-            patch("simbox.engine.platform.machine", return_value="x86_64"),
-            patch("simbox.engine._ensure_free_disk_space"),
+            patch("platform.system", return_value="Linux"),
+            patch("platform.machine", return_value="x86_64"),
+            patch("simbox.core.fs.ensure_free_disk_space"),
             patch(
-                "simbox.engine.shutil.which",
+                "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
             ),
-            patch("simbox.engine._run_checked", side_effect=fake_run),
+            patch("simbox.engine.source_build._run_checked", side_effect=fake_run),
         ):
             install_engine_from_source(paths, ref="v0.5.0")
 
@@ -1089,21 +1092,21 @@ class TestEngineInstallLifecycle:
         assert Path(recorded[2][0]).name == "bash"
 
     def test_http_exception_translated_in_fetch_and_download(self, tmp_path: Path) -> None:
-        from simbox.engine import _download_to_file, _fetch_releases
+        from simbox.engine.prebuilt import _download_to_file, _fetch_releases
 
         class BadOpener:
             def open(self, req: object, timeout: float = 0.0) -> object:
                 raise http.client.BadStatusLine("HTTP/1.1 garbage")
 
         with (
-            patch("simbox.engine._build_url_opener", return_value=BadOpener()),
+            patch("simbox.engine.prebuilt._build_url_opener", return_value=BadOpener()),
             pytest.raises(EngineInstallError, match="Failed to fetch"),
         ):
             _fetch_releases()
 
         dest = tmp_path / "partial.tar.gz"
         with (
-            patch("simbox.engine._build_url_opener", return_value=BadOpener()),
+            patch("simbox.engine.prebuilt._build_url_opener", return_value=BadOpener()),
             pytest.raises(EngineInstallError, match="Failed to download"),
         ):
             _download_to_file(
@@ -1117,7 +1120,7 @@ class TestEngineInstallLifecycle:
     ) -> None:
         paths = SimboxPaths(home=tmp_path / "ro")
         with (
-            patch("simbox.engine._ensure_free_disk_space"),
+            patch("simbox.core.fs.ensure_free_disk_space"),
             patch.object(SimboxPaths, "ensure_dirs", side_effect=PermissionError("denied")),
             pytest.raises(EngineInstallError, match="Failed to prepare simbox directories") as ei,
         ):
@@ -1125,7 +1128,7 @@ class TestEngineInstallLifecycle:
         assert ei.value.hint is not None
 
         with (
-            patch("simbox.engine._ensure_free_disk_space"),
+            patch("simbox.core.fs.ensure_free_disk_space"),
             patch.object(SimboxPaths, "ensure_dirs", side_effect=PermissionError("denied")),
             pytest.raises(EngineInstallError, match="Failed to prepare simbox directories") as ei2,
         ):
@@ -1175,9 +1178,9 @@ class TestEngineInstallLifecycle:
             return dest
 
         with (
-            patch("simbox.engine._ensure_free_disk_space"),
-            patch("simbox.engine._fetch_releases", return_value=releases),
-            patch("simbox.engine._download_to_file", side_effect=fake_download),
+            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("simbox.engine.prebuilt._fetch_releases", return_value=releases),
+            patch("simbox.engine.prebuilt._download_to_file", side_effect=fake_download),
         ):
             install_prebuilt_engine(paths, tag="v1.0.0")
 
@@ -1192,12 +1195,12 @@ class TestEngineInstallLifecycle:
                 real_rename(src, dst)
 
             with (
-                patch("simbox.engine._try_atomic_dir_exchange", return_value=False),
+                patch("simbox.engine.prebuilt._try_atomic_dir_exchange", return_value=False),
                 patch(
-                    "simbox.engine._atomic_update_symlink",
+                    "simbox.engine.prebuilt._atomic_update_symlink",
                     side_effect=EngineInstallError("symlink failed"),
                 ),
-                patch("simbox.engine.os.rename", side_effect=failing_restore_rename),
+                patch("os.rename", side_effect=failing_restore_rename),
                 pytest.raises(EngineInstallError, match="remains preserved at") as exc_info,
             ):
                 install_prebuilt_engine(paths, tag="v1.0.0", force=True)
@@ -1249,7 +1252,7 @@ class TestSpiceOpensslCompatibility:
         fake_multiarch.parent.mkdir(parents=True)
         fake_multiarch.write_bytes(b"ELF")
         monkeypatch.setattr(
-            "simbox.engine.shutil.which",
+            "shutil.which",
             lambda name: f"/usr/bin/{name}" if name in ("ldd", "ldconfig") else None,
         )
 
@@ -1272,17 +1275,17 @@ class TestSpiceOpensslCompatibility:
             )
 
         with (
-            patch("simbox.engine.platform.machine", return_value="x86_64"),
-            patch("simbox.engine.subprocess.run", side_effect=fake_subproc),
+            patch("platform.machine", return_value="x86_64"),
+            patch("subprocess.run", side_effect=fake_subproc),
         ):
             assert should_disable_spice_for_source_build() is True
 
         # Fallback static candidate path + non-zero ldd return code -> False
         fake_lib = tmp_path / "libspice-server.so.1"
         fake_lib.write_bytes(b"ELF")
-        monkeypatch.setattr("simbox.engine._SPICE_LIB_CANDIDATES", (fake_lib,))
+        monkeypatch.setattr("simbox.engine.libs._SPICE_LIB_CANDIDATES", (fake_lib,))
         monkeypatch.setattr(
-            "simbox.engine.shutil.which",
+            "shutil.which",
             lambda name: "/usr/bin/ldd" if name == "ldd" else None,
         )
         fail_proc = subprocess.CompletedProcess(
@@ -1291,7 +1294,7 @@ class TestSpiceOpensslCompatibility:
             stdout="\tlibssl.so.4 => not found\n",
             stderr="error",
         )
-        with patch("simbox.engine.subprocess.run", return_value=fail_proc):
+        with patch("subprocess.run", return_value=fail_proc):
             assert should_disable_spice_for_source_build() is False
 
     def test_patch_install_ctl_disable_spice_multiline_boundaries_comments_and_drift(self) -> None:
@@ -1383,15 +1386,18 @@ esac
             return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
         with (
-            patch("simbox.engine.platform.system", return_value="Linux"),
-            patch("simbox.engine.platform.machine", return_value="x86_64"),
-            patch("simbox.engine._ensure_free_disk_space"),
+            patch("platform.system", return_value="Linux"),
+            patch("platform.machine", return_value="x86_64"),
+            patch("simbox.core.fs.ensure_free_disk_space"),
             patch(
-                "simbox.engine.shutil.which",
+                "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
             ),
-            patch("simbox.engine._run_checked", side_effect=fake_run),
-            patch("simbox.engine.should_disable_spice_for_source_build", return_value=True),
+            patch("simbox.engine.source_build._run_checked", side_effect=fake_run),
+            patch(
+                "simbox.engine.source_build.should_disable_spice_for_source_build",
+                return_value=True,
+            ),
         ):
             install_engine_from_source(paths, ref="master")
 
@@ -1422,15 +1428,18 @@ esac
             return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
         with (
-            patch("simbox.engine.platform.system", return_value="Linux"),
-            patch("simbox.engine.platform.machine", return_value="x86_64"),
-            patch("simbox.engine._ensure_free_disk_space"),
+            patch("platform.system", return_value="Linux"),
+            patch("platform.machine", return_value="x86_64"),
+            patch("simbox.core.fs.ensure_free_disk_space"),
             patch(
-                "simbox.engine.shutil.which",
+                "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
             ),
-            patch("simbox.engine._run_checked", side_effect=fake_run_fail),
-            patch("simbox.engine.should_disable_spice_for_source_build", return_value=True),
+            patch("simbox.engine.source_build._run_checked", side_effect=fake_run_fail),
+            patch(
+                "simbox.engine.source_build.should_disable_spice_for_source_build",
+                return_value=True,
+            ),
             pytest.raises(SubprocessError, match="build failed"),
         ):
             install_engine_from_source(paths, ref="master")
@@ -1444,13 +1453,13 @@ class TestWave3SourceBuildOptimizations:
     ) -> None:
         meminfo = tmp_path / "meminfo"
         meminfo.write_text("MemTotal:       16777216 kB\nMemFree: 1000 kB\n", encoding="utf-8")
-        monkeypatch.setattr("simbox.engine._PROC_MEMINFO", meminfo)
+        monkeypatch.setattr("simbox.engine.patches._PROC_MEMINFO", meminfo)
         assert _detect_host_ram_bytes() == 16 * 1024**3
 
         meminfo.write_text("MemFree: 1000 kB\n", encoding="utf-8")
         assert _detect_host_ram_bytes() is None
 
-        monkeypatch.setattr("simbox.engine._PROC_MEMINFO", tmp_path / "missing")
+        monkeypatch.setattr("simbox.engine.patches._PROC_MEMINFO", tmp_path / "missing")
         assert _detect_host_ram_bytes() is None
 
         # _pkg_config_exists validates package name and runs pkg-config with -- and timeout=10
@@ -1458,7 +1467,7 @@ class TestWave3SourceBuildOptimizations:
         assert _pkg_config_exists("bad pkg") is False
 
         monkeypatch.setattr(
-            "simbox.engine.shutil.which",
+            "shutil.which",
             lambda name: "/usr/bin/pkg-config" if name == "pkg-config" else None,
         )
 
@@ -1469,11 +1478,11 @@ class TestWave3SourceBuildOptimizations:
             assert isinstance(env, dict) and env.get("LC_ALL") == "C"
             return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
-        with patch("simbox.engine.subprocess.run", side_effect=fake_pkg_ok):
+        with patch("subprocess.run", side_effect=fake_pkg_ok):
             assert _pkg_config_exists("liburing") is True
 
         with patch(
-            "simbox.engine.subprocess.run",
+            "subprocess.run",
             side_effect=subprocess.TimeoutExpired(cmd=["pkg-config"], timeout=10),
         ):
             assert _pkg_config_exists("liburing") is False
@@ -1596,7 +1605,7 @@ esac
         # 1. 16 GiB RAM + liburing + native_cpu=True patches both files and restores both
         meminfo = tmp_path / "meminfo"
         meminfo.write_text("MemTotal:       16777216 kB\n", encoding="utf-8")
-        monkeypatch.setattr("simbox.engine._PROC_MEMINFO", meminfo)
+        monkeypatch.setattr("simbox.engine.patches._PROC_MEMINFO", meminfo)
         monkeypatch.delenv("RUSTFLAGS", raising=False)
         monkeypatch.delenv("CARGO_ENCODED_RUSTFLAGS", raising=False)
 
@@ -1637,15 +1646,15 @@ esac
             return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
         with (
-            patch("simbox.engine.platform.system", return_value="Linux"),
-            patch("simbox.engine.platform.machine", return_value="x86_64"),
-            patch("simbox.engine._ensure_free_disk_space"),
+            patch("platform.system", return_value="Linux"),
+            patch("platform.machine", return_value="x86_64"),
+            patch("simbox.core.fs.ensure_free_disk_space"),
             patch(
-                "simbox.engine.shutil.which",
+                "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
             ),
-            patch("simbox.engine._pkg_config_exists", return_value=True),
-            patch("simbox.engine._run_checked", side_effect=fake_run),
+            patch("simbox.engine.source_build._pkg_config_exists", return_value=True),
+            patch("simbox.engine.source_build._run_checked", side_effect=fake_run),
         ):
             status = install_engine_from_source(
                 paths, ref="master", optimize_tcg=True, native_cpu=True
@@ -1687,15 +1696,15 @@ esac
         meminfo.write_text("MemTotal:        8388608 kB\n", encoding="utf-8")
         observed_host_rs.clear()
         with (
-            patch("simbox.engine.platform.system", return_value="Linux"),
-            patch("simbox.engine.platform.machine", return_value="x86_64"),
-            patch("simbox.engine._ensure_free_disk_space"),
+            patch("platform.system", return_value="Linux"),
+            patch("platform.machine", return_value="x86_64"),
+            patch("simbox.core.fs.ensure_free_disk_space"),
             patch(
-                "simbox.engine.shutil.which",
+                "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
             ),
-            patch("simbox.engine._pkg_config_exists", return_value=False),
-            patch("simbox.engine._run_checked", side_effect=fake_run),
+            patch("simbox.engine.source_build._pkg_config_exists", return_value=False),
+            patch("simbox.engine.source_build._run_checked", side_effect=fake_run),
         ):
             status_8g = install_engine_from_source(paths, ref="master", optimize_tcg=True)
         assert "tb-size=2048" not in observed_host_rs[0]
@@ -1730,16 +1739,16 @@ esac
             return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
         with (
-            patch("simbox.engine.platform.system", return_value="Linux"),
-            patch("simbox.engine.platform.machine", return_value="x86_64"),
-            patch("simbox.engine._ensure_free_disk_space"),
+            patch("platform.system", return_value="Linux"),
+            patch("platform.machine", return_value="x86_64"),
+            patch("simbox.core.fs.ensure_free_disk_space"),
             patch(
-                "simbox.engine.shutil.which",
+                "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
             ),
-            patch("simbox.engine._pkg_config_exists", return_value=False),
-            patch("simbox.engine.atomic_write_text", side_effect=flaky_atomic_write),
-            patch("simbox.engine._run_checked", side_effect=failing_build),
+            patch("simbox.engine.source_build._pkg_config_exists", return_value=False),
+            patch("simbox.engine.source_build.atomic_write_text", side_effect=flaky_atomic_write),
+            patch("simbox.engine.source_build._run_checked", side_effect=failing_build),
             pytest.raises(SubprocessError, match="compile failed"),
         ):
             install_engine_from_source(paths, ref="master", optimize_tcg=True)
@@ -1827,16 +1836,16 @@ esac
             return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
         with (
-            patch("simbox.engine.platform.system", return_value="Linux"),
-            patch("simbox.engine.platform.machine", return_value="x86_64"),
-            patch("simbox.engine._ensure_free_disk_space"),
+            patch("platform.system", return_value="Linux"),
+            patch("platform.machine", return_value="x86_64"),
+            patch("simbox.core.fs.ensure_free_disk_space"),
             patch(
-                "simbox.engine.shutil.which",
+                "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
             ),
-            patch("simbox.engine._pkg_config_exists", return_value=False),
-            patch("simbox.engine._detect_host_ram_bytes", return_value=None),
-            patch("simbox.engine._run_checked", side_effect=fake_run),
+            patch("simbox.engine.source_build._pkg_config_exists", return_value=False),
+            patch("simbox.engine.source_build._detect_host_ram_bytes", return_value=None),
+            patch("simbox.engine.source_build._run_checked", side_effect=fake_run),
         ):
             install_engine_from_source(paths, ref="master", optimize_tcg=False, native_cpu=True)
 
@@ -1940,16 +1949,16 @@ esac
 
         with (
             caplog.at_level("WARNING", logger="simbox.engine"),
-            patch("simbox.engine.platform.system", return_value="Linux"),
-            patch("simbox.engine.platform.machine", return_value="x86_64"),
-            patch("simbox.engine._ensure_free_disk_space"),
+            patch("platform.system", return_value="Linux"),
+            patch("platform.machine", return_value="x86_64"),
+            patch("simbox.core.fs.ensure_free_disk_space"),
             patch(
-                "simbox.engine.shutil.which",
+                "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
             ),
-            patch("simbox.engine._pkg_config_exists", return_value=False),
-            patch("simbox.engine._detect_host_ram_bytes", return_value=None),
-            patch("simbox.engine._run_checked", side_effect=fake_run_noblock),
+            patch("simbox.engine.source_build._pkg_config_exists", return_value=False),
+            patch("simbox.engine.source_build._detect_host_ram_bytes", return_value=None),
+            patch("simbox.engine.source_build._run_checked", side_effect=fake_run_noblock),
         ):
             st = install_engine_from_source(
                 paths, ref="master", optimize_tcg=False, native_cpu=True
@@ -2006,7 +2015,7 @@ esac
 
         meminfo = tmp_path / "meminfo_16g"
         meminfo.write_text("MemTotal:       16777216 kB\n", encoding="utf-8")
-        monkeypatch.setattr("simbox.engine._PROC_MEMINFO", meminfo)
+        monkeypatch.setattr("simbox.engine.patches._PROC_MEMINFO", meminfo)
 
         # 1. KeyboardInterrupt inside atomic_write_text after patching host.rs restores BOTH
         #    files with their exact original modes (0o750 and 0o640)
@@ -2032,16 +2041,19 @@ esac
             return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
         with (
-            patch("simbox.engine.platform.system", return_value="Linux"),
-            patch("simbox.engine.platform.machine", return_value="x86_64"),
-            patch("simbox.engine._ensure_free_disk_space"),
+            patch("platform.system", return_value="Linux"),
+            patch("platform.machine", return_value="x86_64"),
+            patch("simbox.core.fs.ensure_free_disk_space"),
             patch(
-                "simbox.engine.shutil.which",
+                "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
             ),
-            patch("simbox.engine._pkg_config_exists", return_value=False),
-            patch("simbox.engine.atomic_write_text", side_effect=interrupt_after_host_write),
-            patch("simbox.engine._run_checked", side_effect=noop_git),
+            patch("simbox.engine.source_build._pkg_config_exists", return_value=False),
+            patch(
+                "simbox.engine.source_build.atomic_write_text",
+                side_effect=interrupt_after_host_write,
+            ),
+            patch("simbox.engine.source_build._run_checked", side_effect=noop_git),
             pytest.raises(KeyboardInterrupt),
         ):
             install_engine_from_source(paths, ref="master", optimize_tcg=True)
@@ -2057,12 +2069,12 @@ esac
         script_path.unlink()
         script_path.symlink_to(outside_script)
         with (
-            patch("simbox.engine._ensure_free_disk_space"),
+            patch("simbox.core.fs.ensure_free_disk_space"),
             patch(
-                "simbox.engine.shutil.which",
+                "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
             ),
-            patch("simbox.engine._run_checked", side_effect=noop_git),
+            patch("simbox.engine.source_build._run_checked", side_effect=noop_git),
             pytest.raises(EngineInstallError, match="symlinked source file"),
         ):
             install_engine_from_source(paths, ref="master", optimize_tcg=True)
@@ -2075,12 +2087,12 @@ esac
         (src_dir / "scripts").rmdir()
         (src_dir / "scripts").symlink_to(outside_scripts_dir)
         with (
-            patch("simbox.engine._ensure_free_disk_space"),
+            patch("simbox.core.fs.ensure_free_disk_space"),
             patch(
-                "simbox.engine.shutil.which",
+                "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
             ),
-            patch("simbox.engine._run_checked", side_effect=noop_git),
+            patch("simbox.engine.source_build._run_checked", side_effect=noop_git),
             pytest.raises(EngineInstallError, match="symlinked directory"),
         ):
             install_engine_from_source(paths, ref="master", optimize_tcg=True)
@@ -2097,15 +2109,15 @@ esac
         (src_dir / "crates" / "reims-ctl" / "src").rmdir()
         (src_dir / "crates" / "reims-ctl" / "src").symlink_to(outside_src)
         with (
-            patch("simbox.engine.platform.system", return_value="Linux"),
-            patch("simbox.engine.platform.machine", return_value="x86_64"),
-            patch("simbox.engine._ensure_free_disk_space"),
+            patch("platform.system", return_value="Linux"),
+            patch("platform.machine", return_value="x86_64"),
+            patch("simbox.core.fs.ensure_free_disk_space"),
             patch(
-                "simbox.engine.shutil.which",
+                "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
             ),
-            patch("simbox.engine._pkg_config_exists", return_value=False),
-            patch("simbox.engine._run_checked", side_effect=noop_git),
+            patch("simbox.engine.source_build._pkg_config_exists", return_value=False),
+            patch("simbox.engine.source_build._run_checked", side_effect=noop_git),
             pytest.raises(EngineInstallError, match="symlinked directory"),
         ):
             install_engine_from_source(paths, ref="master", optimize_tcg=True)
@@ -2133,7 +2145,7 @@ esac
         #    PYTHONINTMAXSTRDIGITS=0 (enforced by explicit _MAX_MEMINFO_KB_DIGITS bound).
         meminfo = tmp_path / "huge_meminfo"
         meminfo.write_text(f"MemTotal: {'9' * 5000} kB\n", encoding="utf-8")
-        monkeypatch.setattr("simbox.engine._PROC_MEMINFO", meminfo)
+        monkeypatch.setattr("simbox.engine.patches._PROC_MEMINFO", meminfo)
         assert _detect_host_ram_bytes() is None
 
         meminfo.write_text(f"MemTotal: {'9' * 21} kB\n", encoding="utf-8")
@@ -2187,14 +2199,14 @@ esac
         )
         monkeypatch.delenv("RUSTFLAGS", raising=False)
         with (
-            patch("simbox.engine.platform.system", return_value="Linux"),
-            patch("simbox.engine.platform.machine", return_value="x86_64"),
-            patch("simbox.engine._ensure_free_disk_space"),
+            patch("platform.system", return_value="Linux"),
+            patch("platform.machine", return_value="x86_64"),
+            patch("simbox.core.fs.ensure_free_disk_space"),
             patch(
-                "simbox.engine.shutil.which",
+                "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
             ),
-            patch("simbox.engine._run_checked", side_effect=noop_run),
+            patch("simbox.engine.source_build._run_checked", side_effect=noop_run),
         ):
             st_auto = install_engine_from_source(paths, ref="master", optimize_tcg=False)
         assert st_auto.io_uring_enabled is None
@@ -2213,14 +2225,14 @@ esac
             encoding="utf-8",
         )
         with (
-            patch("simbox.engine.platform.system", return_value="Linux"),
-            patch("simbox.engine.platform.machine", return_value="x86_64"),
-            patch("simbox.engine._ensure_free_disk_space"),
+            patch("platform.system", return_value="Linux"),
+            patch("platform.machine", return_value="x86_64"),
+            patch("simbox.core.fs.ensure_free_disk_space"),
             patch(
-                "simbox.engine.shutil.which",
+                "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
             ),
-            patch("simbox.engine._run_checked", side_effect=noop_run),
+            patch("simbox.engine.source_build._run_checked", side_effect=noop_run),
         ):
             st_disabled = install_engine_from_source(paths, ref="master", optimize_tcg=False)
         assert st_disabled.io_uring_enabled is False
@@ -2232,14 +2244,14 @@ esac
         #    and CLI never falsely claims "Native CPU: yes".
         monkeypatch.setenv("RUSTFLAGS", "-C target-cpu=znver3")
         with (
-            patch("simbox.engine.platform.system", return_value="Linux"),
-            patch("simbox.engine.platform.machine", return_value="x86_64"),
-            patch("simbox.engine._ensure_free_disk_space"),
+            patch("platform.system", return_value="Linux"),
+            patch("platform.machine", return_value="x86_64"),
+            patch("simbox.core.fs.ensure_free_disk_space"),
             patch(
-                "simbox.engine.shutil.which",
+                "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
             ),
-            patch("simbox.engine._run_checked", side_effect=noop_run),
+            patch("simbox.engine.source_build._run_checked", side_effect=noop_run),
         ):
             st_custom_rust = install_engine_from_source(
                 paths, ref="master", optimize_tcg=False, native_cpu=True
@@ -2256,14 +2268,14 @@ esac
         monkeypatch.delenv("RUSTFLAGS", raising=False)
         monkeypatch.setenv("CARGO_ENCODED_RUSTFLAGS", "-C\x1ftarget-cpu=znver3")
         with (
-            patch("simbox.engine.platform.system", return_value="Linux"),
-            patch("simbox.engine.platform.machine", return_value="x86_64"),
-            patch("simbox.engine._ensure_free_disk_space"),
+            patch("platform.system", return_value="Linux"),
+            patch("platform.machine", return_value="x86_64"),
+            patch("simbox.core.fs.ensure_free_disk_space"),
             patch(
-                "simbox.engine.shutil.which",
+                "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
             ),
-            patch("simbox.engine._run_checked", side_effect=noop_run),
+            patch("simbox.engine.source_build._run_checked", side_effect=noop_run),
         ):
             st_custom_enc = install_engine_from_source(
                 paths, ref="master", optimize_tcg=False, native_cpu=True
@@ -2283,12 +2295,12 @@ esac
         # Holding the lock makes a concurrent source install fail fast without touching git
         with (
             _source_install_lock(paths),
-            patch("simbox.engine._ensure_free_disk_space"),
+            patch("simbox.core.fs.ensure_free_disk_space"),
             patch(
-                "simbox.engine.shutil.which",
+                "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
             ),
-            patch("simbox.engine._run_checked") as mock_run,
+            patch("simbox.engine.source_build._run_checked") as mock_run,
             pytest.raises(EngineInstallError, match="already in progress"),
         ):
             install_engine_from_source(paths, ref="master")
@@ -2304,9 +2316,9 @@ esac
         lock_file.unlink()
         lock_file.symlink_to(outside_lock)
         with (
-            patch("simbox.engine._ensure_free_disk_space"),
+            patch("simbox.core.fs.ensure_free_disk_space"),
             patch(
-                "simbox.engine.shutil.which",
+                "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
             ),
             pytest.raises(EngineInstallError, match="Failed to acquire engine source install lock"),
@@ -2321,7 +2333,7 @@ esac
         outside_dir.mkdir()
         sym_paths.engine_dir.symlink_to(outside_dir)
         with (
-            patch("simbox.engine._ensure_free_disk_space"),
+            patch("simbox.core.fs.ensure_free_disk_space"),
             pytest.raises(EngineInstallError, match="symlinked engine directory"),
         ):
             install_engine_from_source(sym_paths, ref="master")
@@ -2356,7 +2368,7 @@ esac
 
         meminfo = tmp_path / "meminfo_16g_restore"
         meminfo.write_text("MemTotal:       16777216 kB\n", encoding="utf-8")
-        monkeypatch.setattr("simbox.engine._PROC_MEMINFO", meminfo)
+        monkeypatch.setattr("simbox.engine.patches._PROC_MEMINFO", meminfo)
 
         # 1. Successful build where restoring host.rs raises OSError:
         #    install-ctl.sh is still restored AND returned EngineStatus surfaces a warning naming
@@ -2384,16 +2396,16 @@ esac
             return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
         with (
-            patch("simbox.engine.platform.system", return_value="Linux"),
-            patch("simbox.engine.platform.machine", return_value="x86_64"),
-            patch("simbox.engine._ensure_free_disk_space"),
+            patch("platform.system", return_value="Linux"),
+            patch("platform.machine", return_value="x86_64"),
+            patch("simbox.core.fs.ensure_free_disk_space"),
             patch(
-                "simbox.engine.shutil.which",
+                "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
             ),
-            patch("simbox.engine._pkg_config_exists", return_value=False),
-            patch("simbox.engine.atomic_write_text", side_effect=fail_host_restore),
-            patch("simbox.engine._run_checked", side_effect=ok_run),
+            patch("simbox.engine.source_build._pkg_config_exists", return_value=False),
+            patch("simbox.engine.source_build.atomic_write_text", side_effect=fail_host_restore),
+            patch("simbox.engine.source_build._run_checked", side_effect=ok_run),
         ):
             st = install_engine_from_source(paths, ref="master", optimize_tcg=True)
 
@@ -2421,16 +2433,16 @@ esac
             return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
         with (
-            patch("simbox.engine.platform.system", return_value="Linux"),
-            patch("simbox.engine.platform.machine", return_value="x86_64"),
-            patch("simbox.engine._ensure_free_disk_space"),
+            patch("platform.system", return_value="Linux"),
+            patch("platform.machine", return_value="x86_64"),
+            patch("simbox.core.fs.ensure_free_disk_space"),
             patch(
-                "simbox.engine.shutil.which",
+                "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
             ),
-            patch("simbox.engine._pkg_config_exists", return_value=False),
-            patch("simbox.engine.atomic_write_text", side_effect=fail_host_restore),
-            patch("simbox.engine._run_checked", side_effect=fail_build),
+            patch("simbox.engine.source_build._pkg_config_exists", return_value=False),
+            patch("simbox.engine.source_build.atomic_write_text", side_effect=fail_host_restore),
+            patch("simbox.engine.source_build._run_checked", side_effect=fail_build),
             pytest.raises(EngineInstallError, match="primary build failure"),
         ):
             install_engine_from_source(paths, ref="master", optimize_tcg=True)
@@ -2450,16 +2462,16 @@ esac
             real_atomic_write(path, content, mode=mode)
 
         with (
-            patch("simbox.engine.platform.system", return_value="Linux"),
-            patch("simbox.engine.platform.machine", return_value="x86_64"),
-            patch("simbox.engine._ensure_free_disk_space"),
+            patch("platform.system", return_value="Linux"),
+            patch("platform.machine", return_value="x86_64"),
+            patch("simbox.core.fs.ensure_free_disk_space"),
             patch(
-                "simbox.engine.shutil.which",
+                "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
             ),
-            patch("simbox.engine._pkg_config_exists", return_value=False),
-            patch("simbox.engine.atomic_write_text", side_effect=fail_script_restore),
-            patch("simbox.engine._run_checked", side_effect=ok_run),
+            patch("simbox.engine.source_build._pkg_config_exists", return_value=False),
+            patch("simbox.engine.source_build.atomic_write_text", side_effect=fail_script_restore),
+            patch("simbox.engine.source_build._run_checked", side_effect=ok_run),
         ):
             st_script_warn = install_engine_from_source(paths, ref="master", optimize_tcg=True)
 
@@ -2481,16 +2493,16 @@ esac
             real_atomic_write(path, content, mode=mode)
 
         with (
-            patch("simbox.engine.platform.system", return_value="Linux"),
-            patch("simbox.engine.platform.machine", return_value="x86_64"),
-            patch("simbox.engine._ensure_free_disk_space"),
+            patch("platform.system", return_value="Linux"),
+            patch("platform.machine", return_value="x86_64"),
+            patch("simbox.core.fs.ensure_free_disk_space"),
             patch(
-                "simbox.engine.shutil.which",
+                "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
             ),
-            patch("simbox.engine._pkg_config_exists", return_value=False),
-            patch("simbox.engine.atomic_write_text", side_effect=fail_both_restores),
-            patch("simbox.engine._run_checked", side_effect=ok_run),
+            patch("simbox.engine.source_build._pkg_config_exists", return_value=False),
+            patch("simbox.engine.source_build.atomic_write_text", side_effect=fail_both_restores),
+            patch("simbox.engine.source_build._run_checked", side_effect=ok_run),
         ):
             st_dual = install_engine_from_source(paths, ref="master", optimize_tcg=True)
 
@@ -2697,12 +2709,12 @@ esac
         outside_src.mkdir()
         src_sym_paths.engine_source_dir.parent.symlink_to(outside_src)
         with (
-            patch("simbox.engine._ensure_free_disk_space"),
+            patch("simbox.core.fs.ensure_free_disk_space"),
             patch(
-                "simbox.engine.shutil.which",
+                "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
             ),
-            patch("simbox.engine._run_checked") as mock_git_parent,
+            patch("simbox.engine.source_build._run_checked") as mock_git_parent,
             pytest.raises(EngineInstallError, match="symlinked source parent directory"),
         ):
             install_engine_from_source(src_sym_paths, ref="master")
@@ -2712,12 +2724,12 @@ esac
         src_sym_paths.engine_source_dir.parent.mkdir(parents=True, exist_ok=True)
         src_sym_paths.engine_source_dir.symlink_to(outside_src)
         with (
-            patch("simbox.engine._ensure_free_disk_space"),
+            patch("simbox.core.fs.ensure_free_disk_space"),
             patch(
-                "simbox.engine.shutil.which",
+                "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
             ),
-            patch("simbox.engine._run_checked") as mock_git_leaf,
+            patch("simbox.engine.source_build._run_checked") as mock_git_leaf,
             pytest.raises(EngineInstallError, match="symlinked source checkout directory"),
         ):
             install_engine_from_source(src_sym_paths, ref="master")
@@ -2795,7 +2807,7 @@ esac
         assert st_rec.tcg_tb_size_mb is None
 
         manifest_path.write_text('{"source": "source", "tcg_tb_size_mb": 2048}', encoding="utf-8")
-        with patch("simbox.engine.json.loads", side_effect=RecursionError("max recursion depth")):
+        with patch("json.loads", side_effect=RecursionError("max recursion depth")):
             st_rec_mock = get_engine_status(paths)
         assert st_rec_mock.installed is True
         assert st_rec_mock.manifest_path is None
@@ -2896,7 +2908,7 @@ esac
         host_rs_text = '    (Profile::VmappleArm64, "tcg") => "tcg,thread=multi",\n'
         meminfo = tmp_path / "meminfo_16g_r2"
         meminfo.write_text("MemTotal:       16777216 kB\n", encoding="utf-8")
-        monkeypatch.setattr("simbox.engine._PROC_MEMINFO", meminfo)
+        monkeypatch.setattr("simbox.engine.patches._PROC_MEMINFO", meminfo)
 
         def _setup_src(p: SimboxPaths) -> None:
             (p.engine_source_dir / ".git").mkdir(parents=True, exist_ok=True)
@@ -2931,15 +2943,15 @@ esac
             return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
         with (
-            patch("simbox.engine.platform.system", return_value="Linux"),
-            patch("simbox.engine.platform.machine", return_value="x86_64"),
-            patch("simbox.engine._ensure_free_disk_space"),
+            patch("platform.system", return_value="Linux"),
+            patch("platform.machine", return_value="x86_64"),
+            patch("simbox.core.fs.ensure_free_disk_space"),
             patch(
-                "simbox.engine.shutil.which",
+                "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
             ),
-            patch("simbox.engine._pkg_config_exists", return_value=False),
-            patch("simbox.engine._run_checked", side_effect=fake_multi_run),
+            patch("simbox.engine.source_build._pkg_config_exists", return_value=False),
+            patch("simbox.engine.source_build._run_checked", side_effect=fake_multi_run),
         ):
             st_1 = install_engine_from_source(
                 paths_1, ref="master", optimize_tcg=True, native_cpu=False
@@ -2991,15 +3003,15 @@ esac
             return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
         with (
-            patch("simbox.engine.platform.system", return_value="Linux"),
-            patch("simbox.engine.platform.machine", return_value="aarch64"),
-            patch("simbox.engine._ensure_free_disk_space"),
+            patch("platform.system", return_value="Linux"),
+            patch("platform.machine", return_value="aarch64"),
+            patch("simbox.core.fs.ensure_free_disk_space"),
             patch(
-                "simbox.engine.shutil.which",
+                "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
             ),
-            patch("simbox.engine._pkg_config_exists", return_value=True),
-            patch("simbox.engine._run_checked", side_effect=fake_arm_run),
+            patch("simbox.engine.source_build._pkg_config_exists", return_value=True),
+            patch("simbox.engine.source_build._run_checked", side_effect=fake_arm_run),
         ):
             assert _detect_install_ctl_host_key() == "Linux/aarch64"
             st_arm = install_engine_from_source(
@@ -3054,15 +3066,15 @@ esac
         caplog.clear()
         with (
             caplog.at_level("WARNING", logger="simbox.engine"),
-            patch("simbox.engine.platform.system", return_value="Linux"),
-            patch("simbox.engine.platform.machine", return_value="riscv64"),
-            patch("simbox.engine._ensure_free_disk_space"),
+            patch("platform.system", return_value="Linux"),
+            patch("platform.machine", return_value="riscv64"),
+            patch("simbox.core.fs.ensure_free_disk_space"),
             patch(
-                "simbox.engine.shutil.which",
+                "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
             ),
-            patch("simbox.engine._pkg_config_exists", return_value=True),
-            patch("simbox.engine._run_checked", side_effect=fake_rv_run),
+            patch("simbox.engine.source_build._pkg_config_exists", return_value=True),
+            patch("simbox.engine.source_build._run_checked", side_effect=fake_rv_run),
         ):
             assert _detect_install_ctl_host_key() is None
             st_rv = install_engine_from_source(
@@ -3194,16 +3206,16 @@ esac
             return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
         with (
-            patch("simbox.engine.platform.system", return_value="Linux"),
-            patch("simbox.engine.platform.machine", return_value="aarch64"),
-            patch("simbox.engine._ensure_free_disk_space"),
+            patch("platform.system", return_value="Linux"),
+            patch("platform.machine", return_value="aarch64"),
+            patch("simbox.core.fs.ensure_free_disk_space"),
             patch(
-                "simbox.engine.shutil.which",
+                "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
             ),
-            patch("simbox.engine._pkg_config_exists", return_value=False),
-            patch("simbox.engine._detect_host_ram_bytes", return_value=None),
-            patch("simbox.engine._run_checked", side_effect=fake_arm_spice_run),
+            patch("simbox.engine.source_build._pkg_config_exists", return_value=False),
+            patch("simbox.engine.source_build._detect_host_ram_bytes", return_value=None),
+            patch("simbox.engine.source_build._run_checked", side_effect=fake_arm_spice_run),
         ):
             install_engine_from_source(
                 paths_arm, ref="master", disable_spice=True, optimize_tcg=False
@@ -3251,16 +3263,18 @@ esac
             return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
         with (
-            patch("simbox.engine.platform.system", return_value="Darwin"),
-            patch("simbox.engine.platform.machine", return_value="arm64"),
-            patch("simbox.engine._ensure_free_disk_space"),
+            patch("platform.system", return_value="Darwin"),
+            patch("platform.machine", return_value="arm64"),
+            patch("simbox.core.fs.ensure_free_disk_space"),
             patch(
-                "simbox.engine.shutil.which",
+                "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
             ),
-            patch("simbox.engine._pkg_config_exists", return_value=True) as mock_pkg_cfg,
-            patch("simbox.engine._detect_host_ram_bytes", return_value=None),
-            patch("simbox.engine._run_checked", side_effect=fake_darwin_run),
+            patch(
+                "simbox.engine.source_build._pkg_config_exists", return_value=True
+            ) as mock_pkg_cfg,
+            patch("simbox.engine.source_build._detect_host_ram_bytes", return_value=None),
+            patch("simbox.engine.source_build._run_checked", side_effect=fake_darwin_run),
         ):
             st_darwin = install_engine_from_source(
                 paths_darwin, ref="master", disable_spice=False, optimize_tcg=True
@@ -3334,7 +3348,7 @@ esac
         qemu_arm = fake_xdg / "reims-ctl" / "qemu" / "current" / "bin" / "qemu-system-aarch64"
         meminfo = tmp_path / "meminfo_16g_r3"
         meminfo.write_text("MemTotal:       16777216 kB\n", encoding="utf-8")
-        monkeypatch.setattr("simbox.engine._PROC_MEMINFO", meminfo)
+        monkeypatch.setattr("simbox.engine.patches._PROC_MEMINFO", meminfo)
 
         host_rs_text = '    (Profile::VmappleArm64, "tcg") => "tcg,thread=multi",\n'
         paths_root = SimboxPaths(home=tmp_path / "simbox_cargo_root")
@@ -3363,15 +3377,15 @@ esac
             return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
         with (
-            patch("simbox.engine.platform.system", return_value="Linux"),
-            patch("simbox.engine.platform.machine", return_value="x86_64"),
-            patch("simbox.engine._ensure_free_disk_space"),
+            patch("platform.system", return_value="Linux"),
+            patch("platform.machine", return_value="x86_64"),
+            patch("simbox.core.fs.ensure_free_disk_space"),
             patch(
-                "simbox.engine.shutil.which",
+                "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
             ),
-            patch("simbox.engine._pkg_config_exists", return_value=True),
-            patch("simbox.engine._run_checked", side_effect=fake_custom_root_run),
+            patch("simbox.engine.source_build._pkg_config_exists", return_value=True),
+            patch("simbox.engine.source_build._run_checked", side_effect=fake_custom_root_run),
         ):
             st_custom_root = install_engine_from_source(
                 paths_root, ref="master", disable_spice=True, optimize_tcg=True, native_cpu=True
@@ -3406,15 +3420,15 @@ esac
             return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
         with (
-            patch("simbox.engine.platform.system", return_value="Linux"),
-            patch("simbox.engine.platform.machine", return_value="x86_64"),
-            patch("simbox.engine._ensure_free_disk_space"),
+            patch("platform.system", return_value="Linux"),
+            patch("platform.machine", return_value="x86_64"),
+            patch("simbox.core.fs.ensure_free_disk_space"),
             patch(
-                "simbox.engine.shutil.which",
+                "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
             ),
-            patch("simbox.engine._pkg_config_exists", return_value=False),
-            patch("simbox.engine._run_checked", side_effect=fake_missing_custom_run),
+            patch("simbox.engine.source_build._pkg_config_exists", return_value=False),
+            patch("simbox.engine.source_build._run_checked", side_effect=fake_missing_custom_run),
         ):
             st_missing_root = install_engine_from_source(
                 paths_root, ref="master", disable_spice=False, optimize_tcg=True
@@ -3465,16 +3479,18 @@ esac
             return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
         with (
-            patch("simbox.engine.platform.system", return_value="Linux"),
-            patch("simbox.engine.platform.machine", return_value="x86_64"),
-            patch("simbox.engine._ensure_free_disk_space"),
+            patch("platform.system", return_value="Linux"),
+            patch("platform.machine", return_value="x86_64"),
+            patch("simbox.core.fs.ensure_free_disk_space"),
             patch(
-                "simbox.engine.shutil.which",
+                "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
             ),
-            patch("simbox.engine._pkg_config_exists", return_value=True),
-            patch("simbox.engine._run_checked", side_effect=fake_std_run),
-            patch("simbox.engine._hash_regular_file_sha256", side_effect=fail_qemu_hash),
+            patch("simbox.engine.source_build._pkg_config_exists", return_value=True),
+            patch("simbox.engine.source_build._run_checked", side_effect=fake_std_run),
+            patch(
+                "simbox.engine.source_build._hash_regular_file_sha256", side_effect=fail_qemu_hash
+            ),
         ):
             st_qfail = install_engine_from_source(
                 paths_qfail, ref="master", disable_spice=True, optimize_tcg=True, native_cpu=True
@@ -3516,15 +3532,15 @@ esac
         )
 
         with (
-            patch("simbox.engine.platform.system", return_value="Linux"),
-            patch("simbox.engine.platform.machine", return_value="aarch64"),
-            patch("simbox.engine._ensure_free_disk_space"),
+            patch("platform.system", return_value="Linux"),
+            patch("platform.machine", return_value="aarch64"),
+            patch("simbox.core.fs.ensure_free_disk_space"),
             patch(
-                "simbox.engine.shutil.which",
+                "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
             ),
-            patch("simbox.engine._pkg_config_exists", return_value=True),
-            patch("simbox.engine._run_checked", side_effect=fake_std_run),
+            patch("simbox.engine.source_build._pkg_config_exists", return_value=True),
+            patch("simbox.engine.source_build._run_checked", side_effect=fake_std_run),
         ):
             st_arm_ok = install_engine_from_source(
                 paths_arm_only,
@@ -3559,7 +3575,7 @@ esac
     def test_wave3_round3_partial_qemu_hash_env_tilde_precedence_and_spice_edges(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from simbox.engine import (
+        from simbox.engine.status import (
             _resolve_source_installed_qemu_binary,
             _resolve_source_installed_reims_ctl,
         )
@@ -3590,7 +3606,7 @@ esac
         host_rs_text = '    (Profile::VmappleArm64, "tcg") => "tcg,thread=multi",\n'
         meminfo = tmp_path / "meminfo_16g_partial"
         meminfo.write_text("MemTotal:       16777216 kB\n", encoding="utf-8")
-        monkeypatch.setattr("simbox.engine._PROC_MEMINFO", meminfo)
+        monkeypatch.setattr("simbox.engine.patches._PROC_MEMINFO", meminfo)
 
         paths_partial = SimboxPaths(home=tmp_path / "simbox_partial_qemu")
         (paths_partial.engine_source_dir / ".git").mkdir(parents=True, exist_ok=True)
@@ -3629,16 +3645,19 @@ esac
             return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
         with (
-            patch("simbox.engine.platform.system", return_value="Linux"),
-            patch("simbox.engine.platform.machine", return_value="x86_64"),
-            patch("simbox.engine._ensure_free_disk_space"),
+            patch("platform.system", return_value="Linux"),
+            patch("platform.machine", return_value="x86_64"),
+            patch("simbox.core.fs.ensure_free_disk_space"),
             patch(
-                "simbox.engine.shutil.which",
+                "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
             ),
-            patch("simbox.engine._pkg_config_exists", return_value=True),
-            patch("simbox.engine._run_checked", side_effect=fake_partial_run),
-            patch("simbox.engine._hash_regular_file_sha256", side_effect=fail_only_aarch64_hash),
+            patch("simbox.engine.source_build._pkg_config_exists", return_value=True),
+            patch("simbox.engine.source_build._run_checked", side_effect=fake_partial_run),
+            patch(
+                "simbox.engine.source_build._hash_regular_file_sha256",
+                side_effect=fail_only_aarch64_hash,
+            ),
         ):
             st_partial = install_engine_from_source(
                 paths_partial, ref="master", disable_spice=True, optimize_tcg=True, native_cpu=True
@@ -3679,7 +3698,7 @@ esac
         assert _resolve_source_installed_reims_ctl({"HOME": "rel_home"}, src_dir) == (
             src_dir / "rel_home" / ".cargo" / "bin" / "reims-ctl"
         )
-        with patch("simbox.engine.Path.home", side_effect=RuntimeError("no home")):
+        with patch("pathlib.Path.home", side_effect=RuntimeError("no home")):
             assert _resolve_source_installed_reims_ctl({}, src_dir) is None
 
         reims_env_dir = tmp_path / "reims_env_data"
@@ -3765,16 +3784,16 @@ esac
             upstream_layout, encoding="utf-8"
         )
         with (
-            patch("simbox.engine.platform.system", return_value="Linux"),
-            patch("simbox.engine.platform.machine", return_value="x86_64"),
-            patch("simbox.engine._ensure_free_disk_space"),
+            patch("platform.system", return_value="Linux"),
+            patch("platform.machine", return_value="x86_64"),
+            patch("simbox.core.fs.ensure_free_disk_space"),
             patch(
-                "simbox.engine.shutil.which",
+                "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
             ),
-            patch("simbox.engine._pkg_config_exists", return_value=False),
+            patch("simbox.engine.source_build._pkg_config_exists", return_value=False),
             patch(
-                "simbox.engine._run_checked",
+                "simbox.engine.source_build._run_checked",
                 return_value=subprocess.CompletedProcess(
                     args=[], returncode=0, stdout="", stderr=""
                 ),
@@ -4015,7 +4034,7 @@ esac
         host_rs_text = '    (Profile::VmappleArm64, "tcg") => "tcg,thread=multi",\n'
         meminfo = tmp_path / "meminfo_16g_r4"
         meminfo.write_text("MemTotal:       16777216 kB\n", encoding="utf-8")
-        monkeypatch.setattr("simbox.engine._PROC_MEMINFO", meminfo)
+        monkeypatch.setattr("simbox.engine.patches._PROC_MEMINFO", meminfo)
 
         def _prep_source(p: SimboxPaths) -> None:
             (p.engine_source_dir / ".git").mkdir(parents=True, exist_ok=True)
@@ -4057,15 +4076,15 @@ esac
         paths_cargo_home = SimboxPaths(home=tmp_path / "simbox_cargo_home_pin")
         _prep_source(paths_cargo_home)
         with (
-            patch("simbox.engine.platform.system", return_value="Linux"),
-            patch("simbox.engine.platform.machine", return_value="x86_64"),
-            patch("simbox.engine._ensure_free_disk_space"),
+            patch("platform.system", return_value="Linux"),
+            patch("platform.machine", return_value="x86_64"),
+            patch("simbox.core.fs.ensure_free_disk_space"),
             patch(
-                "simbox.engine.shutil.which",
+                "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
             ),
-            patch("simbox.engine._pkg_config_exists", return_value=False),
-            patch("simbox.engine._run_checked", side_effect=fake_cargo_env_run),
+            patch("simbox.engine.source_build._pkg_config_exists", return_value=False),
+            patch("simbox.engine.source_build._run_checked", side_effect=fake_cargo_env_run),
         ):
             install_engine_from_source(paths_cargo_home, ref="master", optimize_tcg=True)
         assert observed_envs[-1]["CARGO_INSTALL_ROOT"] == str(custom_cargo_home)
@@ -4075,15 +4094,15 @@ esac
         paths_home_pin = SimboxPaths(home=tmp_path / "simbox_home_pin")
         _prep_source(paths_home_pin)
         with (
-            patch("simbox.engine.platform.system", return_value="Linux"),
-            patch("simbox.engine.platform.machine", return_value="x86_64"),
-            patch("simbox.engine._ensure_free_disk_space"),
+            patch("platform.system", return_value="Linux"),
+            patch("platform.machine", return_value="x86_64"),
+            patch("simbox.core.fs.ensure_free_disk_space"),
             patch(
-                "simbox.engine.shutil.which",
+                "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
             ),
-            patch("simbox.engine._pkg_config_exists", return_value=False),
-            patch("simbox.engine._run_checked", side_effect=fake_cargo_env_run),
+            patch("simbox.engine.source_build._pkg_config_exists", return_value=False),
+            patch("simbox.engine.source_build._run_checked", side_effect=fake_cargo_env_run),
         ):
             install_engine_from_source(paths_home_pin, ref="master", optimize_tcg=True)
         assert observed_envs[-1]["CARGO_INSTALL_ROOT"] == str(fake_home / ".cargo")
@@ -4095,17 +4114,17 @@ esac
         paths_no_root = SimboxPaths(home=tmp_path / "simbox_no_cargo_root")
         _prep_source(paths_no_root)
         with (
-            patch("simbox.engine.platform.system", return_value="Linux"),
-            patch("simbox.engine.platform.machine", return_value="x86_64"),
-            patch("simbox.engine._ensure_free_disk_space"),
+            patch("platform.system", return_value="Linux"),
+            patch("platform.machine", return_value="x86_64"),
+            patch("simbox.core.fs.ensure_free_disk_space"),
             patch(
-                "simbox.engine.shutil.which",
+                "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
             ),
-            patch("simbox.engine._pkg_config_exists", return_value=False),
-            patch("simbox.engine.Path.home", side_effect=RuntimeError("no home")),
+            patch("simbox.engine.source_build._pkg_config_exists", return_value=False),
+            patch("pathlib.Path.home", side_effect=RuntimeError("no home")),
             patch("simbox.paths.Path.home", side_effect=RuntimeError("no home")),
-            patch("simbox.engine._run_checked", side_effect=fake_cargo_env_run),
+            patch("simbox.engine.source_build._run_checked", side_effect=fake_cargo_env_run),
         ):
             st_no_root = install_engine_from_source(
                 paths_no_root, ref="master", optimize_tcg=True, native_cpu=True
@@ -4159,15 +4178,15 @@ esac
             return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
         with (
-            patch("simbox.engine.platform.system", return_value="Linux"),
-            patch("simbox.engine.platform.machine", return_value="x86_64"),
-            patch("simbox.engine._ensure_free_disk_space"),
+            patch("platform.system", return_value="Linux"),
+            patch("platform.machine", return_value="x86_64"),
+            patch("simbox.core.fs.ensure_free_disk_space"),
             patch(
-                "simbox.engine.shutil.which",
+                "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
             ),
-            patch("simbox.engine._pkg_config_exists", return_value=True),
-            patch("simbox.engine._run_checked", side_effect=fake_xdg_build_run),
+            patch("simbox.engine.source_build._pkg_config_exists", return_value=True),
+            patch("simbox.engine.source_build._run_checked", side_effect=fake_xdg_build_run),
         ):
             st_with_override = install_engine_from_source(
                 paths_xdg_vs_reims,
@@ -4234,10 +4253,8 @@ esac
     def test_wave3_round4_extra_configure_scanner_tb_gate_and_relative_cargo_root(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from simbox.engine import (
-            _resolve_cargo_install_root,
-            _scan_configure_block_spans,
-        )
+        from simbox.engine.patches import _scan_configure_block_spans
+        from simbox.engine.status import _resolve_cargo_install_root
 
         # 1. Finding 1: standalone \<newline> before # comment, line-continued tokens, and
         #    mid-word # are handled identically by _scan_configure_block_spans and
@@ -4367,7 +4384,7 @@ esac
         host_rs_text = '    (Profile::VmappleArm64, "tcg") => "tcg,thread=multi",\n'
         meminfo = tmp_path / "meminfo_16g_r4e"
         meminfo.write_text("MemTotal:       16777216 kB\n", encoding="utf-8")
-        monkeypatch.setattr("simbox.engine._PROC_MEMINFO", meminfo)
+        monkeypatch.setattr("simbox.engine.patches._PROC_MEMINFO", meminfo)
 
         paths_x64_only = SimboxPaths(home=tmp_path / "simbox_x64_only")
         (paths_x64_only.engine_source_dir / ".git").mkdir(parents=True, exist_ok=True)
@@ -4401,15 +4418,15 @@ esac
             return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
         with (
-            patch("simbox.engine.platform.system", return_value="Linux"),
-            patch("simbox.engine.platform.machine", return_value="x86_64"),
-            patch("simbox.engine._ensure_free_disk_space"),
+            patch("platform.system", return_value="Linux"),
+            patch("platform.machine", return_value="x86_64"),
+            patch("simbox.core.fs.ensure_free_disk_space"),
             patch(
-                "simbox.engine.shutil.which",
+                "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
             ),
-            patch("simbox.engine._pkg_config_exists", return_value=False),
-            patch("simbox.engine._run_checked", side_effect=fake_x64_only_run),
+            patch("simbox.engine.source_build._pkg_config_exists", return_value=False),
+            patch("simbox.engine.source_build._run_checked", side_effect=fake_x64_only_run),
         ):
             st_x64_only = install_engine_from_source(
                 paths_x64_only, ref="master", optimize_tcg=True
@@ -4465,11 +4482,9 @@ esac
         import contextlib
         import fcntl
 
-        from simbox.engine import (
-            _hash_regular_file_sha256,
-            _scan_configure_block_spans,
-            _source_install_locks,
-        )
+        from simbox.engine.patches import _scan_configure_block_spans
+        from simbox.engine.source_build import _source_install_locks
+        from simbox.engine.status import _hash_regular_file_sha256
         from simbox.paths import find_qemu_binary, reims_data_dir
 
         # 1. Finding 6: _scan_configure_block_spans splits ONLY on exact Bash unquoted separators
@@ -4507,7 +4522,9 @@ esac
         paths_m.ensure_dirs()
 
         acquired_order: list[Path] = []
-        real_acquire = __import__("simbox.engine", fromlist=["_acquire_dir_lock"])._acquire_dir_lock
+        real_acquire = __import__(
+            "simbox.engine.source_build", fromlist=["_acquire_dir_lock"]
+        )._acquire_dir_lock
 
         @contextlib.contextmanager
         def spy_acquire(lock_dir: Path, lock_name: str, **kwargs: object):  # type: ignore[no-untyped-def]
@@ -4516,7 +4533,7 @@ esac
                 yield
 
         with (
-            patch("simbox.engine._acquire_dir_lock", side_effect=spy_acquire),
+            patch("simbox.engine.source_build._acquire_dir_lock", side_effect=spy_acquire),
             _source_install_locks(paths_m, [dir_z, dir_a, dir_z]),
         ):
             pass
@@ -4596,7 +4613,7 @@ esac
             return _hash_regular_file_sha256(path, max_bytes=max_bytes)
 
         real_atomic_write_json = __import__(
-            "simbox.engine", fromlist=["atomic_write_json"]
+            "simbox.core.fs", fromlist=["atomic_write_json"]
         ).atomic_write_json
 
         def spy_write_json(path: Path, payload: object, **kwargs: object) -> None:
@@ -4604,17 +4621,17 @@ esac
             real_atomic_write_json(path, payload, **kwargs)
 
         with (
-            patch("simbox.engine.platform.system", return_value="Linux"),
-            patch("simbox.engine.platform.machine", return_value="x86_64"),
-            patch("simbox.engine._ensure_free_disk_space"),
+            patch("platform.system", return_value="Linux"),
+            patch("platform.machine", return_value="x86_64"),
+            patch("simbox.core.fs.ensure_free_disk_space"),
             patch(
-                "simbox.engine.shutil.which",
+                "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
             ),
-            patch("simbox.engine._pkg_config_exists", return_value=False),
-            patch("simbox.engine._run_checked", side_effect=fake_locked_build),
-            patch("simbox.engine._hash_regular_file_sha256", side_effect=spy_hash),
-            patch("simbox.engine.atomic_write_json", side_effect=spy_write_json),
+            patch("simbox.engine.source_build._pkg_config_exists", return_value=False),
+            patch("simbox.engine.source_build._run_checked", side_effect=fake_locked_build),
+            patch("simbox.engine.source_build._hash_regular_file_sha256", side_effect=spy_hash),
+            patch("simbox.engine.source_build.atomic_write_json", side_effect=spy_write_json),
         ):
             install_engine_from_source(paths_a, ref="master", optimize_tcg=False)
 
@@ -4640,12 +4657,12 @@ esac
 
         with (
             patch(
-                "simbox.engine.shutil.which",
+                "shutil.which",
                 side_effect=lambda name: (
                     f"/usr/bin/{name}" if name in ("git", "bash", "pkg-config") else None
                 ),
             ),
-            patch("simbox.engine.subprocess.run", side_effect=fake_pkg_old_liburing),
+            patch("subprocess.run", side_effect=fake_pkg_old_liburing),
         ):
             assert _pkg_config_exists("liburing", min_version="0.3") is False
         assert seen_pkg_cmds == [["/usr/bin/pkg-config", "--atleast-version=0.3", "--", "liburing"]]
@@ -4674,17 +4691,17 @@ esac
             return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
         with (
-            patch("simbox.engine.platform.system", return_value="Linux"),
-            patch("simbox.engine.platform.machine", return_value="x86_64"),
-            patch("simbox.engine._ensure_free_disk_space"),
+            patch("platform.system", return_value="Linux"),
+            patch("platform.machine", return_value="x86_64"),
+            patch("simbox.core.fs.ensure_free_disk_space"),
             patch(
-                "simbox.engine.shutil.which",
+                "shutil.which",
                 side_effect=lambda name: (
                     f"/usr/bin/{name}" if name in ("git", "bash", "pkg-config") else None
                 ),
             ),
-            patch("simbox.engine.subprocess.run", side_effect=fake_pkg_old_liburing),
-            patch("simbox.engine._run_checked", side_effect=capture_uring_build),
+            patch("subprocess.run", side_effect=fake_pkg_old_liburing),
+            patch("simbox.engine.source_build._run_checked", side_effect=capture_uring_build),
         ):
             st_old_uring = install_engine_from_source(
                 paths_uring, ref="master", disable_spice=False, optimize_tcg=True
@@ -4726,10 +4743,10 @@ esac
         import contextlib
         import fcntl
 
-        from simbox.engine import (
+        from simbox.engine.patches import _append_configure_flags
+        from simbox.engine.source_build import (
             _SHARED_SOURCE_INSTALL_LOCK_NAME,
             _SOURCE_INSTALL_LOCK_NAME,
-            _append_configure_flags,
             _source_install_locks,
         )
 
@@ -4737,7 +4754,9 @@ esac
         paths_same = SimboxPaths(home=tmp_path / "simbox_same_lock")
         paths_same.ensure_dirs()
         acquired_order: list[tuple[Path, str]] = []
-        real_acquire = __import__("simbox.engine", fromlist=["_acquire_dir_lock"])._acquire_dir_lock
+        real_acquire = __import__(
+            "simbox.engine.source_build", fromlist=["_acquire_dir_lock"]
+        )._acquire_dir_lock
 
         @contextlib.contextmanager
         def spy_acquire(
@@ -4757,7 +4776,7 @@ esac
                 yield
 
         with (
-            patch("simbox.engine._acquire_dir_lock", side_effect=spy_acquire),
+            patch("simbox.engine.source_build._acquire_dir_lock", side_effect=spy_acquire),
             _source_install_locks(paths_same, [paths_same.engine_dir]),
         ):
             pass
@@ -4777,9 +4796,9 @@ esac
             fcntl.flock(held_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             try:
                 with (
-                    patch("simbox.engine._ensure_free_disk_space"),
+                    patch("simbox.core.fs.ensure_free_disk_space"),
                     patch(
-                        "simbox.engine.shutil.which",
+                        "shutil.which",
                         side_effect=lambda name: (
                             f"/usr/bin/{name}" if name in ("git", "bash") else None
                         ),
@@ -4806,9 +4825,9 @@ esac
             fcntl.flock(held_rel_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             try:
                 with (
-                    patch("simbox.engine._ensure_free_disk_space"),
+                    patch("simbox.core.fs.ensure_free_disk_space"),
                     patch(
-                        "simbox.engine.shutil.which",
+                        "shutil.which",
                         side_effect=lambda name: (
                             f"/usr/bin/{name}" if name in ("git", "bash") else None
                         ),
@@ -4834,9 +4853,9 @@ esac
         monkeypatch.setenv("CARGO_INSTALL_ROOT", str(never_created_cargo))
         monkeypatch.setenv("XDG_DATA_HOME", str(never_created_xdg))
         with (
-            patch("simbox.engine._ensure_free_disk_space"),
+            patch("simbox.core.fs.ensure_free_disk_space"),
             patch(
-                "simbox.engine.shutil.which",
+                "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
             ),
             pytest.raises(EngineInstallError, match="Refusing symlinked source checkout directory"),
@@ -4880,13 +4899,13 @@ esac
             raise EngineInstallError("stop-after-cleanup")
 
         with (
-            patch("simbox.engine._source_install_locks", side_effect=spy_locks),
-            patch("simbox.engine._ensure_free_disk_space"),
+            patch("simbox.engine.source_build._source_install_locks", side_effect=spy_locks),
+            patch("simbox.core.fs.ensure_free_disk_space"),
             patch(
-                "simbox.engine.shutil.which",
+                "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
             ),
-            patch("simbox.engine._run_checked", side_effect=abort_on_clone),
+            patch("simbox.engine.source_build._run_checked", side_effect=abort_on_clone),
             pytest.raises(EngineInstallError, match="stop-after-cleanup"),
         ):
             install_engine_from_source(paths_link, ref="master", optimize_tcg=False)
@@ -4920,9 +4939,9 @@ esac
         paths_rt = SimboxPaths(home=tmp_path / "simbox_rt_status")
         ctl_rt = _make_exec(paths_rt.engine_current_link / "bin" / "reims-ctl")
         with (
-            patch("simbox.engine.find_reims_ctl", return_value=ctl_rt),
-            patch("simbox.engine.find_qemu_binary", return_value=None),
-            patch("simbox.engine.find_engine_tool", return_value=None),
+            patch("simbox.engine.status.find_reims_ctl", return_value=ctl_rt),
+            patch("simbox.engine.status.find_qemu_binary", return_value=None),
+            patch("simbox.engine.status.find_engine_tool", return_value=None),
             patch.object(Path, "resolve", side_effect=RuntimeError("Symlink loop")),
         ):
             st_rt = get_engine_status(paths_rt)
@@ -4934,14 +4953,14 @@ esac
     ) -> None:
         import fcntl
 
-        from simbox.engine import (
-            _SHARED_SOURCE_INSTALL_LOCK_NAME,
+        from simbox.engine.patches import (
             _append_configure_flags,
             _ends_with_unescaped_separator,
             _normalize_pkg_config_env,
-            _resolve_source_installed_qemu_cache_root,
             _tokenize_configure_block,
         )
+        from simbox.engine.source_build import _SHARED_SOURCE_INSTALL_LOCK_NAME
+        from simbox.engine.status import _resolve_source_installed_qemu_cache_root
 
         # 1. Finding 3: Escaped trailing space/tab in QEMU_CONFIGURE=(...) MUST get a real
         #    separator before appended flags, while even-backslash trailing space keeps one space.
@@ -5024,15 +5043,15 @@ esac
             fcntl.flock(held_cache_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             try:
                 with (
-                    patch("simbox.engine._ensure_free_disk_space"),
+                    patch("simbox.core.fs.ensure_free_disk_space"),
                     patch(
-                        "simbox.engine.shutil.which",
+                        "shutil.which",
                         side_effect=lambda name: (
                             f"/usr/bin/{name}" if name in ("git", "bash") else None
                         ),
                     ),
                     patch(
-                        "simbox.engine._run_checked",
+                        "simbox.engine.source_build._run_checked",
                         side_effect=AssertionError(
                             "must not invoke git/bash when cache lock is held"
                         ),
@@ -5057,15 +5076,15 @@ esac
             fcntl.flock(held_home_cache_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             try:
                 with (
-                    patch("simbox.engine._ensure_free_disk_space"),
+                    patch("simbox.core.fs.ensure_free_disk_space"),
                     patch(
-                        "simbox.engine.shutil.which",
+                        "shutil.which",
                         side_effect=lambda name: (
                             f"/usr/bin/{name}" if name in ("git", "bash") else None
                         ),
                     ),
                     patch(
-                        "simbox.engine._run_checked",
+                        "simbox.engine.source_build._run_checked",
                         side_effect=AssertionError(
                             "must not invoke git/bash when cache lock is held"
                         ),
@@ -5141,15 +5160,15 @@ esac
             return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
         with (
-            patch("simbox.engine.platform.system", return_value="Linux"),
-            patch("simbox.engine.platform.machine", return_value="x86_64"),
-            patch("simbox.engine._ensure_free_disk_space"),
+            patch("platform.system", return_value="Linux"),
+            patch("platform.machine", return_value="x86_64"),
+            patch("simbox.core.fs.ensure_free_disk_space"),
             patch(
-                "simbox.engine.shutil.which",
+                "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
             ),
-            patch("simbox.engine._pkg_config_exists", side_effect=spy_pkg_config),
-            patch("simbox.engine._run_checked", side_effect=spy_run_checked),
+            patch("simbox.engine.source_build._pkg_config_exists", side_effect=spy_pkg_config),
+            patch("simbox.engine.source_build._run_checked", side_effect=spy_run_checked),
         ):
             install_engine_from_source(
                 paths_pc, ref="master", disable_spice=False, optimize_tcg=True
@@ -5167,7 +5186,7 @@ esac
         assert seen_script_envs[0]["PKG_CONFIG_LIBDIR"] == expected_pc_libdir
 
     def test_qemu_configure_append_bash_tokenization_parity(self) -> None:
-        from simbox.engine import _append_configure_flags, _tokenize_configure_block
+        from simbox.engine.patches import _append_configure_flags, _tokenize_configure_block
 
         # Locate real system bash directly via fixed controlled paths (never reading caller PATH
         # or shutil.which, which conftest autouse-patches to return None).
@@ -5227,7 +5246,7 @@ esac
     def test_wave3_round7_pkg_config_override_and_no_optimize_tcg_scoping(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from simbox.engine import _normalize_pkg_config_env
+        from simbox.engine.patches import _normalize_pkg_config_env
 
         # Use a space-free temp dir for positive executable wrapper cases so tests stay
         # deterministic even when pytest runs with --basetemp="/tmp/pytest space;test".
@@ -5288,7 +5307,7 @@ esac
                 looked_up_bare.append(name)
                 return str(custom_wrapper) if name == "custom-pkg-config" else None
 
-            with patch("simbox.engine.shutil.which", side_effect=fake_which_bare):
+            with patch("shutil.which", side_effect=fake_which_bare):
                 assert (
                     _pkg_config_exists(
                         "liburing", min_version="0.3", env={"PKG_CONFIG": "custom-pkg-config"}
@@ -5307,7 +5326,7 @@ esac
             )
             fallback_wrapper.chmod(0o755)
             env_empty_missing = {"PKG_CONFIG": "", "PATH": ""}
-            with patch("simbox.engine.shutil.which", side_effect=_REAL_SHUTIL_WHICH):
+            with patch("shutil.which", side_effect=_REAL_SHUTIL_WHICH):
                 _normalize_pkg_config_env(env_empty_missing, base_dir=work_base)
             assert env_empty_missing["PKG_CONFIG"] == ""
 
@@ -5318,7 +5337,7 @@ esac
                 return str(fallback_wrapper) if name == "pkg-config" else None
 
             env_empty_resolved = {"PKG_CONFIG": "", "PATH": str(tools_dir.absolute())}
-            with patch("simbox.engine.shutil.which", side_effect=fake_which_fallback):
+            with patch("shutil.which", side_effect=fake_which_fallback):
                 _normalize_pkg_config_env(env_empty_resolved, base_dir=work_base)
                 assert env_empty_resolved["PKG_CONFIG"] == str(fallback_wrapper)
                 assert _pkg_config_exists("liburing", min_version="0.3", env={}) is True
@@ -5383,18 +5402,18 @@ esac
                 return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
             with (
-                patch("simbox.engine.platform.system", return_value="Linux"),
-                patch("simbox.engine.platform.machine", return_value="x86_64"),
-                patch("simbox.engine._ensure_free_disk_space"),
+                patch("platform.system", return_value="Linux"),
+                patch("platform.machine", return_value="x86_64"),
+                patch("simbox.core.fs.ensure_free_disk_space"),
                 patch(
-                    "simbox.engine.shutil.which",
+                    "shutil.which",
                     side_effect=lambda name: (
                         str(ok_wrapper)
                         if name == "pkg-config"
                         else (f"/usr/bin/{name}" if name in ("git", "bash") else None)
                     ),
                 ),
-                patch("simbox.engine._run_checked", side_effect=spy_run_checked),
+                patch("simbox.engine.source_build._run_checked", side_effect=spy_run_checked),
             ):
                 status_fail = install_engine_from_source(
                     paths_r7, ref="master", disable_spice=False, optimize_tcg=True
@@ -5415,18 +5434,18 @@ esac
                 seen_script_envs.clear()
                 monkeypatch.setenv("PKG_CONFIG", bad_cmd)
                 with (
-                    patch("simbox.engine.platform.system", return_value="Linux"),
-                    patch("simbox.engine.platform.machine", return_value="x86_64"),
-                    patch("simbox.engine._ensure_free_disk_space"),
+                    patch("platform.system", return_value="Linux"),
+                    patch("platform.machine", return_value="x86_64"),
+                    patch("simbox.core.fs.ensure_free_disk_space"),
                     patch(
-                        "simbox.engine.shutil.which",
+                        "shutil.which",
                         side_effect=lambda name: (
                             str(ok_wrapper)
                             if name == "pkg-config"
                             else (f"/usr/bin/{name}" if name in ("git", "bash") else None)
                         ),
                     ),
-                    patch("simbox.engine._run_checked", side_effect=spy_run_checked),
+                    patch("simbox.engine.source_build._run_checked", side_effect=spy_run_checked),
                 ):
                     status_bad = install_engine_from_source(
                         paths_r7, ref="master", disable_spice=False, optimize_tcg=True
@@ -5448,16 +5467,16 @@ esac
             monkeypatch.setenv("PKG_CONFIG_LIBDIR", "custom/libdir")
 
             with (
-                patch("simbox.engine.platform.system", return_value="Linux"),
-                patch("simbox.engine.platform.machine", return_value="x86_64"),
-                patch("simbox.engine._ensure_free_disk_space"),
+                patch("platform.system", return_value="Linux"),
+                patch("platform.machine", return_value="x86_64"),
+                patch("simbox.core.fs.ensure_free_disk_space"),
                 patch(
-                    "simbox.engine.shutil.which",
+                    "shutil.which",
                     side_effect=lambda name: (
                         f"/usr/bin/{name}" if name in ("git", "bash") else None
                     ),
                 ),
-                patch("simbox.engine._run_checked", side_effect=spy_run_checked),
+                patch("simbox.engine.source_build._run_checked", side_effect=spy_run_checked),
             ):
                 status_ok = install_engine_from_source(
                     paths_r7, ref="master", disable_spice=False, optimize_tcg=True
@@ -5494,11 +5513,11 @@ esac
             monkeypatch.setenv("PKG_CONFIG_LIBDIR", "custom/libdir")
 
             with (
-                patch("simbox.engine.platform.system", return_value="Linux"),
-                patch("simbox.engine.platform.machine", return_value="x86_64"),
-                patch("simbox.engine._ensure_free_disk_space"),
-                patch("simbox.engine.shutil.which", side_effect=fake_which_with_real_path),
-                patch("simbox.engine._run_checked", side_effect=spy_run_checked),
+                patch("platform.system", return_value="Linux"),
+                patch("platform.machine", return_value="x86_64"),
+                patch("simbox.core.fs.ensure_free_disk_space"),
+                patch("shutil.which", side_effect=fake_which_with_real_path),
+                patch("simbox.engine.source_build._run_checked", side_effect=spy_run_checked),
             ):
                 status_bare_path = install_engine_from_source(
                     paths_r7, ref="master", disable_spice=False, optimize_tcg=True
@@ -5524,11 +5543,11 @@ esac
             seen_script_envs.clear()
             monkeypatch.delenv("PKG_CONFIG", raising=False)
             with (
-                patch("simbox.engine.platform.system", return_value="Linux"),
-                patch("simbox.engine.platform.machine", return_value="x86_64"),
-                patch("simbox.engine._ensure_free_disk_space"),
-                patch("simbox.engine.shutil.which", side_effect=fake_which_with_real_path),
-                patch("simbox.engine._run_checked", side_effect=spy_run_checked),
+                patch("platform.system", return_value="Linux"),
+                patch("platform.machine", return_value="x86_64"),
+                patch("simbox.core.fs.ensure_free_disk_space"),
+                patch("shutil.which", side_effect=fake_which_with_real_path),
+                patch("simbox.engine.source_build._run_checked", side_effect=spy_run_checked),
             ):
                 status_rel_default = install_engine_from_source(
                     paths_r7, ref="master", disable_spice=False, optimize_tcg=True
@@ -5562,16 +5581,16 @@ esac
             monkeypatch.setenv("PKG_CONFIG_LIBDIR", "custom/libdir")
 
             with (
-                patch("simbox.engine.platform.system", return_value="Linux"),
-                patch("simbox.engine.platform.machine", return_value="x86_64"),
-                patch("simbox.engine._ensure_free_disk_space"),
+                patch("platform.system", return_value="Linux"),
+                patch("platform.machine", return_value="x86_64"),
+                patch("simbox.core.fs.ensure_free_disk_space"),
                 patch(
-                    "simbox.engine.shutil.which",
+                    "shutil.which",
                     side_effect=lambda name: (
                         f"/usr/bin/{name}" if name in ("git", "bash") else None
                     ),
                 ),
-                patch("simbox.engine._run_checked", side_effect=spy_run_checked),
+                patch("simbox.engine.source_build._run_checked", side_effect=spy_run_checked),
             ):
                 status_spaced = install_engine_from_source(
                     paths_r7, ref="master", disable_spice=False, optimize_tcg=True
@@ -5607,7 +5626,7 @@ esac
                 "PKG_CONFIG": "custom-pkg-config",
                 "PATH": os.pathsep.join(["tools", "/nonexistent-simbox-bin"]),
             }
-            with patch("simbox.engine.shutil.which", side_effect=fake_which_with_real_path):
+            with patch("shutil.which", side_effect=fake_which_with_real_path):
                 _normalize_pkg_config_env(env_bare_spaced, base_dir=spaced_base)
                 assert env_bare_spaced["PKG_CONFIG"] == "custom-pkg-config"
                 assert (
@@ -5627,17 +5646,17 @@ esac
                 monkeypatch.setenv("PKG_CONFIG_LIBDIR", "custom/libdir")
 
                 with (
-                    patch("simbox.engine.platform.system", return_value="Linux"),
-                    patch("simbox.engine.platform.machine", return_value="x86_64"),
-                    patch("simbox.engine._ensure_free_disk_space"),
-                    patch("simbox.engine.shutil.which", side_effect=fake_which_with_real_path),
+                    patch("platform.system", return_value="Linux"),
+                    patch("platform.machine", return_value="x86_64"),
+                    patch("simbox.core.fs.ensure_free_disk_space"),
+                    patch("shutil.which", side_effect=fake_which_with_real_path),
                     patch(
-                        "simbox.engine._pkg_config_exists",
+                        "simbox.engine.source_build._pkg_config_exists",
                         side_effect=AssertionError(
                             "must not probe pkg-config when optimize_tcg=False"
                         ),
                     ) as mock_pkg_probe,
-                    patch("simbox.engine._run_checked", side_effect=spy_run_checked),
+                    patch("simbox.engine.source_build._run_checked", side_effect=spy_run_checked),
                 ):
                     install_engine_from_source(
                         paths_r7, ref="master", disable_spice=False, optimize_tcg=False
@@ -5653,12 +5672,12 @@ esac
     def test_wave3_round8_pkg_config_path_edge_cases(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from simbox.engine import (
-            _SHARED_SOURCE_INSTALL_LOCK_NAME,
+        from simbox.engine.patches import (
             _normalize_pkg_config_env,
             _pkg_config_exists,
             _resolve_effective_pkg_config,
         )
+        from simbox.engine.source_build import _SHARED_SOURCE_INSTALL_LOCK_NAME
 
         # Use an explicit space-free temp root so positive pkg-config lookup tests stay
         # deterministic even when caller TMPDIR or pytest --basetemp contains whitespace.
@@ -5689,7 +5708,7 @@ esac
                 "PKG_CONFIG": "",
                 "PATH": os.pathsep.join(["shadow_bin", "real_bin"]),
             }
-            with patch("simbox.engine.shutil.which", side_effect=_REAL_SHUTIL_WHICH):
+            with patch("shutil.which", side_effect=_REAL_SHUTIL_WHICH):
                 _normalize_pkg_config_env(env_empty_override, base_dir=edge_base)
                 assert env_empty_override["PKG_CONFIG"] == str(real_exec.absolute())
                 assert _pkg_config_exists("liburing", min_version="0.3", env=env_empty_override)
@@ -5697,13 +5716,13 @@ esac
 
             # 2. PATH="" returns (None, False) with BOTH real shutil.which AND a 1-arg test stub!
             env_empty_path = {"PATH": ""}
-            with patch("simbox.engine.shutil.which", side_effect=_REAL_SHUTIL_WHICH):
+            with patch("shutil.which", side_effect=_REAL_SHUTIL_WHICH):
                 assert _resolve_effective_pkg_config(env_empty_path, base_dir=edge_base) == (
                     None,
                     False,
                 )
             with patch(
-                "simbox.engine.shutil.which",
+                "shutil.which",
                 side_effect=lambda name: str(real_exec.absolute()),
             ):
                 assert _resolve_effective_pkg_config(env_empty_path, base_dir=edge_base) == (
@@ -5718,7 +5737,7 @@ esac
                 seen_defpaths.append(path)
                 return str(real_exec.absolute()) if cmd == "pkg-config" else None
 
-            with patch("simbox.engine.shutil.which", side_effect=spy_which_defpath):
+            with patch("shutil.which", side_effect=spy_which_defpath):
                 resolved_def, should_export_def = _resolve_effective_pkg_config(
                     {}, base_dir=edge_base
                 )
@@ -5730,7 +5749,7 @@ esac
             #     pkg-config into env["PKG_CONFIG"] so upstream install-ctl.sh prepending
             #     Cargo's bin directory cannot shadow it during QEMU configure.
             env_abs_path = {"PATH": str(real_dir.absolute())}
-            with patch("simbox.engine.shutil.which", side_effect=_REAL_SHUTIL_WHICH):
+            with patch("shutil.which", side_effect=_REAL_SHUTIL_WHICH):
                 _normalize_pkg_config_env(env_abs_path, base_dir=edge_base)
             assert env_abs_path["PKG_CONFIG"] == str(real_exec.absolute())
 
@@ -5745,8 +5764,8 @@ esac
             ):
                 env_copy = dict(raw_env)
                 with (
-                    patch("simbox.engine.Path.cwd", side_effect=fail_cwd),
-                    patch("simbox.engine.shutil.which", side_effect=_REAL_SHUTIL_WHICH),
+                    patch("pathlib.Path.cwd", side_effect=fail_cwd),
+                    patch("shutil.which", side_effect=_REAL_SHUTIL_WHICH),
                 ):
                     _normalize_pkg_config_env(env_copy)
                     assert _resolve_effective_pkg_config(env_copy) == (None, False)
@@ -5766,9 +5785,9 @@ esac
 
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             with (
-                patch("simbox.engine._ensure_free_disk_space"),
-                patch("simbox.engine._run_checked"),
-                patch("simbox.engine.shutil.which", side_effect=lambda name: f"/usr/bin/{name}"),
+                patch("simbox.core.fs.ensure_free_disk_space"),
+                patch("simbox.engine.source_build._run_checked"),
+                patch("shutil.which", side_effect=lambda name: f"/usr/bin/{name}"),
                 pytest.raises(EngineInstallError, match="already in progress"),
             ):
                 install_engine_from_source(paths_target, optimize_tcg=False)
@@ -5790,10 +5809,10 @@ esac
             yield  # pragma: no cover
 
         with (
-            patch("simbox.engine._ensure_free_disk_space"),
-            patch("simbox.engine._run_checked"),
-            patch("simbox.engine.shutil.which", side_effect=lambda name: f"/usr/bin/{name}"),
-            patch("simbox.engine._source_install_locks", side_effect=spy_locks),
+            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("simbox.engine.source_build._run_checked"),
+            patch("shutil.which", side_effect=lambda name: f"/usr/bin/{name}"),
+            patch("simbox.engine.source_build._source_install_locks", side_effect=spy_locks),
             pytest.raises(EngineInstallError, match="stop-after-lock-check"),
         ):
             install_engine_from_source(paths_uncloned, optimize_tcg=False)
@@ -5805,10 +5824,10 @@ esac
             paths_uncloned.engine_source_dir.absolute() / "../shared_cargo_target_rel"
         )
         with (
-            patch("simbox.engine._ensure_free_disk_space"),
-            patch("simbox.engine._run_checked"),
-            patch("simbox.engine.shutil.which", side_effect=lambda name: f"/usr/bin/{name}"),
-            patch("simbox.engine._source_install_locks", side_effect=spy_locks),
+            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("simbox.engine.source_build._run_checked"),
+            patch("shutil.which", side_effect=lambda name: f"/usr/bin/{name}"),
+            patch("simbox.engine.source_build._source_install_locks", side_effect=spy_locks),
             pytest.raises(EngineInstallError, match="stop-after-lock-check"),
         ):
             install_engine_from_source(paths_uncloned, optimize_tcg=False)
@@ -5859,7 +5878,7 @@ fn vmapple(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
 """
 
     def test_patch_qemu_rs_with_and_without_io_uring_and_strict_anchors(self) -> None:
-        from simbox.engine import _patch_reims_ctl_qemu_rs
+        from simbox.engine.patches import _patch_reims_ctl_qemu_rs
 
         res_uring = _patch_reims_ctl_qemu_rs(self.SAMPLE_QEMU_RS, io_uring_enabled=True)
         assert res_uring.changed is True
@@ -5980,16 +5999,18 @@ fn vmapple(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
         with (
-            patch("simbox.engine._ensure_free_disk_space"),
-            patch("simbox.engine.shutil.which", side_effect=lambda name: f"/usr/bin/{name}"),
-            patch("simbox.engine.platform.system", return_value="Linux"),
-            patch("simbox.engine.platform.machine", return_value="x86_64"),
-            patch("simbox.engine._pkg_config_exists", return_value=True),
-            patch("simbox.engine._detect_host_ram_bytes", return_value=16 * 1024**3),
-            patch("simbox.engine._run_checked", side_effect=fake_run),
-            patch("simbox.engine.find_reims_ctl", return_value=fake_cargo / "bin" / "reims-ctl"),
+            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("shutil.which", side_effect=lambda name: f"/usr/bin/{name}"),
+            patch("platform.system", return_value="Linux"),
+            patch("platform.machine", return_value="x86_64"),
+            patch("simbox.engine.source_build._pkg_config_exists", return_value=True),
+            patch("simbox.engine.source_build._detect_host_ram_bytes", return_value=16 * 1024**3),
+            patch("simbox.engine.source_build._run_checked", side_effect=fake_run),
             patch(
-                "simbox.engine.find_qemu_binary",
+                "simbox.engine.status.find_reims_ctl", return_value=fake_cargo / "bin" / "reims-ctl"
+            ),
+            patch(
+                "simbox.engine.status.find_qemu_binary",
                 side_effect=lambda arch, _p: (
                     fake_xdg / "reims-ctl" / "qemu" / "current" / "bin" / f"qemu-system-{arch}"
                 ),
@@ -6030,9 +6051,9 @@ fn vmapple(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
         orig_qemu_x64_bytes = qemu_x64_path.read_bytes()
 
         with (
-            patch("simbox.engine.find_reims_ctl", return_value=ctl_bin_path),
+            patch("simbox.engine.status.find_reims_ctl", return_value=ctl_bin_path),
             patch(
-                "simbox.engine.find_qemu_binary",
+                "simbox.engine.status.find_qemu_binary",
                 side_effect=lambda arch, _p: qemu_x64_path if arch == "x86_64" else qemu_arm64_path,
             ),
         ):
@@ -6066,13 +6087,13 @@ fn vmapple(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
         with (
-            patch("simbox.engine._ensure_free_disk_space"),
-            patch("simbox.engine.shutil.which", side_effect=lambda name: f"/usr/bin/{name}"),
-            patch("simbox.engine.platform.system", return_value="Linux"),
-            patch("simbox.engine.platform.machine", return_value="x86_64"),
-            patch("simbox.engine._pkg_config_exists", return_value=False),
-            patch("simbox.engine._detect_host_ram_bytes", return_value=None),
-            patch("simbox.engine._run_checked", side_effect=failing_run),
+            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("shutil.which", side_effect=lambda name: f"/usr/bin/{name}"),
+            patch("platform.system", return_value="Linux"),
+            patch("platform.machine", return_value="x86_64"),
+            patch("simbox.engine.source_build._pkg_config_exists", return_value=False),
+            patch("simbox.engine.source_build._detect_host_ram_bytes", return_value=None),
+            patch("simbox.engine.source_build._run_checked", side_effect=failing_run),
             pytest.raises(SubprocessError, match="build boom"),
         ):
             install_engine_from_source(paths, optimize_tcg=True)
@@ -6093,9 +6114,9 @@ fn vmapple(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
         with (
-            patch("simbox.engine._ensure_free_disk_space"),
-            patch("simbox.engine.shutil.which", side_effect=lambda name: f"/usr/bin/{name}"),
-            patch("simbox.engine._run_checked", side_effect=no_opt_run),
+            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("shutil.which", side_effect=lambda name: f"/usr/bin/{name}"),
+            patch("simbox.engine.source_build._run_checked", side_effect=no_opt_run),
         ):
             install_engine_from_source(paths, optimize_tcg=False)
         assert observed_no_opt == [self.SAMPLE_QEMU_RS]

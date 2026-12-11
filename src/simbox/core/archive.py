@@ -129,11 +129,16 @@ def safe_extract_tar_gz(
     archive_path: Path,
     dest_dir: Path,
     *,
-    max_members: int = MAX_ARCHIVE_MEMBERS,
-    max_uncompressed_bytes: int = MAX_ARCHIVE_UNCOMPRESSED_BYTES,
+    max_members: int | None = None,
+    max_uncompressed_bytes: int | None = None,
 ) -> Path:
     """Safely extract a .tar.gz archive, blocking tar-slip, special nodes, bombs, and escapes."""
     import tarfile
+
+    effective_max_members = MAX_ARCHIVE_MEMBERS if max_members is None else max_members
+    effective_max_bytes = (
+        MAX_ARCHIVE_UNCOMPRESSED_BYTES if max_uncompressed_bytes is None else max_uncompressed_bytes
+    )
 
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest_root = dest_dir.resolve()
@@ -141,9 +146,10 @@ def safe_extract_tar_gz(
     try:
         with tarfile.open(archive_path, mode="r:gz") as tf:
             members = tf.getmembers()
-            if len(members) > max_members:
+            if len(members) > effective_max_members:
                 raise UnsafeArchiveError(
-                    f"Archive contains {len(members)} members, exceeding limit of {max_members}"
+                    f"Archive contains {len(members)} members, exceeding limit of "
+                    f"{effective_max_members}"
                 )
 
             symlinks: dict[Path, Path] = {}
@@ -167,9 +173,9 @@ def safe_extract_tar_gz(
                         f"Archive member {member.name!r} has negative size {member.size}"
                     )
                 total_uncompressed_bytes += member.size
-                if total_uncompressed_bytes > max_uncompressed_bytes:
+                if total_uncompressed_bytes > effective_max_bytes:
                     raise UnsafeArchiveError(
-                        f"Archive uncompressed size exceeds limit of {max_uncompressed_bytes} bytes"
+                        f"Archive uncompressed size exceeds limit of {effective_max_bytes} bytes"
                     )
 
                 rel_posix = _validate_archive_member_path(member.name, label="member path")
