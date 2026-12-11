@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from simbox.cli.common import (
     optional_cli_path,
@@ -13,11 +13,16 @@ from simbox.cli.common import (
     print_output,
     require_cli_path,
     resolve_attr,
+    resolve_native_device_arg,
+    resolve_timeout_arg,
     strip_leading_double_dash,
 )
 from simbox.cli.formatting import format_dev_projects
 from simbox.errors import SimboxError
 from simbox.paths import SimboxPaths
+
+if TYPE_CHECKING:
+    from simbox.config import SimboxConfig
 
 _FLAG_DEFAULT = object()
 _print_json = print_json
@@ -91,7 +96,9 @@ def register_dev_parsers(
         help="No-Xcode mode: device model for --ipsw (e.g. 'iPhone18,2').",
     )
     dev_su.add_argument("--bg", action="store_true", help="Run setup in the background.")
-    dev_su.add_argument("--timeout", type=float, default=1800.0, help="Timeout in seconds.")
+    dev_su.add_argument(
+        "--timeout", type=float, default=None, help="Timeout in seconds (default: 1800)."
+    )
 
     dev_nw = dev_sub.add_parser(
         "new", parents=[json_parent], help="Scaffold a new SwiftUI Apple app project on Linux."
@@ -111,7 +118,9 @@ def register_dev_parsers(
         help="Target platform.",
     )
     dev_bd.add_argument("--release", action="store_true", help="Release build configuration.")
-    dev_bd.add_argument("--timeout", type=float, default=1800.0, help="Build timeout seconds.")
+    dev_bd.add_argument(
+        "--timeout", type=float, default=None, help="Build timeout seconds (default: 1800)."
+    )
 
     dev_rn = dev_sub.add_parser(
         "run", parents=[json_parent], help="Build, install, and launch app on simulator."
@@ -121,7 +130,9 @@ def register_dev_parsers(
     dev_rn.add_argument("--start", action="store_true", help="Boot simulator if stopped.")
     dev_rn.add_argument("--release", action="store_true", help="Release build configuration.")
     dev_rn.add_argument("--no-build", action="store_true", help="Skip rebuild and reuse last .app.")
-    dev_rn.add_argument("--timeout", type=float, default=1800.0, help="Timeout in seconds.")
+    dev_rn.add_argument(
+        "--timeout", type=float, default=None, help="Timeout in seconds (default: 1800)."
+    )
 
     dev_ts = dev_sub.add_parser(
         "test", parents=[json_parent], help="Run app smoke test or XCTest / Swift Testing suite."
@@ -130,7 +141,9 @@ def register_dev_parsers(
     dev_ts.add_argument("--device", default=None, help="Target simulator device name.")
     dev_ts.add_argument("--start", action="store_true", help="Boot simulator if stopped.")
     dev_ts.add_argument("--xctest", action="store_true", help="Run XCTest / Swift Testing tests.")
-    dev_ts.add_argument("--timeout", type=float, default=1800.0, help="Timeout in seconds.")
+    dev_ts.add_argument(
+        "--timeout", type=float, default=None, help="Timeout in seconds (default: 1800)."
+    )
 
     dev_xt = dev_sub.add_parser(
         "xctest", parents=[json_parent], help="Run XCTest / XCUITest bundles on a simulator."
@@ -143,7 +156,9 @@ def register_dev_parsers(
     dev_xt.add_argument("--only-testing", default=None, help="Filter to specific test identifier.")
     dev_xt.add_argument("--json-out", default=None, help="Write detailed JSON report to file.")
     dev_xt.add_argument("--junit-out", default=None, help="Write JUnit XML report to file.")
-    dev_xt.add_argument("--timeout", type=float, default=1800.0, help="Timeout in seconds.")
+    dev_xt.add_argument(
+        "--timeout", type=float, default=None, help="Timeout in seconds (default: 1800)."
+    )
 
     dev_cv = dev_sub.add_parser(
         "convert", parents=[json_parent], help="Convert an .xcodeproj into a Linux xtool package."
@@ -173,7 +188,9 @@ def register_dev_parsers(
     dev_sh.add_argument("--simulator", action="store_true", help="Build simulator bundle instead.")
     dev_sh.add_argument("--mac", action="store_true", help="Ship macOS .app (ship-mac).")
     dev_sh.add_argument("--notarize", action="store_true", help="Notarize & staple macOS .app.")
-    dev_sh.add_argument("--timeout", type=float, default=1800.0, help="Timeout in seconds.")
+    dev_sh.add_argument(
+        "--timeout", type=float, default=None, help="Timeout in seconds (default: 1800)."
+    )
 
     # dev device (USB / RSD / Tailscale real iPhone deploy, LLDB, crash symbolication)
     dev_dv = dev_sub.add_parser(
@@ -230,7 +247,9 @@ def register_dev_parsers(
         default=None,
         help="With --rsd/--over-tailnet: pull and symbolicate crash reports (optional output DIR).",
     )
-    dev_dv_dep.add_argument("--timeout", type=float, default=1800.0, help="Timeout in seconds.")
+    dev_dv_dep.add_argument(
+        "--timeout", type=float, default=None, help="Timeout in seconds (default: 1800)."
+    )
 
     dev_dv_sym = dev_dv_sub.add_parser(
         "symbolicate",
@@ -244,14 +263,18 @@ def register_dev_parsers(
         default=[],
         help="Mach-O binary (thin or fat) to resolve frames against (repeatable).",
     )
-    dev_dv_sym.add_argument("--timeout", type=float, default=60.0, help="Timeout in seconds.")
+    dev_dv_sym.add_argument(
+        "--timeout", type=float, default=None, help="Timeout in seconds (default: 60)."
+    )
 
     dev_dv_tp = dev_dv_sub.add_parser(
         "tailnet-pair",
         parents=[json_parent],
         help="One-time USB RemotePairing setup for Tailscale deploys.",
     )
-    dev_dv_tp.add_argument("--timeout", type=float, default=180.0, help="Timeout in seconds.")
+    dev_dv_tp.add_argument(
+        "--timeout", type=float, default=None, help="Timeout in seconds (default: 180)."
+    )
 
     dev_dv_tn = dev_dv_sub.add_parser(
         "tailnet",
@@ -262,14 +285,18 @@ def register_dev_parsers(
     dev_dv_tn.add_argument("--port", type=int, default=None, help="RemotePairing port.")
     dev_dv_tn.add_argument("--hold", type=int, default=None, help="Seconds to hold tunnel.")
     dev_dv_tn.add_argument("-u", "--udid", default=None, help="Target iPhone UDID.")
-    dev_dv_tn.add_argument("--timeout", type=float, default=3660.0, help="Timeout in seconds.")
+    dev_dv_tn.add_argument(
+        "--timeout", type=float, default=None, help="Timeout in seconds (default: 3660)."
+    )
 
     dev_dv_ls = dev_dv_sub.add_parser(
         "lldb-shadow",
         parents=[json_parent],
         help="Print Swift-expression lldb and iPhoneOS SDK path.",
     )
-    dev_dv_ls.add_argument("--timeout", type=float, default=30.0, help="Timeout in seconds.")
+    dev_dv_ls.add_argument(
+        "--timeout", type=float, default=None, help="Timeout in seconds (default: 30)."
+    )
 
     # dev flutter (build / ship)
     dev_fl = dev_sub.add_parser("flutter", help="Build and ship Flutter iOS apps on Linux.")
@@ -294,7 +321,9 @@ def register_dev_parsers(
         metavar="KEY=VALUE",
         help="Dart define passed as KEY=VALUE (repeatable).",
     )
-    dev_fl_bd.add_argument("--timeout", type=float, default=1800.0, help="Timeout in seconds.")
+    dev_fl_bd.add_argument(
+        "--timeout", type=float, default=None, help="Timeout in seconds (default: 1800)."
+    )
 
     dev_fl_sh = dev_fl_sub.add_parser(
         "ship",
@@ -305,7 +334,9 @@ def register_dev_parsers(
         "project_dir", nargs="?", default=None, help="Flutter project directory."
     )
     dev_fl_sh.add_argument("--upload", action="store_true", help="Upload signed IPA to TestFlight.")
-    dev_fl_sh.add_argument("--timeout", type=float, default=1800.0, help="Timeout in seconds.")
+    dev_fl_sh.add_argument(
+        "--timeout", type=float, default=None, help="Timeout in seconds (default: 1800)."
+    )
 
     # dev pod (CocoaPods passthrough)
     dev_pod = dev_sub.add_parser(
@@ -314,7 +345,9 @@ def register_dev_parsers(
     dev_pod.add_argument(
         "--dir", dest="project_dir", default=None, help="Directory containing Podfile."
     )
-    dev_pod.add_argument("--timeout", type=float, default=600.0, help="Timeout in seconds.")
+    dev_pod.add_argument(
+        "--timeout", type=float, default=None, help="Timeout in seconds (default: 600)."
+    )
     dev_pod.add_argument(
         "pod_args",
         nargs=argparse.REMAINDER,
@@ -327,7 +360,9 @@ def register_dev_parsers(
         parents=[json_parent],
         help="Run no-Xcode iOS toolchain commands (cc, swiftc, swiftui-build, etc.).",
     )
-    dev_ns.add_argument("--timeout", type=float, default=600.0, help="Timeout in seconds.")
+    dev_ns.add_argument(
+        "--timeout", type=float, default=None, help="Timeout in seconds (default: 600)."
+    )
     dev_ns.add_argument(
         "nosdk_cmd",
         choices=(
@@ -358,7 +393,9 @@ def register_dev_parsers(
         parents=[json_parent],
         help="Sign in with an Apple ID (`xtool auth`) for real-iPhone installs.",
     )
-    dev_au.add_argument("--timeout", type=float, default=300.0, help="Timeout in seconds.")
+    dev_au.add_argument(
+        "--timeout", type=float, default=None, help="Timeout in seconds (default: 300)."
+    )
 
     dev_sub.add_parser(
         "env",
@@ -371,8 +408,12 @@ def register_dev_parsers(
     )
 
 
-def handle_dev_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
-
+def handle_dev_command(
+    paths: SimboxPaths,
+    args: argparse.Namespace,
+    *,
+    config: SimboxConfig | None = None,
+) -> int:
     client = _resolve_attr("NativeTurboClient")(paths=paths)
     cmd = args.dev_cmd
 
@@ -383,6 +424,7 @@ def handle_dev_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
 
     if cmd == "setup":
         xip_p = _optional_path(args.xip, "--xip")
+        eff_timeout = resolve_timeout_arg(args.timeout, config=config, default=1800.0)
         msg = client.dev_setup(
             args.step,
             mode=args.mode,
@@ -390,7 +432,7 @@ def handle_dev_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
             ipsw=args.ipsw,
             device_model=args.device,
             background=args.bg,
-            timeout=args.timeout,
+            timeout=eff_timeout,
         )
         if args.json:
             _print_json({"ok": True, "step": args.step, "message": msg})
@@ -409,12 +451,18 @@ def handle_dev_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
 
     if cmd == "build":
         proj = _optional_path(args.project_dir, "project_dir")
+        eff_device = (
+            args.device
+            if args.platform is not None
+            else resolve_native_device_arg(args.device, config=config)
+        )
+        eff_timeout = resolve_timeout_arg(args.timeout, config=config, default=1800.0)
         msg = client.dev_build(
             proj,
-            device=args.device,
+            device=eff_device,
             platform_name=args.platform,
             release=args.release,
-            timeout=args.timeout,
+            timeout=eff_timeout,
         )
         if args.json:
             _print_json({"ok": True, "output": msg})
@@ -424,13 +472,15 @@ def handle_dev_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
 
     if cmd == "run":
         proj = _optional_path(args.project_dir, "project_dir")
+        eff_device = resolve_native_device_arg(args.device, config=config)
+        eff_timeout = resolve_timeout_arg(args.timeout, config=config, default=1800.0)
         msg = client.dev_run(
             proj,
-            device=args.device,
+            device=eff_device,
             start=args.start,
             release=args.release,
             no_build=args.no_build,
-            timeout=args.timeout,
+            timeout=eff_timeout,
         )
         if args.json:
             _print_json({"ok": True, "output": msg})
@@ -440,12 +490,14 @@ def handle_dev_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
 
     if cmd == "test":
         proj = _optional_path(args.project_dir, "project_dir")
+        eff_device = resolve_native_device_arg(args.device, config=config)
+        eff_timeout = resolve_timeout_arg(args.timeout, config=config, default=1800.0)
         passed, msg = client.dev_test(
             proj,
-            device=args.device,
+            device=eff_device,
             start=args.start,
             xctest=args.xctest,
-            timeout=args.timeout,
+            timeout=eff_timeout,
         )
         if args.json:
             _print_json({"ok": passed, "passed": passed, "output": msg})
@@ -454,6 +506,7 @@ def handle_dev_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
         return 0 if passed else 1
 
     if cmd == "xctest":
+        eff_timeout = resolve_timeout_arg(args.timeout, config=config, default=1800.0)
         passed, msg = client.run_xctest(
             args.device,
             spm_dir=_optional_path(args.spm, "--spm"),
@@ -463,7 +516,7 @@ def handle_dev_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
             only_testing=args.only_testing,
             json_out=_optional_path(args.json_out, "--json-out"),
             junit_out=_optional_path(args.junit_out, "--junit-out"),
-            timeout=args.timeout,
+            timeout=eff_timeout,
         )
         if args.json:
             _print_json({"ok": passed, "passed": passed, "device": args.device, "output": msg})
@@ -503,13 +556,14 @@ def handle_dev_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
 
     if cmd == "ship":
         proj = _optional_path(args.project_dir, "project_dir")
+        eff_timeout = resolve_timeout_arg(args.timeout, config=config, default=1800.0)
         msg = client.dev_ship(
             proj,
             upload=args.upload,
             simulator=args.simulator,
             mac=args.mac,
             notarize=args.notarize,
-            timeout=args.timeout,
+            timeout=eff_timeout,
         )
         if args.json:
             _print_json({"ok": True, "output": msg})
@@ -548,6 +602,7 @@ def handle_dev_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
                     else _require_path(str(args.symbolicate), "--symbolicate")
                 )
             interactive = (args.lldb or args.attach) and not args.json
+            eff_timeout = resolve_timeout_arg(args.timeout, config=config, default=1800.0)
             msg = client.dev_device_deploy(
                 proj,
                 lldb=args.lldb,
@@ -560,7 +615,7 @@ def handle_dev_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
                 console=console_val,
                 symbolicate=sym_val,
                 interactive=interactive,
-                timeout=args.timeout,
+                timeout=eff_timeout,
             )
             if args.json:
                 _print_json({"ok": True, "action": "deploy", "output": msg})
@@ -569,10 +624,11 @@ def handle_dev_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
             return 0
         if sub == "symbolicate":
             binaries = [_require_path(b, "--binary") for b in args.binary]
+            eff_timeout = resolve_timeout_arg(args.timeout, config=config, default=60.0)
             msg = client.dev_device_symbolicate(
                 _require_path(args.report, "report"),
                 binaries=binaries,
-                timeout=args.timeout,
+                timeout=eff_timeout,
             )
             if args.json:
                 _print_json({"ok": True, "action": "symbolicate", "output": msg})
@@ -580,9 +636,10 @@ def handle_dev_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
                 _print_output(msg)
             return 0
         if sub == "tailnet-pair":
+            eff_timeout = resolve_timeout_arg(args.timeout, config=config, default=180.0)
             msg = client.dev_device_tailnet_pair(
                 interactive=not args.json,
-                timeout=args.timeout,
+                timeout=eff_timeout,
             )
             if args.json:
                 _print_json({"ok": True, "action": "tailnet-pair", "output": msg})
@@ -590,12 +647,13 @@ def handle_dev_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
                 _print_output(msg)
             return 0
         if sub == "tailnet":
+            eff_timeout = resolve_timeout_arg(args.timeout, config=config, default=3660.0)
             msg = client.dev_device_tailnet(
                 args.host,
                 port=args.port,
                 hold=args.hold,
                 udid=args.udid,
-                timeout=args.timeout,
+                timeout=eff_timeout,
             )
             if args.json:
                 _print_json({"ok": True, "action": "tailnet", "host": args.host, "output": msg})
@@ -603,7 +661,8 @@ def handle_dev_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
                 _print_output(msg)
             return 0
         if sub == "lldb-shadow":
-            msg = client.dev_device_lldb_shadow(timeout=args.timeout)
+            eff_timeout = resolve_timeout_arg(args.timeout, config=config, default=30.0)
+            msg = client.dev_device_lldb_shadow(timeout=eff_timeout)
             if args.json:
                 _print_json({"ok": True, "action": "lldb-shadow", "output": msg})
             else:
@@ -614,19 +673,20 @@ def handle_dev_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
     if cmd == "flutter":
         sub = args.dev_flutter_cmd
         proj = _optional_path(args.project_dir, "project_dir")
+        eff_timeout = resolve_timeout_arg(args.timeout, config=config, default=1800.0)
         if sub == "build":
             msg = client.dev_flutter_build(
                 proj,
                 install=args.install,
                 simulator=args.simulator,
                 dart_defines=args.define,
-                timeout=args.timeout,
+                timeout=eff_timeout,
             )
         elif sub == "ship":
             msg = client.dev_flutter_ship(
                 proj,
                 upload=args.upload,
-                timeout=args.timeout,
+                timeout=eff_timeout,
             )
         else:
             raise SimboxError(f"Unhandled dev flutter subcommand: {sub!r}")
@@ -639,7 +699,8 @@ def handle_dev_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
     if cmd == "pod":
         proj = _optional_path(args.project_dir, "--dir")
         pod_args = _strip_leading_double_dash(args.pod_args)
-        msg = client.dev_pod(pod_args, project_dir=proj, timeout=args.timeout)
+        eff_timeout = resolve_timeout_arg(args.timeout, config=config, default=600.0)
+        msg = client.dev_pod(pod_args, project_dir=proj, timeout=eff_timeout)
         if args.json:
             _print_json({"ok": True, "output": msg})
         else:
@@ -648,7 +709,8 @@ def handle_dev_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
 
     if cmd == "nosdk":
         nosdk_args = _strip_leading_double_dash(args.nosdk_args)
-        msg = client.dev_nosdk(args.nosdk_cmd, nosdk_args, timeout=args.timeout)
+        eff_timeout = resolve_timeout_arg(args.timeout, config=config, default=600.0)
+        msg = client.dev_nosdk(args.nosdk_cmd, nosdk_args, timeout=eff_timeout)
         if args.json:
             _print_json({"ok": True, "command": args.nosdk_cmd, "output": msg})
         else:
@@ -656,7 +718,8 @@ def handle_dev_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
         return 0
 
     if cmd == "auth":
-        msg = client.dev_auth(interactive=not args.json, timeout=args.timeout)
+        eff_timeout = resolve_timeout_arg(args.timeout, config=config, default=300.0)
+        msg = client.dev_auth(interactive=not args.json, timeout=eff_timeout)
         if args.json:
             _print_json({"ok": True, "output": msg})
         else:

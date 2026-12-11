@@ -6,10 +6,11 @@ import argparse
 import contextlib
 import importlib
 import json
+import re
 import sys
 from collections.abc import Iterator
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, overload
 
 from simbox.errors import HostCheckError, SimboxError, SshError, VmError
 from simbox.paths import SimboxPaths
@@ -189,6 +190,38 @@ def parse_kv_pairs(pairs: list[str]) -> dict[str, str]:
     return out
 
 
+_NATIVE_DEVICE_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def resolve_native_device_arg(
+    cli_device: str | None,
+    *,
+    config: SimboxConfig | None = None,
+) -> str | None:
+    """Resolve an optional native x86sim device slug via CLI > SIMBOX_DEVICE > config.toml.
+
+    Non-native config.toml device names (such as macOS simctl display names like
+    ``"iPhone 17 Pro"``) are not forwarded implicitly to native commands, while
+    explicit ``--device`` flags and ``SIMBOX_DEVICE`` values are still passed
+    through unchanged so invalid overrides fail loudly.
+    """
+    from simbox.config import resolve_option
+
+    cfg_device = (
+        config.device
+        if config is not None
+        and config.device is not None
+        and _NATIVE_DEVICE_SLUG_RE.fullmatch(config.device)
+        else None
+    )
+    return resolve_option(
+        cli_device,
+        env_var="SIMBOX_DEVICE",
+        config_value=cfg_device,
+        default=None,
+    )
+
+
 def resolve_vm_name_arg(
     cli_name: str | None,
     *,
@@ -211,6 +244,24 @@ def resolve_vm_name_arg(
     return resolved
 
 
+@overload
+def resolve_timeout_arg(
+    cli_timeout: float | None,
+    *,
+    config: SimboxConfig | None = None,
+    default: float,
+) -> float: ...
+
+
+@overload
+def resolve_timeout_arg(
+    cli_timeout: float | None,
+    *,
+    config: SimboxConfig | None = None,
+    default: None = None,
+) -> float | None: ...
+
+
 def resolve_timeout_arg(
     cli_timeout: float | None,
     *,
@@ -219,9 +270,13 @@ def resolve_timeout_arg(
 ) -> float | None:
     """Resolve a timeout via CLI > SIMBOX_TIMEOUT > config.toml > default."""
     from simbox.config import parse_timeout_env, resolve_option
+    from simbox.core.validate import validate_positive_timeout
+
+    if cli_timeout is not None:
+        return validate_positive_timeout(cli_timeout, "--timeout", error_cls=SimboxError)
 
     return resolve_option(
-        cli_timeout,
+        None,
         env_var="SIMBOX_TIMEOUT",
         config_value=config.timeout if config is not None else None,
         default=default,
