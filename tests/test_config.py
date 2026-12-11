@@ -1,0 +1,131 @@
+"""Unit tests for simbox.config ($XDG_CONFIG_HOME/simbox/config.toml & precedence)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from simbox.config import (
+    SIMBOX_CONFIG_ENV,
+    SimboxConfig,
+    default_config_path,
+    load_config,
+    resolve_option,
+)
+from simbox.errors import SimboxError
+
+
+class TestConfigLoading:
+    def test_missing_default_config_returns_empty(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv(SIMBOX_CONFIG_ENV, raising=False)
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+        assert default_config_path() == tmp_path / "xdg" / "simbox" / "config.toml"
+        cfg = load_config()
+        assert cfg == SimboxConfig()
+
+    def test_explicit_missing_config_raises(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        missing = tmp_path / "does-not-exist.toml"
+        with pytest.raises(SimboxError, match="not found"):
+            load_config(missing)
+
+        monkeypatch.setenv(SIMBOX_CONFIG_ENV, str(missing))
+        with pytest.raises(SimboxError, match="not found"):
+            load_config()
+
+    def test_flat_and_sectioned_config_parsing(self, tmp_path: Path) -> None:
+        cfg_file = tmp_path / "config.toml"
+        cfg_file.write_text(
+            """
+gpu = "nvidia"
+profile = "macos27-arm64"
+vm_name = "macos27"
+device = "iPhone 17 Pro"
+ssh_user = "devuser"
+timeout = 45.5
+
+[upstream]
+x86sim_tag = "v0.12.6"
+reims_tag = "v0.4.0"
+""".strip()
+            + "\n",
+            encoding="utf-8",
+        )
+        cfg = load_config(cfg_file)
+        assert cfg.gpu == "nvidia"
+        assert cfg.profile == "macos27-arm64"
+        assert cfg.vm_name == "macos27"
+        assert cfg.device == "iPhone 17 Pro"
+        assert cfg.ssh_user == "devuser"
+        assert cfg.timeout == 45.5
+        assert cfg.x86sim_tag == "v0.12.6"
+        assert cfg.reims_tag == "v0.4.0"
+        assert cfg.source_path == cfg_file
+        assert cfg.to_dict()["ssh_user"] == "devuser"
+
+    def test_invalid_toml_or_values_raise_simbox_error(self, tmp_path: Path) -> None:
+        bad_toml = tmp_path / "bad.toml"
+        bad_toml.write_text("gpu = [unclosed\n", encoding="utf-8")
+        with pytest.raises(SimboxError, match="Failed to read or parse"):
+            load_config(bad_toml)
+
+        bad_vm = tmp_path / "bad_vm.toml"
+        bad_vm.write_text('vm_name = "../escape"\n', encoding="utf-8")
+        with pytest.raises(SimboxError, match="Invalid"):
+            load_config(bad_vm)
+
+        bad_timeout = tmp_path / "bad_timeout.toml"
+        bad_timeout.write_text("timeout = -5\n", encoding="utf-8")
+        with pytest.raises(SimboxError, match="timeout"):
+            load_config(bad_timeout)
+
+        bad_user = tmp_path / "bad_user.toml"
+        bad_user.write_text('ssh_user = "bad user!"\n', encoding="utf-8")
+        with pytest.raises(SimboxError, match="SSH username"):
+            load_config(bad_user)
+
+    def test_resolve_setting_precedence_cli_env_config_default(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("SIMBOX_TEST_PRECEDENCE", "from-env")
+        assert (
+            resolve_option(
+                cli_value="from-cli",
+                env_var="SIMBOX_TEST_PRECEDENCE",
+                config_value="from-config",
+                default="from-default",
+            )
+            == "from-cli"
+        )
+        assert (
+            resolve_option(
+                cli_value=None,
+                env_var="SIMBOX_TEST_PRECEDENCE",
+                config_value="from-config",
+                default="from-default",
+            )
+            == "from-env"
+        )
+        monkeypatch.delenv("SIMBOX_TEST_PRECEDENCE")
+        assert (
+            resolve_option(
+                cli_value=None,
+                env_var="SIMBOX_TEST_PRECEDENCE",
+                config_value="from-config",
+                default="from-default",
+            )
+            == "from-config"
+        )
+        assert (
+            resolve_option(
+                cli_value=None,
+                env_var="SIMBOX_TEST_PRECEDENCE",
+                config_value=None,
+                default="from-default",
+            )
+            == "from-default"
+        )
