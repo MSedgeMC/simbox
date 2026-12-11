@@ -114,8 +114,11 @@ def load_config(path: Path | None = None) -> SimboxConfig:
     cfg_path = path if path is not None else default_config_path()
 
     try:
-        exists = os.path.lexists(cfg_path)
-    except OSError as exc:
+        os.lstat(cfg_path)
+        exists = True
+    except FileNotFoundError:
+        exists = False
+    except (OSError, ValueError) as exc:
         raise SimboxError(
             f"Failed to inspect simbox config {cfg_path}: {exc}",
             hint="Check directory permissions or unset SIMBOX_CONFIG.",

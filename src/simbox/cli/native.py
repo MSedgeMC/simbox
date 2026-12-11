@@ -772,15 +772,15 @@ def handle_native_command(
         return 0 if report.ready else 1
 
     if args.native_cmd == "gpus":
-        from simbox.config import resolve_option
-
-        eff_device = resolve_option(
-            args.device,
-            env_var="SIMBOX_DEVICE",
-            config_value=config.device if config is not None else None,
-            default=None,
-        )
         if args.gpu_selector is not None:
+            from simbox.config import resolve_option
+
+            eff_device = resolve_option(
+                args.device,
+                env_var="SIMBOX_DEVICE",
+                config_value=config.device if config is not None else None,
+                default=None,
+            )
             if not eff_device:
                 raise SimboxError(
                     "--set requires --device <NAME>",
@@ -788,7 +788,7 @@ def handle_native_command(
                 )
             gpu_report = client.set_gpu(eff_device, args.gpu_selector)
         else:
-            gpu_report = client.list_gpus(device=eff_device)
+            gpu_report = client.list_gpus(device=args.device)
         if args.json:
             _print_json({"ok": True, **gpu_report.to_dict()})
         else:

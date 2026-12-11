@@ -177,3 +177,43 @@ reims_tag = "v0.4.0"
         with patch("simbox.cli.VmManager.show_vm", return_value="VM: myvm\n") as mock_show:
             assert main(["vm", "show"]) == 0
             mock_show.assert_called_once_with("myvm")
+
+        # Non-directory ancestor (ENOTDIR) must fail closed via os.lstat instead of silent empty.
+        not_a_dir = tmp_path / "plainfile"
+        not_a_dir.write_text("x", encoding="utf-8")
+        with pytest.raises(SimboxError, match="Failed to inspect"):
+            load_config(not_a_dir / "config.toml")
+
+        # `native gpus` read-only listing must ignore spaced `config.device`.
+        cfg.write_text('device = "iPhone 17 Pro"\ntimeout = 42.0\n', encoding="utf-8")
+        mock_gpu_rep = MagicMock()
+        mock_gpu_rep.to_dict.return_value = {"gpus": []}
+        with patch(
+            "simbox.cli.NativeSimulatorClient.list_gpus", return_value=mock_gpu_rep
+        ) as mock_gpus:
+            assert main(["native", "gpus", "--json"]) == 0
+            mock_gpus.assert_called_once_with(device=None)
+
+        # `iphone launch` must honor `config.timeout`.
+        with patch("simbox.cli.IphoneBridge.launch_app", return_value="ok\n") as mock_launch:
+            assert main(["iphone", "launch", "myvm", "booted", "com.example.App"]) == 0
+            assert mock_launch.call_args.kwargs["timeout"] == 42.0
+
+        # `vm register` must NOT pass config.profile / config.ssh_user to clobber existing state.
+        cfg.write_text('profile = "macos27-arm64"\nssh_user = "cfguser"\n', encoding="utf-8")
+        existing = MagicMock(
+            name="old-x64",
+            profile="macos26-x64",
+            arch="x86_64",
+            ssh_port=2222,
+            ssh_user="origuser",
+            ssh_identity=None,
+        )
+        existing.to_dict.return_value = {"name": "old-x64"}
+        with (
+            patch("simbox.cli.get_vm_record", return_value=existing),
+            patch("simbox.cli.VmManager.register_existing_vm", return_value=existing) as mock_reg,
+        ):
+            assert main(["vm", "register", "old-x64", "--notes", "updated", "--json"]) == 0
+            assert mock_reg.call_args.kwargs["profile_name"] is None
+            assert mock_reg.call_args.kwargs["ssh_user"] is None

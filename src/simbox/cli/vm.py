@@ -572,21 +572,27 @@ def handle_vm_command(
             if args.identity is not None
             else None
         )
-        reg_profile = resolve_option(
-            args.profile,
-            env_var="SIMBOX_PROFILE",
-            config_value=config.profile if config is not None else None,
-            default=None,
-        )
-        reg_ssh_user = resolve_option(
-            args.ssh_user,
-            env_var="SIMBOX_SSH_USER",
-            config_value=config.ssh_user if config is not None else None,
-            default=None,
+        # Preserve existing state.json / vm.toml auto-detection for profile & ssh_user:
+        # only fall back to SIMBOX_SSH_USER / config.ssh_user when registering a new VM.
+        clean_reg_name = _resolve_attr("validate_vm_name")(args.name)
+        existing_record = _resolve_attr("get_vm_record")(paths, clean_reg_name)
+        reg_ssh_user = (
+            args.ssh_user
+            if args.ssh_user is not None
+            else (
+                None
+                if existing_record is not None
+                else resolve_option(
+                    None,
+                    env_var="SIMBOX_SSH_USER",
+                    config_value=config.ssh_user if config is not None else None,
+                    default=None,
+                )
+            )
         )
         record = mgr.register_existing_vm(
             args.name,
-            profile_name=reg_profile,
+            profile_name=args.profile,
             ssh_port=args.ssh_port,
             ssh_user=reg_ssh_user,
             ssh_identity=reg_identity,

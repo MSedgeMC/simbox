@@ -228,8 +228,8 @@ def register_iphone_parsers(
     iphone_screenshot.add_argument(
         "--timeout",
         type=float,
-        default=60.0,
-        help="Screenshot timeout in seconds per guest command (default: 60).",
+        default=None,
+        help="Screenshot timeout in seconds per guest command (default: SIMBOX_TIMEOUT / 60).",
     )
     _add_ssh_options(iphone_screenshot)
 
@@ -452,31 +452,40 @@ def handle_iphone_command(
         return 0
 
     if args.iphone_cmd == "launch":
+        from simbox.cli.common import resolve_timeout_arg
+
+        eff_timeout = resolve_timeout_arg(args.timeout, config=config)
         launch_kwargs: dict[str, Any] = {}
-        if args.timeout is not None:
-            launch_kwargs["timeout"] = args.timeout
+        if eff_timeout is not None:
+            launch_kwargs["timeout"] = eff_timeout
         if args.no_auto_unwedge:
             launch_kwargs["auto_unwedge"] = False
         _print_output(bridge.launch_app(args.device, args.bundle_id, **launch_kwargs))
         return 0
 
     if args.iphone_cmd == "open-url":
+        from simbox.cli.common import resolve_timeout_arg
+
+        eff_timeout = resolve_timeout_arg(args.timeout, config=config)
         open_kwargs: dict[str, Any] = {}
-        if args.timeout is not None:
-            open_kwargs["timeout"] = args.timeout
+        if eff_timeout is not None:
+            open_kwargs["timeout"] = eff_timeout
         if args.no_auto_unwedge:
             open_kwargs["auto_unwedge"] = False
         _print_output(bridge.open_url(args.device, args.url, **open_kwargs))
         return 0
 
     if args.iphone_cmd == "unwedge":
+        from simbox.cli.common import resolve_timeout_arg
+
+        eff_timeout = resolve_timeout_arg(args.timeout, config=config)
         unwedge_kwargs: dict[str, Any] = {
             "min_age_seconds": args.min_age,
             "max_rss_kb": args.max_rss_kb,
             "include_daemons": args.all_daemons,
         }
-        if args.timeout is not None:
-            unwedge_kwargs["timeout"] = args.timeout
+        if eff_timeout is not None:
+            unwedge_kwargs["timeout"] = eff_timeout
         res = bridge.unwedge_launchers(args.device, **unwedge_kwargs)
         if args.json:
             _print_json({"ok": True, **res.to_dict()})
@@ -521,9 +530,12 @@ def handle_iphone_command(
         return proc.returncode
 
     if args.iphone_cmd == "screenshot":
+        from simbox.cli.common import resolve_timeout_arg
+
         out_path = _require_cli_path(args.out, "--out")
+        eff_timeout = resolve_timeout_arg(args.timeout, config=config, default=60.0)
         if args.display is not None and args.display.lower() == "all":
-            captures = bridge.screenshot_all(args.device, out_path, timeout=args.timeout)
+            captures = bridge.screenshot_all(args.device, out_path, timeout=eff_timeout)
             if args.json:
                 _print_json(
                     {
@@ -543,8 +555,8 @@ def handle_iphone_command(
         shot_kwargs: dict[str, Any] = {}
         if args.display is not None:
             shot_kwargs["display"] = args.display
-        if args.timeout != 60.0:
-            shot_kwargs["timeout"] = args.timeout
+        if eff_timeout is not None and eff_timeout != 60.0:
+            shot_kwargs["timeout"] = eff_timeout
         saved = bridge.screenshot(args.device, out_path, **shot_kwargs)
         if args.json:
             payload: dict[str, Any] = {"ok": True, "path": str(saved)}
@@ -556,9 +568,12 @@ def handle_iphone_command(
         return 0
 
     if args.iphone_cmd == "displays":
+        from simbox.cli.common import resolve_timeout_arg
+
+        eff_timeout = resolve_timeout_arg(args.timeout, config=config)
         displays = (
-            bridge.list_displays(args.device, timeout=args.timeout)
-            if args.timeout is not None
+            bridge.list_displays(args.device, timeout=eff_timeout)
+            if eff_timeout is not None
             else bridge.list_displays(args.device)
         )
         if args.json:
@@ -568,6 +583,9 @@ def handle_iphone_command(
         return 0
 
     if args.iphone_cmd == "display":
+        from simbox.cli.common import resolve_timeout_arg
+
+        eff_timeout = resolve_timeout_arg(args.timeout, config=config)
         has_posture = args.posture is not None
         has_display_or_power = args.display is not None or args.power is not None
         if has_posture and has_display_or_power:
@@ -580,8 +598,8 @@ def handle_iphone_command(
             )
         if has_posture:
             posture_kwargs: dict[str, Any] = {}
-            if args.timeout is not None:
-                posture_kwargs["timeout"] = args.timeout
+            if eff_timeout is not None:
+                posture_kwargs["timeout"] = eff_timeout
             if args.no_wait_boot:
                 posture_kwargs["wait_booted"] = False
             if args.settle is not None:
@@ -605,8 +623,8 @@ def handle_iphone_command(
             )
         power_on = args.power == "on"
         msg = (
-            bridge.set_display_power(args.device, args.display, power_on, timeout=args.timeout)
-            if args.timeout is not None
+            bridge.set_display_power(args.device, args.display, power_on, timeout=eff_timeout)
+            if eff_timeout is not None
             else bridge.set_display_power(args.device, args.display, power_on)
         )
         if args.json:
@@ -623,9 +641,12 @@ def handle_iphone_command(
         return 0
 
     if args.iphone_cmd == "open-ui":
+        from simbox.cli.common import resolve_timeout_arg
+
+        eff_timeout = resolve_timeout_arg(args.timeout, config=config)
         msg = (
-            bridge.open_ui(args.device, timeout=args.timeout)
-            if args.timeout is not None
+            bridge.open_ui(args.device, timeout=eff_timeout)
+            if eff_timeout is not None
             else bridge.open_ui(args.device)
         )
         if args.json:
