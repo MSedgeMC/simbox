@@ -113,7 +113,7 @@ def reims_runtime_dirs() -> list[Path]:
     if env_tmp:
         _append_unique(dirs, Path(env_tmp) / f"reims-ctl-{uid}")
 
-    _append_unique(dirs, Path(f"/tmp/reims-ctl-{uid}"))
+    _append_unique(dirs, Path(f"/tmp/reims-ctl-{uid}"))  # noqa: S108  # short Unix socket fallback dir (0o700, UID-scoped)
     return dirs
 
 

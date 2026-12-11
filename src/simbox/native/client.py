@@ -903,7 +903,8 @@ class NativeSimulatorClient:
                 )
             target_deg = _POSTURE_TO_DEGREES[key]
         else:
-            assert angle is not None
+            if angle is None:
+                raise IphoneBridgeError("Either posture or angle is required")
             if isinstance(angle, bool) or not isinstance(angle, (int, float)):
                 raise IphoneBridgeError(
                     f"angle must be a number between 0 and 180, got {_safe_int_repr(angle)}"
@@ -929,7 +930,7 @@ class NativeSimulatorClient:
             "output": proc.stdout.strip(),
         }
 
-    def screenshot_dual(
+    def screenshot_dual(  # noqa: C901
         self,
         name: str,
         out_path: Path | str,
@@ -1615,7 +1616,8 @@ class NativeSimulatorClient:
                 "output": proc.stdout.strip(),
             }
 
-        assert target is not None
+        if target is None:
+            raise IphoneBridgeError("Tap requires either (x, y) coordinates or a target selector")
         clean_target = _validate_target_selector(target)
         if long_press_ms is not None:
             clean_ms = _validate_int_range(
@@ -1724,9 +1726,8 @@ class NativeSimulatorClient:
                 "output": proc.stdout.strip(),
             }
 
-        if any(c is None for c in coords):
+        if x1 is None or y1 is None or x2 is None or y2 is None:
             raise IphoneBridgeError("Coordinate swipe requires all four of x1, y1, x2, y2")
-        assert x1 is not None and y1 is not None and x2 is not None and y2 is not None
         cx1 = _validate_int_range(x1, label="x1", minimum=0, maximum=16_384)
         cy1 = _validate_int_range(y1, label="y1", minimum=0, maximum=16_384)
         cx2 = _validate_int_range(x2, label="x2", minimum=0, maximum=16_384)

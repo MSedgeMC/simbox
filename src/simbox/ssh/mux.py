@@ -56,7 +56,7 @@ def _ssh_control_dir_candidates() -> list[Path]:
             cand = tmp_path / f"simbox-ssh-{uid}"
             if cand not in candidates:
                 candidates.append(cand)
-    for fallback in (Path(f"/tmp/simbox-ssh-{uid}"), Path(f"/tmp/sbx-{uid}")):
+    for fallback in (Path(f"/tmp/simbox-ssh-{uid}"), Path(f"/tmp/sbx-{uid}")):  # noqa: S108  # short Unix socket fallback dir (0o700, UID-scoped)
         if fallback not in candidates:
             candidates.append(fallback)
     return candidates

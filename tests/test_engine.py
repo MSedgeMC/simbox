@@ -149,7 +149,7 @@ class TestPathsAndAtomicWrites:
         # No stray temp files left behind
         assert sorted(p.name for p in js.parent.iterdir()) == ["hello.txt", "state.json"]
 
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match=r"NaN|JSON"):
             atomic_write_json(js, {"bad": float("nan")})
 
     def test_find_reims_ctl_qemu_and_compile_tool_real_layouts(
@@ -4244,9 +4244,9 @@ esac
         monkeypatch.chdir(cwd_trap)
         monkeypatch.setenv("REIMS_CTL_DATA_DIR", "~simbox_nonexistent_user_999999/data")
         monkeypatch.setenv("XDG_DATA_HOME", str(new_xdg_data))
-        with pytest.raises(ValueError, match="REIMS_CTL_DATA_DIR"):
-            from simbox.paths import reims_data_dir
+        from simbox.paths import reims_data_dir
 
+        with pytest.raises(ValueError, match="REIMS_CTL_DATA_DIR"):
             reims_data_dir()
         assert find_qemu_binary("aarch64", SimboxPaths(home=tmp_path / "simbox_tilde_cwd")) is None
 

@@ -162,7 +162,7 @@ def fetch_github_releases(
         target_url = f"{base_url}?per_page=50" if "?" not in base_url else base_url
 
     validate_https_url(target_url, allowed_hosts=allowed_hosts)
-    req = urllib.request.Request(
+    req = urllib.request.Request(  # noqa: S310  # HTTPS scheme and host validated above
         target_url,
         headers={
             "User-Agent": USER_AGENT,
@@ -230,7 +230,7 @@ def download_https_file(
     import urllib.request
 
     validate_https_url(url, allowed_hosts=allowed_hosts)
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})  # noqa: S310  # validated above
     opener = (opener_factory or build_url_opener)(allowed_hosts)
     deadline = time.monotonic() + timeout
     completed = False

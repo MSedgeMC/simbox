@@ -139,7 +139,7 @@ def read_regular_png_bytes(
     return data, err
 
 
-def parse_and_validate_png_bytes(data: bytes) -> tuple[ParsedPng | None, dict[str, Any]]:
+def parse_and_validate_png_bytes(data: bytes) -> tuple[ParsedPng | None, dict[str, Any]]:  # noqa: C901
     """Validate raw PNG bytes per RFC 2083 (structure, CRCs, zlib, scanline filter bytes)."""
     if len(data) < MIN_PNG_BYTES:
         return None, {"reason": "file_too_small", "file_size": len(data)}
@@ -208,7 +208,8 @@ def parse_and_validate_png_bytes(data: bytes) -> tuple[ParsedPng | None, dict[st
             if seen_trns:
                 return None, {"reason": "duplicate_trns", "file_size": len(data)}
             seen_trns = True
-            assert ihdr is not None
+            if ihdr is None:
+                return None, {"reason": "trns_before_ihdr", "file_size": len(data)}
             bd = ihdr[2]
             ct = ihdr[3]
             max_trns_sample = (1 << bd) - 1 if bd in (1, 2, 4, 8, 16) else None

@@ -187,7 +187,7 @@ def resolve_option[T](
         raw_env = os.environ.get(env_var)
         if raw_env is not None and raw_env.strip():
             if parser is not None:
-                return parser(raw_env.strip())  # type: ignore[no-any-return]
+                return parser(raw_env.strip())
             return raw_env.strip()  # type: ignore[return-value]
     if config_value is not None:
         return config_value

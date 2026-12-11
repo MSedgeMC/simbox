@@ -472,7 +472,7 @@ class GuestSshClient:
                     return False
                 try:
                     check_proc = subprocess.run(
-                        [
+                        [  # noqa: S607  # ssh resolved via PATH intentionally
                             "ssh",
                             "-F",
                             "/dev/null",
@@ -798,7 +798,8 @@ class GuestSshClient:
                 t_err.start()
                 t_err_started = True
 
-                assert proc.stdout is not None
+                if proc.stdout is None:
+                    raise SshError("SSH subprocess was created without a stdout pipe")
                 stdout_fd = proc.stdout.fileno()
                 with contextlib.suppress(OSError):
                     os.set_blocking(stdout_fd, False)
@@ -1060,7 +1061,8 @@ class GuestSshClient:
             timer.start()
             timer_started = True
 
-            assert proc.stdin is not None
+            if proc.stdin is None:
+                raise SshError("SSH subprocess was created without a stdin pipe")
             try:
                 writer(proc.stdin)
             except BrokenPipeError:

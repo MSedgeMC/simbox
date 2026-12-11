@@ -469,7 +469,7 @@ def _is_path_within(candidate: Path, root: Path) -> bool:
     return False
 
 
-def install_engine_from_source(
+def install_engine_from_source(  # noqa: C901
     paths: SimboxPaths,
     ref: str = "master",
     disable_spice: bool | None = None,

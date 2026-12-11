@@ -6688,12 +6688,12 @@ Port:
                 shots_orig.symlink_to(evil_dir)
             return [sys.executable, "-c", py_emit_png]
 
+        bridge_anchor = IphoneBridge(real_ssh)
         with (
             patch.object(real_ssh, "run", return_value=_completed(self.SAMPLE_DUO_ENUMERATE)),
             patch.object(real_ssh, "build_ssh_argv", side_effect=fake_build_argv),
             pytest.raises(IphoneBridgeError, match="moved or was replaced during capture"),
         ):
-            bridge_anchor = IphoneBridge(real_ssh)
             bridge_anchor.screenshot_all(SAMPLE_UDID, shots_orig / "duo.png")
         assert (shots_moved / "duo-cover.png").read_bytes() == b"PRE-SWAP-COVER"
         assert (shots_moved / "duo-inner.png").read_bytes() == b"PRE-SWAP-INNER"
@@ -6855,11 +6855,11 @@ Port:
                 single_orig.symlink_to(single_evil)
             return [sys.executable, "-c", py_emit_png]
 
+        bridge_single = IphoneBridge(real_ssh_single)
         with (
             patch.object(real_ssh_single, "build_ssh_argv", side_effect=swap_on_single_argv),
             pytest.raises(IphoneBridgeError, match="moved or was replaced during capture"),
         ):
-            bridge_single = IphoneBridge(real_ssh_single)
             bridge_single.screenshot(SAMPLE_UDID, single_orig / "one.png")
         assert (single_moved / "one.png").read_bytes() == b"PRE-SWAP-ONE"
         assert list(single_moved.glob(".simbox-*")) == []

@@ -326,7 +326,7 @@ def _unfilter_scanline(
     raise ValueError(f"Unsupported PNG filter type {filter_type}")
 
 
-def _inspect_scanline(
+def _inspect_scanline(  # noqa: C901
     cur_row: bytes,
     *,
     width: int,
@@ -364,7 +364,8 @@ def _inspect_scanline(
         return spread >= early_exit_spread
 
     if color_type == 3:
-        assert palette is not None
+        if palette is None:
+            raise ValueError("Indexed PNG scanline missing PLTE palette")
         pal_len = len(palette)
         trns_len = len(trns_palette) if trns_palette is not None else 0
         if bit_depth == 8:
@@ -1062,7 +1063,8 @@ def run_iphone_smoke_test(
                 f"Simulator screenshot failed non-blank validation ({reason})",
             )
 
-        assert captured_actual is not None and captured_tmp is not None
+        if captured_actual is None or captured_tmp is None:
+            raise IphoneBridgeError("Screenshot capture finished without producing a PNG artifact")
         attempt_note = f" (attempt {capture_attempt})" if capture_attempt > 1 else ""
         steps.append(
             {

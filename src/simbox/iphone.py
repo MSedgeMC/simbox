@@ -1580,7 +1580,7 @@ class IphoneBridge:
         _validate_app_bundle_tree(app_path)
 
         udid = self._resolve_target(target, timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout))
-        remote_tmp = f"/tmp/simbox-app-{secrets.token_hex(8)}"
+        remote_tmp = f"/tmp/simbox-app-{secrets.token_hex(8)}"  # noqa: S108  # remote macOS guest staging dir created with umask 077
         remote_bundle = f"{remote_tmp}/app.app"
         q_tmp = shlex.quote(remote_tmp)
         q_udid = shlex.quote(udid)
@@ -1962,7 +1962,7 @@ class IphoneBridge:
     ) -> tuple[str, tuple[int, int, int, int, int]]:
         staging_name = tmp_name or f".simbox-shot-{os.getpid()}-{secrets.token_hex(6)}.tmp"
         local_tmp = dest_dir / staging_name
-        remote_tmp = f"/tmp/simbox-shot-{secrets.token_hex(8)}.png"
+        remote_tmp = f"/tmp/simbox-shot-{secrets.token_hex(8)}.png"  # noqa: S108  # remote macOS guest screenshot temp created with umask 077
         q_tmp = shlex.quote(remote_tmp)
         q_udid = shlex.quote(udid)
         display_flag = (

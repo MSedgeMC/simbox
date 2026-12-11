@@ -787,7 +787,7 @@ def _read_vm_toml_metadata(vm_dir: Path, *, strict: bool = False) -> dict[str, A
                         if (
                             isinstance(proto, str)
                             and proto in ("tcp", "udp")
-                            and bind in ("127.0.0.1", "0.0.0.0")
+                            and bind in ("127.0.0.1", "0.0.0.0")  # noqa: S104  # allowed QEMU hostfwd bind values
                             and not isinstance(hport, bool)
                             and isinstance(hport, int)
                             and 1 <= hport <= 65535
@@ -1792,7 +1792,8 @@ class VmManager:
 
         ssh_ready_ms: float | None = None
         if wait_ssh:
-            assert ssh_config is not None
+            if ssh_config is None:
+                raise VmError("ssh_config is required when wait_ssh=True")
             from simbox.ssh import GuestSshClient
 
             remaining = deadline - time.monotonic()

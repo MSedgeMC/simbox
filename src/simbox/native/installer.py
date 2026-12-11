@@ -281,7 +281,7 @@ def _fetch_x86sim_releases(
                 f"Timed out querying x86sim GitHub releases after {clean_timeout:.1f}s",
                 hint="Retry or pass --tag <TAG>.",
             )
-        req = urllib.request.Request(
+        req = urllib.request.Request(  # noqa: S310  # HTTPS URL/host validated above
             url,
             headers={
                 "Accept": "application/vnd.github+json",
@@ -371,7 +371,7 @@ def _download_x86sim_file(
         raise EngineInstallError(
             f"Failed to prepare download directory {dest.parent}: {exc}"
         ) from exc
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})  # noqa: S310  # HTTPS URL/host validated above
     opener = _build_url_opener(_ALLOWED_DOWNLOAD_HOSTS)
     deadline = time.monotonic() + clean_timeout
     completed = False
@@ -703,7 +703,8 @@ def install_x86sim(
         failed_dir: Path | None = None
         preserve_backup = False
         try:
-            assert stage_dir is not None
+            if stage_dir is None:
+                raise EngineInstallError("Internal error: staging directory was not created")
             sums_path = stage_dir / "SHA256SUMS"
             _download_x86sim_file(
                 selected.checksums_asset.download_url,
@@ -732,7 +733,7 @@ def install_x86sim(
             actual_sha = verify_sha256(staged_appimage, expected_sha)
             _verify_elf64_x86_64(staged_appimage)
             try:
-                os.chmod(staged_appimage, 0o755)
+                os.chmod(staged_appimage, 0o755)  # noqa: S103  # executable permission for AppImage binary
             except OSError as exc:
                 raise EngineInstallError(
                     f"Failed to mark staged x86sim binary executable: {exc}"
