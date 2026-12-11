@@ -1380,7 +1380,7 @@ class VmManager:
                 ) from exc
         return proc.stdout
 
-    def _resolve_vm_toml_ssh_port(self, clean_name: str) -> VmTomlSshResolution:
+    def resolve_vm_toml_ssh_port(self, clean_name: str) -> VmTomlSshResolution:
         """Resolve a VM's SSH port strictly from `<vm_dir>/vm.toml` via bounded O_NOFOLLOW I/O."""
         try:
             toml_path = self.vm_dir(clean_name) / "vm.toml"
@@ -1408,9 +1408,11 @@ class VmManager:
             return VmTomlSshResolution(port=None)
         return VmTomlSshResolution(port=raw_port)
 
+    _resolve_vm_toml_ssh_port = resolve_vm_toml_ssh_port
+
     def _resolve_vm_ssh_port(self, clean_name: str, *, check_state: bool = True) -> int | None:
         """Resolve a VM's SSH port from state.json, falling back to `<vm_dir>/vm.toml`."""
-        resolution = self._resolve_vm_toml_ssh_port(clean_name)
+        resolution = self.resolve_vm_toml_ssh_port(clean_name)
         if resolution.network_disabled:
             return None
         if check_state:

@@ -380,6 +380,11 @@ def _check_device_rw(name: str, device_path: Path, fix_hint: str) -> CheckResult
     )
 
 
+def check_vulkan() -> tuple[CheckResult, tuple[dict[str, str], ...]]:
+    """Run vulkaninfo --summary and classify discovered Vulkan GPUs."""
+    return _check_vulkan()
+
+
 def _check_vulkan() -> tuple[CheckResult, tuple[dict[str, str], ...]]:
     vulkaninfo = shutil.which("vulkaninfo")
     if not vulkaninfo:
