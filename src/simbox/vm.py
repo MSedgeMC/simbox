@@ -60,7 +60,7 @@ from simbox.profiles import (
 from simbox.qmp import DEFAULT_QMP_TIMEOUT, QmpClient, discover_qmp_socket
 
 if TYPE_CHECKING:
-    from simbox.iphone import SshConfig
+    from simbox.ssh import SshConfig
 
 logger = logging.getLogger(__name__)
 
@@ -1428,7 +1428,7 @@ class VmManager:
             resolved_port = ssh_port if ssh_port is not None else self._resolve_vm_ssh_port(name)
             if resolved_port is None:
                 return
-            from simbox.iphone import close_ssh_masters_for_port
+            from simbox.ssh import close_ssh_masters_for_port
 
             close_ssh_masters_for_port(resolved_port)
         except Exception as exc:
@@ -1791,7 +1791,7 @@ class VmManager:
         ssh_ready_ms: float | None = None
         if wait_ssh:
             assert ssh_config is not None
-            from simbox.iphone import GuestSshClient
+            from simbox.ssh import GuestSshClient
 
             remaining = deadline - time.monotonic()
             if remaining <= 0.0:

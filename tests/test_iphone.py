@@ -409,7 +409,7 @@ class TestSshConfigAndArgvSafety:
                 close_ssh_masters_for_port(2247, timeout=huge)
 
         # Positive ints and subsecond floats remain valid.
-        with patch("simbox.iphone.subprocess.run", return_value=_completed(stdout="ok\n")):
+        with patch("subprocess.run", return_value=_completed(stdout="ok\n")):
             assert client.run("true", timeout=5).stdout == "ok\n"
             assert client.run("true", timeout=0.25).stdout == "ok\n"
 
@@ -1607,14 +1607,14 @@ class TestControlMasterMultiplexing:
             srv.listen(1)
 
             # 1. Clean `-O exit` success returns True.
-            with patch("simbox.iphone.subprocess.run", return_value=_completed()) as mock_run:
+            with patch("subprocess.run", return_value=_completed()) as mock_run:
                 assert client.close_master() is True
             assert "-O" in mock_run.call_args.args[0]
             assert "exit" in mock_run.call_args.args[0]
 
             # 2. Failed `-O exit` + failed `-O check` unlinks dead Unix socket and returns True.
             with patch(
-                "simbox.iphone.subprocess.run",
+                "subprocess.run",
                 side_effect=[
                     _completed(returncode=255, stderr="Control socket connect: refused"),
                     _completed(returncode=255, stderr="Control socket connect: refused"),
@@ -1645,7 +1645,7 @@ class TestControlMasterMultiplexing:
             sock3.bind(str(s_remote_same_port))
             sock3.listen(1)
             with patch(
-                "simbox.iphone.subprocess.run",
+                "subprocess.run",
                 side_effect=[
                     _completed(returncode=255, stderr="dead"),
                     _completed(returncode=255, stderr="dead"),
@@ -1661,7 +1661,7 @@ class TestControlMasterMultiplexing:
 
             # Closing explicitly for host="10.0.0.5" closes ONLY the remote host socket.
             with patch(
-                "simbox.iphone.subprocess.run",
+                "subprocess.run",
                 side_effect=[
                     _completed(returncode=255, stderr="dead"),
                     _completed(returncode=255, stderr="dead"),
@@ -1710,7 +1710,7 @@ class TestControlMasterMultiplexing:
 
             with (
                 patch("simbox.iphone.time.monotonic", side_effect=lambda: clock["t"]),
-                patch("simbox.iphone.subprocess.run", side_effect=fake_run),
+                patch("subprocess.run", side_effect=fake_run),
             ):
                 assert (
                     _close_or_unlink_control_socket(
@@ -1739,7 +1739,7 @@ class TestControlMasterMultiplexing:
                     return _completed(returncode=255, stderr="Control socket connect: refused")
                 return _completed(returncode=0, stdout="ok\n")
 
-            with patch("simbox.iphone.subprocess.run", side_effect=spy_run):
+            with patch("subprocess.run", side_effect=spy_run):
                 assert client.run("true", timeout=0.8, retry_on_stale_mux=True).stdout == "ok\n"
             assert len(recorded_timeouts) == 3
             assert recorded_timeouts[1] <= 0.8
@@ -1790,7 +1790,7 @@ class TestControlMasterMultiplexing:
                         {"XDG_RUNTIME_DIR": str(xdg_root), "TMPDIR": str(tmp_root)},
                     ),
                     patch("simbox.iphone.time.monotonic", side_effect=lambda: clock["t"]),
-                    patch("simbox.iphone._close_or_unlink_control_socket", side_effect=fake_close),
+                    patch("simbox.ssh.mux._close_or_unlink_control_socket", side_effect=fake_close),
                 ):
                     closed = close_ssh_masters_for_port(2287, timeout=1.0)
 
@@ -1824,7 +1824,7 @@ class TestControlMasterMultiplexing:
             # 1. Held lock causes both helpers to return False promptly within timeout without
             # invoking subprocess.run or unlinking the socket.
             t0 = time.monotonic()
-            with patch("simbox.iphone.subprocess.run") as mock_run:
+            with patch("subprocess.run") as mock_run:
                 assert (
                     _close_or_unlink_control_socket(
                         ctrl_path, target="simbox@127.0.0.1", port=2288, timeout=0.12
@@ -1864,8 +1864,8 @@ class TestControlMasterMultiplexing:
             with (
                 patch("simbox.iphone.time.monotonic", side_effect=lambda: clock["t"]),
                 patch("simbox.iphone.time.sleep", side_effect=fake_sleep),
-                patch("simbox.iphone.fcntl.flock", side_effect=deterministic_flock),
-                patch("simbox.iphone.subprocess.run", side_effect=spy_probe),
+                patch("fcntl.flock", side_effect=deterministic_flock),
+                patch("subprocess.run", side_effect=spy_probe),
             ):
                 recovered = client._recover_stale_control_socket(timeout=0.5)
             assert recovered is True
@@ -1897,7 +1897,7 @@ class TestControlMasterMultiplexing:
             mux_err = f"Control socket connect({ctrl_path}): Connection refused"
             with (
                 patch(
-                    "simbox.iphone.subprocess.run",
+                    "subprocess.run",
                     return_value=_completed(returncode=255, stderr=mux_err),
                 ) as mock_run_default,
                 patch.object(
@@ -1914,7 +1914,7 @@ class TestControlMasterMultiplexing:
 
             with (
                 patch(
-                    "simbox.iphone.subprocess.run",
+                    "subprocess.run",
                     return_value=_completed_bytes(returncode=255, stderr=mux_err.encode("utf-8")),
                 ) as mock_bytes_default,
                 patch.object(
@@ -1938,7 +1938,7 @@ class TestControlMasterMultiplexing:
             srv.bind(str(ctrl_path))
             srv.listen(1)
             with patch(
-                "simbox.iphone.subprocess.run",
+                "subprocess.run",
                 side_effect=[
                     _completed(
                         returncode=255,
@@ -1960,7 +1960,7 @@ class TestControlMasterMultiplexing:
             srv_b.bind(str(ctrl_path))
             srv_b.listen(1)
             with patch(
-                "simbox.iphone.subprocess.run",
+                "subprocess.run",
                 side_effect=[
                     _completed_bytes(
                         returncode=255,
@@ -1989,7 +1989,7 @@ class TestControlMasterMultiplexing:
             ):
                 with (
                     patch(
-                        "simbox.iphone.subprocess.run",
+                        "subprocess.run",
                         return_value=_completed(returncode=255, stderr=no_retry_stderr),
                     ) as mock_no_retry,
                     patch.object(
@@ -2006,7 +2006,7 @@ class TestControlMasterMultiplexing:
 
                 with (
                     patch(
-                        "simbox.iphone.subprocess.run",
+                        "subprocess.run",
                         return_value=_completed_bytes(
                             returncode=255, stderr=no_retry_stderr.encode("utf-8")
                         ),
@@ -2130,7 +2130,7 @@ class TestControlMasterMultiplexing:
                 new_ino_holder["ino"] = os.lstat(ctrl_path).st_ino
                 return _completed(returncode=255, stderr="stale")
 
-            with patch("simbox.iphone.subprocess.run", side_effect=replace_during_check):
+            with patch("subprocess.run", side_effect=replace_during_check):
                 assert client._recover_stale_control_socket(timeout=2.0) is False
 
             assert os.path.lexists(ctrl_path)
@@ -2165,7 +2165,7 @@ class TestControlMasterMultiplexing:
                 new_ino2_holder["ino"] = os.lstat(ctrl_path).st_ino
                 return _completed(returncode=255, stderr="stale")
 
-            with patch("simbox.iphone.subprocess.run", side_effect=replace_during_close_check):
+            with patch("subprocess.run", side_effect=replace_during_close_check):
                 assert (
                     _close_or_unlink_control_socket(
                         ctrl_path, target="simbox@127.0.0.1", port=2253, timeout=2.0
@@ -2294,7 +2294,7 @@ class TestControlMasterMultiplexing:
                     return _completed(returncode=255, stderr="dead")
                 return _completed(returncode=0, stdout="ok-pinned\n")
 
-            with patch("simbox.iphone.subprocess.run", side_effect=fake_run):
+            with patch("subprocess.run", side_effect=fake_run):
                 proc = client.run("echo pinned", retry_on_stale_mux=True)
 
             assert proc.stdout == "ok-pinned\n"
@@ -2317,17 +2317,15 @@ class TestControlMasterMultiplexing:
         # file placed at XDG_RUNTIME_DIR/simbox-ssh) across copy_to_guest and run_bytes.
         xdg_mux.write_text("not-a-dir", encoding="utf-8")
         try:
-            with patch("simbox.iphone.subprocess.run", return_value=_completed()) as mock_scp:
+            with patch("subprocess.run", return_value=_completed()) as mock_scp:
                 client.copy_to_guest(local_src, "/tmp/upload.txt")
             assert f'ControlPath="{expected_fallback}"' in mock_scp.call_args.args[0]
 
-            with patch("simbox.iphone.subprocess.run", return_value=_completed()) as mock_dl:
+            with patch("subprocess.run", return_value=_completed()) as mock_dl:
                 client.copy_from_guest("/tmp/upload.txt", tmp_path / "dl.txt")
             assert f'ControlPath="{expected_fallback}"' in mock_dl.call_args.args[0]
 
-            with patch(
-                "simbox.iphone.subprocess.run", return_value=_completed_bytes(stdout=b"ok")
-            ) as mock_bytes:
+            with patch("subprocess.run", return_value=_completed_bytes(stdout=b"ok")) as mock_bytes:
                 client.run_bytes("true")
             assert f'ControlPath="{expected_fallback}"' in mock_bytes.call_args.args[0]
         finally:
@@ -2374,14 +2372,14 @@ class TestControlMasterMultiplexing:
                         srv.bind(str(resolved))
                         srv.listen(1)
                         with patch(
-                            "simbox.iphone.subprocess.run",
+                            "subprocess.run",
                             return_value=_completed(returncode=0),
                         ) as mock_exit:
                             assert client.close_master() is True
                         assert f'ControlPath="{resolved}"' in mock_exit.call_args.args[0]
 
                         with patch(
-                            "simbox.iphone.subprocess.run",
+                            "subprocess.run",
                             return_value=_completed(returncode=0),
                         ) as mock_port_exit:
                             assert close_ssh_masters_for_port(2299) == 1
@@ -2433,14 +2431,14 @@ class TestControlMasterMultiplexing:
                     # Both close_master() and close_ssh_masters_for_port() must STILL locate and
                     # close the TMPDIR fallback socket!
                     with patch(
-                        "simbox.iphone.subprocess.run",
+                        "subprocess.run",
                         return_value=_completed(returncode=0),
                     ) as mock_close_master:
                         assert client.close_master() is True
                     assert f'ControlPath="{fallback_sock}"' in mock_close_master.call_args.args[0]
 
                     with patch(
-                        "simbox.iphone.subprocess.run",
+                        "subprocess.run",
                         return_value=_completed(returncode=0),
                     ) as mock_close_port:
                         assert close_ssh_masters_for_port(2298) == 1
@@ -2458,28 +2456,28 @@ class TestControlMasterMultiplexing:
             SshConfig(port=2249, known_hosts_file=tmp_path / "kh", multiplex=False)
         )
         with (
-            patch("simbox.iphone.subprocess.run", side_effect=FileNotFoundError("No ssh")),
+            patch("subprocess.run", side_effect=FileNotFoundError("No ssh")),
             pytest.raises(SshError) as exc_run,
         ):
             client.run("true")
         assert "Install the OpenSSH client ('ssh'/'scp') on the host." in exc_run.value.hint
 
         with (
-            patch("simbox.iphone.subprocess.run", side_effect=FileNotFoundError("No ssh")),
+            patch("subprocess.run", side_effect=FileNotFoundError("No ssh")),
             pytest.raises(SshError) as exc_bytes,
         ):
             client.run_bytes("true")
         assert "Install the OpenSSH client ('ssh'/'scp') on the host." in exc_bytes.value.hint
 
         with (
-            patch("simbox.iphone.subprocess.Popen", side_effect=FileNotFoundError("No ssh")),
+            patch("subprocess.Popen", side_effect=FileNotFoundError("No ssh")),
             pytest.raises(SshError) as exc_stream,
         ):
             client.run_stream_stdin("true", lambda _fh: None)
         assert "Install the OpenSSH client ('ssh'/'scp') on the host." in exc_stream.value.hint
 
         with (
-            patch("simbox.iphone.subprocess.Popen", side_effect=FileNotFoundError("No ssh")),
+            patch("subprocess.Popen", side_effect=FileNotFoundError("No ssh")),
             pytest.raises(SshError) as exc_out_file,
         ):
             client.run_stdout_to_file("true", tmp_path / "missing-ssh.bin", max_bytes=1024)
@@ -2671,7 +2669,7 @@ class TestControlMasterMultiplexing:
         t0_shifted = shifted_monotonic()
         with (
             patch.object(client, "build_ssh_argv", return_value=[sys.executable, "-c", py_sigign]),
-            patch("simbox.iphone.subprocess.Popen", side_effect=wait_ready_popen),
+            patch("subprocess.Popen", side_effect=wait_ready_popen),
             patch("simbox.iphone.time.monotonic", side_effect=shifted_monotonic),
             pytest.raises(SshError, match="timed out"),
         ):
@@ -2741,7 +2739,7 @@ class TestControlMasterMultiplexing:
 
         # (e) Missing ssh binary also leaves existing dest untouched and cleans up temp file.
         with (
-            patch("simbox.iphone.subprocess.Popen", side_effect=FileNotFoundError("No ssh")),
+            patch("subprocess.Popen", side_effect=FileNotFoundError("No ssh")),
             pytest.raises(SshError, match="Failed to run"),
         ):
             client.run_stdout_to_file("ignored", existing, max_bytes=4096, timeout=5.0)
@@ -2761,7 +2759,7 @@ class TestControlMasterMultiplexing:
         dir_dest = tmp_path / "dest-dir"
         dir_dest.mkdir()
 
-        with patch("simbox.iphone.subprocess.Popen") as mock_popen:
+        with patch("subprocess.Popen") as mock_popen:
             with pytest.raises(SshError, match="not a regular file"):
                 client.run_stdout_to_file("ignored", fifo_path, max_bytes=1024, timeout=2.0)
             with pytest.raises(SshError, match="must not be a symlink"):
@@ -2842,7 +2840,7 @@ class TestControlMasterMultiplexing:
                 patch.object(
                     client, "build_ssh_argv", return_value=[sys.executable, "-c", py_bg_stderr]
                 ),
-                patch("simbox.iphone.subprocess.Popen", side_effect=wait_err_popen),
+                patch("subprocess.Popen", side_effect=wait_err_popen),
                 patch("simbox.iphone.time.monotonic", side_effect=shifted_err_monotonic),
                 pytest.raises(SshError, match="timed out"),
             ):
@@ -2887,7 +2885,7 @@ class TestControlMasterMultiplexing:
                 patch.object(
                     client, "build_ssh_argv", return_value=[sys.executable, "-c", py_bg_both]
                 ),
-                patch("simbox.iphone.subprocess.Popen", side_effect=wait_both_popen),
+                patch("subprocess.Popen", side_effect=wait_both_popen),
                 patch("simbox.iphone.time.monotonic", side_effect=shifted_both_monotonic),
                 pytest.raises(SshError, match="timed out"),
             ):
@@ -2910,7 +2908,7 @@ class TestControlMasterMultiplexing:
         with (
             patch.object(client, "build_ssh_argv", return_value=[sys.executable, "-c", py_short]),
             patch(
-                "simbox.iphone.selectors.DefaultSelector",
+                "selectors.DefaultSelector",
                 side_effect=OSError("EMFILE: too many open files"),
             ),
             pytest.raises(SshError, match="failed while reading process output"),
@@ -7426,7 +7424,7 @@ Port:
             # Fail closed when shared flock cannot be acquired (never fall back to process lock).
             with (
                 patch(
-                    "simbox.iphone.fcntl.flock",
+                    "fcntl.flock",
                     side_effect=OSError(errno.ENOLCK, "no locks available"),
                 ),
                 pytest.raises(IphoneBridgeError, match="Failed to acquire shared screenshot"),
