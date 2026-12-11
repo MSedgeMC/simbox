@@ -108,21 +108,83 @@ class TestParsersAndValidators:
                             "isAvailable": True,
                         },
                         {
+                            "udid": "   ",
+                            "name": "iPhone Blank UDID",
+                            "state": "Shutdown",
+                            "isAvailable": True,
+                        },
+                        {
+                            "udid": SAMPLE_UDID,
+                            "name": "   ",
+                            "state": "Shutdown",
+                            "isAvailable": True,
+                        },
+                        {
                             "udid": SAMPLE_UDID_2,
                             "name": "iPhone 19",
                             "state": None,
                             "isAvailable": "false",
+                        },
+                        {
+                            "udid": SAMPLE_UDID,
+                            "name": "iPhone Whitespace State",
+                            "state": "   ",
+                            "isAvailable": True,
                         },
                     ]
                 }
             }
         )
         devices = parse_simctl_devices(sample)
-        assert len(devices) == 1
+        assert len(devices) == 2
         assert devices[0].udid == SAMPLE_UDID_2
         assert devices[0].name == "iPhone 19"
         assert devices[0].state == "Unknown"
         assert devices[0].is_available is False
+        assert devices[1].udid == SAMPLE_UDID
+        assert devices[1].name == "iPhone Whitespace State"
+        assert devices[1].state == "Unknown"
+        assert devices[1].is_available is True
+
+    @pytest.mark.parametrize(
+        ("extra_fields", "expected_available"),
+        [
+            ({"availability": "(available)"}, True),
+            ({"availability": "available"}, True),
+            ({"availability": " (Available) "}, True),
+            ({"availability": "(unavailable, runtime profile not found)"}, False),
+            ({"availability": "   "}, False),
+            ({"availability": "false"}, False),
+            ({"availability": "(not available)"}, False),
+            ({"availability": 123}, False),
+            ({"isAvailable": "false", "availability": "(available)"}, False),
+            ({"isAvailable": 0, "availability": "(available)"}, False),
+            ({"isAvailable": 1, "availability": "(available)"}, False),
+            ({"isAvailable": None, "availability": "(available)"}, True),
+        ],
+    )
+    def test_parse_simctl_devices_availability_fail_closed(
+        self,
+        extra_fields: dict[str, object],
+        expected_available: bool,
+    ) -> None:
+        sample = json.dumps(
+            {
+                "devices": {
+                    "com.apple.CoreSimulator.SimRuntime.iOS-27-2": [
+                        {
+                            "udid": SAMPLE_UDID,
+                            "name": "iPhone Test",
+                            "state": "Shutdown",
+                            **extra_fields,
+                        }
+                    ]
+                }
+            }
+        )
+        devices = parse_simctl_devices(sample)
+        assert len(devices) == 1
+        assert devices[0].is_available is expected_available
 
     def test_parse_guest_environment_probe_and_json(self) -> None:
         probe_out = (
