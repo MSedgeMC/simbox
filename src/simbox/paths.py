@@ -1,14 +1,17 @@
 from __future__ import annotations
 
-import json
 import os
 import shutil
-import stat
-import tempfile
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+
+from simbox.core.fs import (
+    atomic_write_json,
+    atomic_write_text,
+    fsync_dir,
+)
+from simbox.core.validate import is_executable_file
 
 SIMBOX_HOME_ENV = "SIMBOX_HOME"
 SIMBOX_X86SIM_BIN_ENV = "SIMBOX_X86SIM_BIN"
@@ -110,7 +113,7 @@ def reims_runtime_dirs() -> list[Path]:
     if env_tmp:
         _append_unique(dirs, Path(env_tmp) / f"reims-ctl-{uid}")
 
-    _append_unique(dirs, Path(f"/tmp/reims-ctl-{uid}"))
+    _append_unique(dirs, Path(f"/tmp/reims-ctl-{uid}"))  # noqa: S108  # short Unix socket fallback dir (0o700, UID-scoped)
     return dirs
 
 
@@ -259,8 +262,8 @@ class SimboxPaths:
             directory.mkdir(parents=True, exist_ok=True)
 
 
-def _is_executable_file(path: Path) -> bool:
-    return path.is_file() and os.access(path, os.X_OK)
+_is_executable_file = is_executable_file
+_fsync_dir = fsync_dir
 
 
 def _append_unique(items: list[Path], candidate: Path) -> None:
@@ -441,68 +444,27 @@ def find_x86sim_binary(paths: SimboxPaths | None = None) -> Path | None:
     return None
 
 
-def _fsync_dir(directory: Path) -> None:
-    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-    try:
-        dir_fd = os.open(directory, flags)
-    except OSError:
-        return
-    try:
-        os.fsync(dir_fd)
-    except OSError:
-        pass
-    finally:
-        os.close(dir_fd)
-
-
-def atomic_write_text(
-    path: Path,
-    content: str,
-    *,
-    encoding: str = "utf-8",
-    mode: int | None = None,
-) -> None:
-    """Atomically write UTF-8 text via a same-directory temp file and os.replace."""
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    effective_mode = mode
-    if effective_mode is None:
-        try:
-            effective_mode = stat.S_IMODE(target.stat().st_mode)
-        except FileNotFoundError:
-            effective_mode = None
-
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding=encoding,
-            dir=target.parent,
-            prefix=f".{target.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            tmp_path = Path(handle.name)
-            handle.write(content)
-            handle.flush()
-            os.fsync(handle.fileno())
-        if effective_mode is not None:
-            os.chmod(tmp_path, effective_mode)
-        os.replace(tmp_path, target)
-        tmp_path = None
-        _fsync_dir(target.parent)
-    finally:
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
-
-
-def atomic_write_json(
-    path: Path,
-    payload: Any,
-    *,
-    indent: int = 2,
-    mode: int | None = None,
-) -> None:
-    """Atomically serialize payload as formatted JSON and write it to path."""
-    serialized = json.dumps(payload, indent=indent, sort_keys=True, allow_nan=False) + "\n"
-    atomic_write_text(path, serialized, mode=mode)
+__all__ = [
+    "REIMS_CTL_CONFIG_DIR_ENV",
+    "REIMS_CTL_DATA_DIR_ENV",
+    "SIMBOX_HOME_ENV",
+    "SIMBOX_X86SIM_BIN_ENV",
+    "XDG_CONFIG_HOME_ENV",
+    "XDG_DATA_HOME_ENV",
+    "XDG_RUNTIME_DIR_ENV",
+    "SimboxPaths",
+    "atomic_write_json",
+    "atomic_write_text",
+    "find_engine_tool",
+    "find_qemu_binary",
+    "find_reims_ctl",
+    "find_x86sim_binary",
+    "fsync_dir",
+    "is_generic_system_root",
+    "lookup_reims_vm_dir",
+    "reims_config_dir",
+    "reims_data_dir",
+    "reims_runtime_dirs",
+    "xdg_config_home",
+    "xdg_data_home",
+]

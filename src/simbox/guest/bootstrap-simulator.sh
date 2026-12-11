@@ -35,6 +35,7 @@ done
 
 MACOS_VERSION="$(sw_vers -productVersion </dev/null 2>/dev/null || echo "")"
 MACOS_BUILD="$(sw_vers -buildVersion </dev/null 2>/dev/null || echo "")"
+# shellcheck disable=SC2217 # Explicit </dev/null protects piped `bash -s --` stdin.
 ARCH="$(uname -m </dev/null 2>/dev/null || echo "")"
 XCODE_PATH="$(xcode-select -p </dev/null 2>/dev/null || echo "")"
 XCODE_VERSION=""

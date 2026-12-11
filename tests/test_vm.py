@@ -637,7 +637,7 @@ class TestVmManager:
             patch("simbox.vm.subprocess.run", return_value=_completed("ok\n")),
             patch("simbox.vm.discover_qmp_socket", return_value=tmp_path / "qmp.sock"),
             patch("simbox.vm.QmpClient", return_value=fake_qmp),
-            patch("simbox.iphone.close_ssh_masters_for_port") as mock_close,
+            patch("simbox.ssh.close_ssh_masters_for_port") as mock_close,
         ):
             mgr.stop_vm("mac27")
             mgr.pause_vm_qmp("mac27")
@@ -657,7 +657,7 @@ class TestVmManager:
         with (
             patch("simbox.vm.subprocess.run", return_value=_completed("ok\n")),
             patch(
-                "simbox.iphone.close_ssh_masters_for_port",
+                "simbox.ssh.close_ssh_masters_for_port",
                 side_effect=RuntimeError("cleanup boom"),
             ),
         ):
@@ -687,7 +687,7 @@ class TestVmManager:
             patch("simbox.vm.subprocess.run", return_value=_completed("ok\n")),
             patch("simbox.vm.discover_qmp_socket", return_value=tmp_path / "qmp.sock"),
             patch("simbox.vm.QmpClient", return_value=fake_qmp),
-            patch("simbox.iphone.close_ssh_masters_for_port") as mock_close,
+            patch("simbox.ssh.close_ssh_masters_for_port") as mock_close,
         ):
             mgr.stop_vm("reims-only")
             mgr.pause_vm_qmp("reims-only")
@@ -705,7 +705,7 @@ class TestVmManager:
 
         with (
             patch("simbox.vm.subprocess.run", side_effect=fake_delete_run),
-            patch("simbox.iphone.close_ssh_masters_for_port") as mock_close_del,
+            patch("simbox.ssh.close_ssh_masters_for_port") as mock_close_del,
         ):
             assert mgr.delete_vm("reims-only") == "deleted\n"
         assert not vm_toml.exists()
@@ -729,7 +729,7 @@ class TestVmManager:
                 patch("simbox.vm.subprocess.run", return_value=_completed("ok\n")),
                 patch("simbox.vm.discover_qmp_socket", return_value=tmp_path / "qmp.sock"),
                 patch("simbox.vm.QmpClient", return_value=fake_qmp),
-                patch("simbox.iphone.close_ssh_masters_for_port") as mock_noop,
+                patch("simbox.ssh.close_ssh_masters_for_port") as mock_noop,
             ):
                 assert mgr.stop_vm("reims-only") == "ok\n"
                 mgr.pause_vm_qmp("reims-only")

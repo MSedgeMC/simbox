@@ -1212,7 +1212,7 @@ class TestArm64TcgDoctorCheck:
         manifest_path.write_text('{"source": "source", "tcg_tb_size_mb": 2048}', encoding="utf-8")
         with (
             patch("simbox.doctor.platform.machine", return_value="x86_64"),
-            patch("simbox.engine.json.loads", side_effect=RecursionError("max recursion depth")),
+            patch("json.loads", side_effect=RecursionError("max recursion depth")),
         ):
             res_nested_mock = _check_arm64_tcg(paths)
         assert res_nested_mock.severity is Severity.OK
@@ -1603,7 +1603,7 @@ class TestArm64TcgDoctorCheck:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         from simbox.doctor import _check_arm64_tcg, _check_vm_storage
-        from simbox.engine import _hash_regular_file_sha256
+        from simbox.engine.status import _hash_regular_file_sha256
         from simbox.paths import reims_config_dir, reims_data_dir
 
         paths = SimboxPaths(home=tmp_path / "simbox_r4")
@@ -1951,7 +1951,10 @@ class TestArm64TcgDoctorCheck:
 
         from simbox.doctor import _check_arm64_tcg, _check_vm_storage, _collect_reims_vm_dirs
         from simbox.errors import VmError
-        from simbox.optimize import _classify_toml_table_header, update_vm_toml_cpu_flags
+        from simbox.optimize.toml_config import (
+            _classify_toml_table_header,
+            update_vm_toml_cpu_flags,
+        )
         from simbox.paths import is_generic_system_root
 
         paths = SimboxPaths(home=tmp_path / "simbox_r5")

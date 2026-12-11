@@ -22,7 +22,6 @@ from simbox.optimize import (
     RECOMMENDED_MESA_SHADER_CACHE_MAX_SIZE,
     SAFE_X86_EXTRA_CPU_FLAGS,
     PinResult,
-    _arg_references_pidfile,
     detect_btrfs_nocomp,
     discover_physical_core_cpus,
     has_external_disk_snapshots,
@@ -34,6 +33,7 @@ from simbox.optimize import (
     update_vm_toml_cpu_flags,
     vm_lifecycle_lock,
 )
+from simbox.optimize.pinning import _arg_references_pidfile
 from simbox.paths import SimboxPaths
 from simbox.vm import VmManager
 
@@ -147,14 +147,14 @@ class TestBtrfsHelpers:
             return 0
 
         with (
-            patch("simbox.optimize.sys.platform", "linux"),
-            patch("simbox.optimize.fcntl.ioctl", side_effect=fake_ioctl_set),
+            patch("sys.platform", "linux"),
+            patch("fcntl.ioctl", side_effect=fake_ioctl_set),
         ):
             assert detect_btrfs_nocomp(disk) is True
 
         with (
-            patch("simbox.optimize.sys.platform", "linux"),
-            patch("simbox.optimize.fcntl.ioctl", side_effect=fake_ioctl_clear_with_high_garbage),
+            patch("sys.platform", "linux"),
+            patch("fcntl.ioctl", side_effect=fake_ioctl_clear_with_high_garbage),
         ):
             assert detect_btrfs_nocomp(disk) is False
 
@@ -170,13 +170,13 @@ class TestBtrfsHelpers:
         assert detect_btrfs_nocomp(tmp_path) is None
         assert detect_btrfs_nocomp(tmp_path / "missing") is None
 
-        with patch("simbox.optimize.sys.platform", "darwin"):
+        with patch("sys.platform", "darwin"):
             assert detect_btrfs_nocomp(disk) is None
 
         with (
-            patch("simbox.optimize.sys.platform", "linux"),
+            patch("sys.platform", "linux"),
             patch(
-                "simbox.optimize.fcntl.ioctl",
+                "fcntl.ioctl",
                 side_effect=OSError(errno.ENOTTY, "Inappropriate ioctl"),
             ),
         ):
@@ -196,15 +196,15 @@ class TestBtrfsHelpers:
             set_btrfs_compression_none(Path("bad\x00path"))
 
         with (
-            patch("simbox.optimize.shutil.which", return_value=None),
+            patch("shutil.which", return_value=None),
             pytest.raises(VmError, match="btrfs command not found"),
         ):
             set_btrfs_compression_none(disk)
 
         fake_ok = subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
         with (
-            patch("simbox.optimize.shutil.which", return_value="/usr/bin/btrfs"),
-            patch("simbox.optimize.subprocess.run", return_value=fake_ok) as mock_run,
+            patch("shutil.which", return_value="/usr/bin/btrfs"),
+            patch("subprocess.run", return_value=fake_ok) as mock_run,
         ):
             assert set_btrfs_compression_none(disk) is True
             argv = mock_run.call_args.args[0]
@@ -257,7 +257,7 @@ class TestBtrfsHelpers:
         # 4. PermissionError on lstat fails closed (while FileNotFoundError returns False)
         vm_perm = tmp_path / "vm_perm"
         vm_perm.mkdir()
-        with patch("simbox.optimize.os.lstat", side_effect=PermissionError("denied")):
+        with patch("os.lstat", side_effect=PermissionError("denied")):
             assert has_external_disk_snapshots(vm_perm) is True
 
         # 5. PermissionError on <snap>/disks lstat fails closed
@@ -270,7 +270,7 @@ class TestBtrfsHelpers:
                 raise PermissionError("cannot stat disks")
             return real_lstat(p)
 
-        with patch("simbox.optimize.os.lstat", side_effect=deny_disks):
+        with patch("os.lstat", side_effect=deny_disks):
             assert has_external_disk_snapshots(vm_perm_disks) is True
 
 
@@ -368,8 +368,8 @@ class TestTopologyPidAndPinning:
 
         with (
             patch.object(mgr, "qmp_session", return_value=fake_qmp),
-            patch("simbox.optimize.os.sched_getaffinity", return_value=set(range(16))),
-            patch("simbox.optimize.os.sched_setaffinity", side_effect=fake_setaffinity),
+            patch("os.sched_getaffinity", return_value=set(range(16))),
+            patch("os.sched_setaffinity", side_effect=fake_setaffinity),
         ):
             res = pin_vm_threads(mgr, "macos26", sysfs_cpu_root=sysfs_root, proc_root=proc_root)
 
@@ -447,9 +447,9 @@ class TestTopologyPidAndPinning:
         # 1. TOCTOU: PID changes/exits after query_cpus -> raises VmError, no setaffinity called
         fake_qmp.query_cpus.return_value = [{"cpu-index": 0, "thread-id": 5001}]
         with (
-            patch("simbox.optimize.resolve_live_vm_pid", side_effect=[5000, None]),
+            patch("simbox.optimize.pinning.resolve_live_vm_pid", side_effect=[5000, None]),
             patch.object(mgr, "qmp_session", return_value=fake_qmp),
-            patch("simbox.optimize.os.sched_setaffinity") as mock_aff,
+            patch("os.sched_setaffinity") as mock_aff,
             pytest.raises(VmError, match="exited or changed"),
         ):
             pin_vm_threads(mgr, "macos26", sysfs_cpu_root=sysfs_root, proc_root=proc_root)
@@ -459,7 +459,7 @@ class TestTopologyPidAndPinning:
         fake_qmp.query_cpus.return_value = [{"cpu-index": 0, "thread-id": 9999}]
         with (
             patch.object(mgr, "qmp_session", return_value=fake_qmp),
-            patch("simbox.optimize.os.sched_setaffinity") as mock_aff,
+            patch("os.sched_setaffinity") as mock_aff,
             pytest.raises(VmError, match="does not belong to QEMU PID 5000"),
         ):
             pin_vm_threads(mgr, "macos26", sysfs_cpu_root=sysfs_root, proc_root=proc_root)
@@ -474,9 +474,9 @@ class TestTopologyPidAndPinning:
         aff_log: list[tuple[int, set[int]]] = []
         with (
             patch.object(mgr, "qmp_session") as mock_open_qmp,
-            patch("simbox.optimize.os.sched_getaffinity", return_value=set(range(16))),
+            patch("os.sched_getaffinity", return_value=set(range(16))),
             patch(
-                "simbox.optimize.os.sched_setaffinity",
+                "os.sched_setaffinity",
                 side_effect=lambda tid, cpus: aff_log.append((tid, set(cpus))),
             ),
         ):
@@ -493,8 +493,8 @@ class TestTopologyPidAndPinning:
             {"cpu-index": 1, "thread-id": 5002},
         ]
         with (
-            patch("simbox.optimize.os.sched_getaffinity", return_value={0}),
-            patch("simbox.optimize.os.sched_setaffinity"),
+            patch("os.sched_getaffinity", return_value={0}),
+            patch("os.sched_setaffinity"),
         ):
             res_1cpu = pin_vm_threads(
                 mgr, "macos26", sysfs_cpu_root=sysfs_root, proc_root=proc_root, qmp=fake_qmp
@@ -504,8 +504,8 @@ class TestTopologyPidAndPinning:
 
         # Saturated 2-core (2 logical CPUs) host: all CPUs consumed by vCPUs -> io_cpus = all
         with (
-            patch("simbox.optimize.os.sched_getaffinity", return_value={0, 1}),
-            patch("simbox.optimize.os.sched_setaffinity"),
+            patch("os.sched_getaffinity", return_value={0, 1}),
+            patch("os.sched_setaffinity"),
         ):
             res_sat = pin_vm_threads(
                 mgr, "macos26", sysfs_cpu_root=sysfs_root, proc_root=proc_root, qmp=fake_qmp
@@ -516,8 +516,8 @@ class TestTopologyPidAndPinning:
         # 5. AttributeError and OSError from sched_setaffinity translate cleanly to VmError
         for exc_obj in (AttributeError("no sched_setaffinity"), PermissionError("EPERM")):
             with (
-                patch("simbox.optimize.os.sched_getaffinity", return_value={0, 1, 2, 3}),
-                patch("simbox.optimize.os.sched_setaffinity", side_effect=exc_obj),
+                patch("os.sched_getaffinity", return_value={0, 1, 2, 3}),
+                patch("os.sched_setaffinity", side_effect=exc_obj),
                 pytest.raises(VmError, match="Failed to pin guest vCPU"),
             ):
                 pin_vm_threads(
@@ -700,8 +700,10 @@ class TestOptimizeVm:
         cpuinfo.write_text("flags : clflushopt fsrm rdpid xsavec xgetbv1\n", encoding="utf-8")
 
         with (
-            patch("simbox.optimize.detect_btrfs_nocomp", return_value=False),
-            patch("simbox.optimize.set_btrfs_compression_none", return_value=True) as mock_nocomp,
+            patch("simbox.optimize.orchestrator.detect_btrfs_nocomp", return_value=False),
+            patch(
+                "simbox.optimize.orchestrator.set_btrfs_compression_none", return_value=True
+            ) as mock_nocomp,
             patch.object(mgr, "set_vm_options", return_value="ok\n") as mock_set,
         ):
             report = optimize_vm(
@@ -751,7 +753,7 @@ class TestOptimizeVm:
         )
 
         with (
-            patch("simbox.optimize.detect_btrfs_nocomp", return_value=True),
+            patch("simbox.optimize.orchestrator.detect_btrfs_nocomp", return_value=True),
             pytest.raises(VmError, match="reflink snapshots"),
         ):
             optimize_vm(
@@ -781,8 +783,8 @@ class TestOptimizeVm:
 
         low_disk = type("Usage", (), {"total": 10 * 1024**3, "used": 0, "free": 100 * 1024**2})()
         with (
-            patch("simbox.optimize.detect_btrfs_nocomp", return_value=True),
-            patch("simbox.optimize.shutil.disk_usage", return_value=low_disk),
+            patch("simbox.optimize.orchestrator.detect_btrfs_nocomp", return_value=True),
+            patch("shutil.disk_usage", return_value=low_disk),
             pytest.raises(DiskSpaceError, match="Insufficient free disk space"),
         ):
             optimize_vm(
@@ -796,10 +798,10 @@ class TestOptimizeVm:
         ample_disk = type("Usage", (), {"total": 100 * 1024**3, "used": 0, "free": 50 * 1024**3})()
         fake_ok = subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
         with (
-            patch("simbox.optimize.detect_btrfs_nocomp", return_value=True),
-            patch("simbox.optimize.shutil.disk_usage", return_value=ample_disk),
-            patch("simbox.optimize.shutil.which", return_value="/usr/bin/btrfs"),
-            patch("simbox.optimize.subprocess.run", return_value=fake_ok) as mock_run,
+            patch("simbox.optimize.orchestrator.detect_btrfs_nocomp", return_value=True),
+            patch("shutil.disk_usage", return_value=ample_disk),
+            patch("shutil.which", return_value="/usr/bin/btrfs"),
+            patch("subprocess.run", return_value=fake_ok) as mock_run,
             patch.object(mgr, "set_vm_options", return_value="ok\n"),
         ):
             report = optimize_vm(
@@ -861,7 +863,7 @@ class TestOptimizeVm:
         ssh_cfg = SshConfig(host="127.0.0.1", port=2223, user="simbox")
 
         with (
-            patch("simbox.optimize.pin_vm_threads", return_value=fake_pin),
+            patch("simbox.optimize.orchestrator.pin_vm_threads", return_value=fake_pin),
             patch(
                 "simbox.iphone.IphoneBridge.run_guest_script",
                 return_value="=== simbox macOS debloat summary ===\nApplied (10):\n",
@@ -944,9 +946,9 @@ class TestOptimizeVm:
 
         usage_11gib = type("Usage", (), {"total": 100 * gib, "used": 89 * gib, "free": 11 * gib})()
         with (
-            patch("simbox.optimize.detect_btrfs_nocomp", return_value=True),
-            patch("simbox.optimize.os.lstat", side_effect=lstat_10gib),
-            patch("simbox.optimize.shutil.disk_usage", return_value=usage_11gib),
+            patch("simbox.optimize.orchestrator.detect_btrfs_nocomp", return_value=True),
+            patch("os.lstat", side_effect=lstat_10gib),
+            patch("shutil.disk_usage", return_value=usage_11gib),
             pytest.raises(DiskSpaceError, match=r"need at least 12\.0 GiB"),
         ):
             optimize_vm(mgr, "macos27", defrag=True, mounts_path=mounts, proc_root=tmp_path / "p")
@@ -960,11 +962,11 @@ class TestOptimizeVm:
         usage_3gib = type("Usage", (), {"total": 100 * gib, "used": 97 * gib, "free": 3 * gib})()
         fake_ok = subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
         with (
-            patch("simbox.optimize.detect_btrfs_nocomp", return_value=True),
-            patch("simbox.optimize.os.lstat", side_effect=lstat_sparse),
-            patch("simbox.optimize.shutil.disk_usage", return_value=usage_3gib),
-            patch("simbox.optimize.shutil.which", return_value="/usr/bin/btrfs"),
-            patch("simbox.optimize.subprocess.run", return_value=fake_ok),
+            patch("simbox.optimize.orchestrator.detect_btrfs_nocomp", return_value=True),
+            patch("os.lstat", side_effect=lstat_sparse),
+            patch("shutil.disk_usage", return_value=usage_3gib),
+            patch("shutil.which", return_value="/usr/bin/btrfs"),
+            patch("subprocess.run", return_value=fake_ok),
             patch.object(mgr, "set_vm_options", return_value="ok\n"),
         ):
             rep_sparse = optimize_vm(
@@ -988,7 +990,7 @@ class TestOptimizeVm:
             encoding="utf-8",
         )
         with (
-            patch("simbox.optimize.detect_btrfs_nocomp", return_value=True),
+            patch("simbox.optimize.orchestrator.detect_btrfs_nocomp", return_value=True),
             pytest.raises(VmError, match="outside VM directory"),
         ):
             optimize_vm(mgr, "macos27", defrag=True, mounts_path=mounts, proc_root=tmp_path / "p")
@@ -996,9 +998,9 @@ class TestOptimizeVm:
         # 5. Pre-defrag running-VM re-check blocks defrag if VM started mid-run
         (vm_dir / "vm.toml").write_text(_SAMPLE_VMAPPLE_TOML, encoding="utf-8")
         with (
-            patch("simbox.optimize.detect_btrfs_nocomp", return_value=True),
-            patch("simbox.optimize.resolve_live_vm_pid", side_effect=[None, 7777]),
-            patch("simbox.optimize.subprocess.run") as mock_sub,
+            patch("simbox.optimize.orchestrator.detect_btrfs_nocomp", return_value=True),
+            patch("simbox.optimize.orchestrator.resolve_live_vm_pid", side_effect=[None, 7777]),
+            patch("subprocess.run") as mock_sub,
             pytest.raises(VmError, match=r"Refusing to defragment .* is running"),
         ):
             optimize_vm(mgr, "macos27", defrag=True, mounts_path=mounts, proc_root=tmp_path / "p")
@@ -1073,7 +1075,7 @@ class TestOptimizeVm:
         arm_dir.mkdir(parents=True)
         (arm_dir / "vm.toml").write_text(_SAMPLE_VMAPPLE_TOML, encoding="utf-8")
         with (
-            patch("simbox.optimize.resolve_live_vm_pid", return_value=4242),
+            patch("simbox.optimize.orchestrator.resolve_live_vm_pid", return_value=4242),
             pytest.raises(VmError, match="only supported for q35-x86_64"),
         ):
             optimize_vm(mgr, "armrun", disk_controller="virtio", proc_root=tmp_path / "p")
@@ -1119,8 +1121,12 @@ class TestOptimizeVm:
         )
 
         with (
-            patch("simbox.optimize.detect_btrfs_nocomp", return_value=False) as mock_detect,
-            patch("simbox.optimize.set_btrfs_compression_none", return_value=True) as mock_nocomp,
+            patch(
+                "simbox.optimize.orchestrator.detect_btrfs_nocomp", return_value=False
+            ) as mock_detect,
+            patch(
+                "simbox.optimize.orchestrator.set_btrfs_compression_none", return_value=True
+            ) as mock_nocomp,
         ):
             rep = optimize_vm(mgr, "spacedisk", mounts_path=mounts, proc_root=tmp_path / "p")
         assert rep.ok is True
@@ -1130,8 +1136,8 @@ class TestOptimizeVm:
         # 2. Active vm_lifecycle_lock blocks concurrent --defrag immediately
         with (
             vm_lifecycle_lock(vm_dir, action="start VM 'spacedisk'"),
-            patch("simbox.optimize.detect_btrfs_nocomp", return_value=True),
-            patch("simbox.optimize.subprocess.run") as mock_sub,
+            patch("simbox.optimize.orchestrator.detect_btrfs_nocomp", return_value=True),
+            patch("subprocess.run") as mock_sub,
             pytest.raises(VmError, match="another VM lifecycle operation"),
         ):
             optimize_vm(
@@ -1198,9 +1204,12 @@ class TestWave3Arm64Optimize:
             return True
 
         with (
-            patch("simbox.optimize.platform.machine", return_value="x86_64"),
-            patch("simbox.optimize.detect_btrfs_nocomp", return_value=False),
-            patch("simbox.optimize.set_btrfs_compression_none", side_effect=fake_set_nocomp),
+            patch("platform.machine", return_value="x86_64"),
+            patch("simbox.optimize.orchestrator.detect_btrfs_nocomp", return_value=False),
+            patch(
+                "simbox.optimize.orchestrator.set_btrfs_compression_none",
+                side_effect=fake_set_nocomp,
+            ),
         ):
             report = optimize_vm(mgr, "macos27", mounts_path=mounts, proc_root=tmp_path / "p")
 
@@ -1217,8 +1226,8 @@ class TestWave3Arm64Optimize:
 
         # When --cpus 4 is passed, effective_cpus == 4 -> no >4 vCPUs warning note
         with (
-            patch("simbox.optimize.platform.machine", return_value="x86_64"),
-            patch("simbox.optimize.detect_btrfs_nocomp", return_value=True),
+            patch("platform.machine", return_value="x86_64"),
+            patch("simbox.optimize.orchestrator.detect_btrfs_nocomp", return_value=True),
             patch.object(VmManager, "set_vm_options", return_value="ok"),
         ):
             report_4 = optimize_vm(
@@ -1230,8 +1239,8 @@ class TestWave3Arm64Optimize:
 
         # On native aarch64 host, >4 vCPUs warning is not emitted
         with (
-            patch("simbox.optimize.platform.machine", return_value="aarch64"),
-            patch("simbox.optimize.detect_btrfs_nocomp", return_value=True),
+            patch("platform.machine", return_value="aarch64"),
+            patch("simbox.optimize.orchestrator.detect_btrfs_nocomp", return_value=True),
         ):
             report_arm = optimize_vm(mgr, "macos27", mounts_path=mounts, proc_root=tmp_path / "p")
         assert not any("MTTCG" in note for note in report_arm.notes)
@@ -1287,9 +1296,9 @@ class TestWave3Arm64Optimize:
         (vm_dir / "aux.img.trimmed").symlink_to(outside)
         escape_targets: list[Path] = []
         with (
-            patch("simbox.optimize.detect_btrfs_nocomp", return_value=False),
+            patch("simbox.optimize.orchestrator.detect_btrfs_nocomp", return_value=False),
             patch(
-                "simbox.optimize.set_btrfs_compression_none",
+                "simbox.optimize.orchestrator.set_btrfs_compression_none",
                 side_effect=lambda p: escape_targets.append(p) or True,
             ),
             patch.object(VmManager, "set_vm_options", return_value="ok") as mock_escape_opts,
@@ -1321,9 +1330,9 @@ class TestWave3Arm64Optimize:
         (vm_dir / "aux.img.trimmed").symlink_to(vm_dir / "aux.img")
         set_targets: list[Path] = []
         with (
-            patch("simbox.optimize.detect_btrfs_nocomp", return_value=False),
+            patch("simbox.optimize.orchestrator.detect_btrfs_nocomp", return_value=False),
             patch(
-                "simbox.optimize.set_btrfs_compression_none",
+                "simbox.optimize.orchestrator.set_btrfs_compression_none",
                 side_effect=lambda p: set_targets.append(p) or True,
             ),
             patch.object(VmManager, "set_vm_options", return_value="ok"),
@@ -1372,7 +1381,7 @@ class TestWave3Arm64Optimize:
             f"[vmapple]\naux = {_toml_str('aux.img ')}\n",
             encoding="utf-8",
         )
-        with patch("simbox.optimize.platform.machine", return_value="x86_64"):
+        with patch("platform.machine", return_value="x86_64"):
             rep_space_aux = optimize_vm(
                 mgr, "edgearm", live_only=True, mounts_path=mounts, proc_root=tmp_path / "p"
             )
@@ -1398,7 +1407,7 @@ class TestWave3Arm64Optimize:
             f'MESA_SHADER_CACHE_MAX_SIZE = "{RECOMMENDED_MESA_SHADER_CACHE_MAX_SIZE}"\n',
             encoding="utf-8",
         )
-        with patch("simbox.optimize.platform.machine", return_value="x86_64"):
+        with patch("platform.machine", return_value="x86_64"):
             rep_bool = optimize_vm(mgr, "edgearm", mounts_path=mounts, proc_root=tmp_path / "p")
         assert rep_bool.ok is True
         assert not any("MTTCG" in note for note in rep_bool.notes)
@@ -1408,7 +1417,7 @@ class TestWave3Arm64Optimize:
             'name = "edgearm"\nprofile = "vmapple-arm64"\ncpus = 8\ndisk = "disk.img"\n',
             encoding="utf-8",
         )
-        with patch("simbox.optimize.platform.machine", return_value="x86_64"):
+        with patch("platform.machine", return_value="x86_64"):
             rep_live = optimize_vm(
                 mgr, "edgearm", live_only=True, mounts_path=mounts, proc_root=tmp_path / "p"
             )
@@ -1452,9 +1461,12 @@ class TestWave3Arm64Optimize:
             return True
 
         with (
-            patch("simbox.optimize.platform.machine", return_value="x86_64"),
-            patch("simbox.optimize.detect_btrfs_nocomp", return_value=False),
-            patch("simbox.optimize.set_btrfs_compression_none", side_effect=partial_aux_nocomp),
+            patch("platform.machine", return_value="x86_64"),
+            patch("simbox.optimize.orchestrator.detect_btrfs_nocomp", return_value=False),
+            patch(
+                "simbox.optimize.orchestrator.set_btrfs_compression_none",
+                side_effect=partial_aux_nocomp,
+            ),
             patch.object(VmManager, "set_vm_options", return_value="ok") as mock_set_opts,
         ):
             report = optimize_vm(
@@ -1488,9 +1500,12 @@ class TestWave3Arm64Optimize:
             return True
 
         with (
-            patch("simbox.optimize.platform.machine", return_value="x86_64"),
-            patch("simbox.optimize.detect_btrfs_nocomp", return_value=False),
-            patch("simbox.optimize.set_btrfs_compression_none", side_effect=first_aux_oserror),
+            patch("platform.machine", return_value="x86_64"),
+            patch("simbox.optimize.orchestrator.detect_btrfs_nocomp", return_value=False),
+            patch(
+                "simbox.optimize.orchestrator.set_btrfs_compression_none",
+                side_effect=first_aux_oserror,
+            ),
             patch.object(VmManager, "set_vm_options", return_value="ok") as mock_set_opts_rev,
         ):
             report_rev = optimize_vm(
@@ -1545,10 +1560,10 @@ class TestWave3Arm64Optimize:
 
         applied_paths: list[Path] = []
         with (
-            patch("simbox.optimize.platform.machine", return_value="x86_64"),
-            patch("simbox.optimize.detect_btrfs_nocomp", return_value=False),
+            patch("platform.machine", return_value="x86_64"),
+            patch("simbox.optimize.orchestrator.detect_btrfs_nocomp", return_value=False),
             patch(
-                "simbox.optimize.set_btrfs_compression_none",
+                "simbox.optimize.orchestrator.set_btrfs_compression_none",
                 side_effect=lambda p: applied_paths.append(p) or True,
             ),
         ):
@@ -1570,8 +1585,8 @@ class TestWave3Arm64Optimize:
 
         # Already-optimal aux.img with absent aux.img.trimmed also reports deferred note
         with (
-            patch("simbox.optimize.platform.machine", return_value="x86_64"),
-            patch("simbox.optimize.detect_btrfs_nocomp", return_value=True),
+            patch("platform.machine", return_value="x86_64"),
+            patch("simbox.optimize.orchestrator.detect_btrfs_nocomp", return_value=True),
         ):
             report_opt = optimize_vm(mgr, "fresh27", mounts_path=mounts, proc_root=tmp_path / "p")
 
@@ -1591,7 +1606,7 @@ class TestWave3Arm64Optimize:
             f"/dev/nvme0n1p2 {_mount_escape(tmp_path)} ext4 rw 0 0\n",
             encoding="utf-8",
         )
-        with patch("simbox.optimize.platform.machine", return_value="x86_64"):
+        with patch("platform.machine", return_value="x86_64"):
             report_ext4 = optimize_vm(
                 mgr, "fresh27", mounts_path=ext4_mounts, proc_root=tmp_path / "p"
             )
@@ -1631,10 +1646,10 @@ class TestWave3Arm64Optimize:
         trimmed.symlink_to(trimmed)
         loop_targets: list[Path] = []
         with (
-            patch("simbox.optimize.platform.machine", return_value="x86_64"),
-            patch("simbox.optimize.detect_btrfs_nocomp", return_value=False),
+            patch("platform.machine", return_value="x86_64"),
+            patch("simbox.optimize.orchestrator.detect_btrfs_nocomp", return_value=False),
             patch(
-                "simbox.optimize.set_btrfs_compression_none",
+                "simbox.optimize.orchestrator.set_btrfs_compression_none",
                 side_effect=lambda p: loop_targets.append(p) or True,
             ),
             patch.object(VmManager, "set_vm_options", return_value="ok") as mock_loop_opts,
@@ -1656,10 +1671,10 @@ class TestWave3Arm64Optimize:
         trimmed.symlink_to(tmp_path / "does-not-exist-outside.img")
         dangling_targets: list[Path] = []
         with (
-            patch("simbox.optimize.platform.machine", return_value="x86_64"),
-            patch("simbox.optimize.detect_btrfs_nocomp", return_value=False),
+            patch("platform.machine", return_value="x86_64"),
+            patch("simbox.optimize.orchestrator.detect_btrfs_nocomp", return_value=False),
             patch(
-                "simbox.optimize.set_btrfs_compression_none",
+                "simbox.optimize.orchestrator.set_btrfs_compression_none",
                 side_effect=lambda p: dangling_targets.append(p) or True,
             ),
             patch.object(VmManager, "set_vm_options", return_value="ok") as mock_dangling_opts,
@@ -1680,10 +1695,10 @@ class TestWave3Arm64Optimize:
         os.mkfifo(trimmed)
         fifo_targets: list[Path] = []
         with (
-            patch("simbox.optimize.platform.machine", return_value="x86_64"),
-            patch("simbox.optimize.detect_btrfs_nocomp", return_value=False),
+            patch("platform.machine", return_value="x86_64"),
+            patch("simbox.optimize.orchestrator.detect_btrfs_nocomp", return_value=False),
             patch(
-                "simbox.optimize.set_btrfs_compression_none",
+                "simbox.optimize.orchestrator.set_btrfs_compression_none",
                 side_effect=lambda p: fifo_targets.append(p) or True,
             ),
             patch.object(VmManager, "set_vm_options", return_value="ok"),
@@ -1708,13 +1723,13 @@ class TestWave3Arm64Optimize:
 
         perm_targets: list[Path] = []
         with (
-            patch("simbox.optimize.platform.machine", return_value="x86_64"),
-            patch("simbox.optimize.detect_btrfs_nocomp", return_value=False),
+            patch("platform.machine", return_value="x86_64"),
+            patch("simbox.optimize.orchestrator.detect_btrfs_nocomp", return_value=False),
             patch(
-                "simbox.optimize.set_btrfs_compression_none",
+                "simbox.optimize.orchestrator.set_btrfs_compression_none",
                 side_effect=lambda p: perm_targets.append(p) or True,
             ),
-            patch("simbox.optimize.os.lstat", side_effect=flaky_lstat),
+            patch("os.lstat", side_effect=flaky_lstat),
             patch.object(VmManager, "set_vm_options", return_value="ok") as mock_perm_opts,
         ):
             rep_perm = optimize_vm(
@@ -1778,10 +1793,10 @@ class TestWave3Arm64Optimize:
 
         loop_targets: list[Path] = []
         with (
-            patch("simbox.optimize.platform.machine", return_value="x86_64"),
-            patch("simbox.optimize.detect_btrfs_nocomp", return_value=False),
+            patch("platform.machine", return_value="x86_64"),
+            patch("simbox.optimize.orchestrator.detect_btrfs_nocomp", return_value=False),
             patch(
-                "simbox.optimize.set_btrfs_compression_none",
+                "simbox.optimize.orchestrator.set_btrfs_compression_none",
                 side_effect=lambda p: loop_targets.append(p) or True,
             ),
             patch.object(Path, "resolve", py312_resolve),
@@ -1827,10 +1842,10 @@ class TestWave3Arm64Optimize:
 
         anc_targets: list[Path] = []
         with (
-            patch("simbox.optimize.platform.machine", return_value="x86_64"),
-            patch("simbox.optimize.detect_btrfs_nocomp", return_value=False),
+            patch("platform.machine", return_value="x86_64"),
+            patch("simbox.optimize.orchestrator.detect_btrfs_nocomp", return_value=False),
             patch(
-                "simbox.optimize.set_btrfs_compression_none",
+                "simbox.optimize.orchestrator.set_btrfs_compression_none",
                 side_effect=lambda p: anc_targets.append(p) or True,
             ),
             pytest.raises(VmError, match="ancestor escaping VM directory"),
@@ -1872,10 +1887,10 @@ class TestWave3Arm64Optimize:
             return True
 
         with (
-            patch("simbox.optimize.platform.machine", return_value="x86_64"),
-            patch("simbox.optimize.detect_btrfs_nocomp", return_value=False),
+            patch("platform.machine", return_value="x86_64"),
+            patch("simbox.optimize.orchestrator.detect_btrfs_nocomp", return_value=False),
             patch(
-                "simbox.optimize.set_btrfs_compression_none",
+                "simbox.optimize.orchestrator.set_btrfs_compression_none",
                 side_effect=swap_sub_after_aux,
             ),
             patch.object(VmManager, "set_vm_options", return_value="ok") as mock_swap_opts,
@@ -1934,8 +1949,8 @@ class TestWave3Arm64Optimize:
             encoding="utf-8",
         )
         with (
-            patch("simbox.optimize.platform.machine", return_value="x86_64"),
-            patch("simbox.optimize.detect_btrfs_nocomp", return_value=True),
+            patch("platform.machine", return_value="x86_64"),
+            patch("simbox.optimize.orchestrator.detect_btrfs_nocomp", return_value=True),
         ):
             rep_huge = optimize_vm(
                 mgr, "hugecpus", live_only=True, mounts_path=mounts, proc_root=tmp_path / "p"
@@ -1953,8 +1968,8 @@ class TestWave3Arm64Optimize:
             encoding="utf-8",
         )
         with (
-            patch("simbox.optimize.platform.machine", return_value="x86_64"),
-            patch("simbox.optimize.detect_btrfs_nocomp", return_value=True),
+            patch("platform.machine", return_value="x86_64"),
+            patch("simbox.optimize.orchestrator.detect_btrfs_nocomp", return_value=True),
         ):
             rep_zero = optimize_vm(
                 mgr, "hugecpus", live_only=True, mounts_path=mounts, proc_root=tmp_path / "p"
@@ -2007,9 +2022,9 @@ class TestWave3Arm64Optimize:
 
         rel_tuned: list[Path] = []
         with (
-            patch("simbox.optimize.platform.machine", return_value="x86_64"),
+            patch("platform.machine", return_value="x86_64"),
             patch(
-                "simbox.optimize.set_btrfs_compression_none",
+                "simbox.optimize.orchestrator.set_btrfs_compression_none",
                 side_effect=lambda p: rel_tuned.append(p) or True,
             ),
             patch.object(VmManager, "set_vm_options", return_value="ok") as mock_rel_opts,
@@ -2030,7 +2045,7 @@ class TestWave3Arm64Optimize:
 
         # --defrag on relative in-directory leaf symlink disk.img MUST be refused by os.lstat
         with (
-            patch("simbox.optimize.platform.machine", return_value="x86_64"),
+            patch("platform.machine", return_value="x86_64"),
             pytest.raises(VmError, match="Refusing to defragment symlink"),
         ):
             optimize_vm(mgr, "relleaf", defrag=True, mounts_path=mounts, proc_root=tmp_path / "p")
@@ -2041,13 +2056,13 @@ class TestWave3Arm64Optimize:
         (vm_rel / "aux.img.trimmed").write_bytes(b"regular-trimmed")
         rel_reg_tuned: list[Path] = []
         with (
-            patch("simbox.optimize.platform.machine", return_value="x86_64"),
+            patch("platform.machine", return_value="x86_64"),
             patch(
-                "simbox.optimize.detect_btrfs_nocomp",
+                "simbox.optimize.orchestrator.detect_btrfs_nocomp",
                 side_effect=lambda p: None if os.path.islink(p) else False,
             ),
             patch(
-                "simbox.optimize.set_btrfs_compression_none",
+                "simbox.optimize.orchestrator.set_btrfs_compression_none",
                 side_effect=lambda p: rel_reg_tuned.append(p) or True,
             ),
         ):
@@ -2084,13 +2099,13 @@ class TestWave3Arm64Optimize:
 
         abs_tuned: list[Path] = []
         with (
-            patch("simbox.optimize.platform.machine", return_value="x86_64"),
+            patch("platform.machine", return_value="x86_64"),
             patch(
-                "simbox.optimize.detect_btrfs_nocomp",
+                "simbox.optimize.orchestrator.detect_btrfs_nocomp",
                 side_effect=lambda p: None if os.path.islink(p) else False,
             ),
             patch(
-                "simbox.optimize.set_btrfs_compression_none",
+                "simbox.optimize.orchestrator.set_btrfs_compression_none",
                 side_effect=lambda p: abs_tuned.append(p) or True,
             ),
         ):
@@ -2104,7 +2119,7 @@ class TestWave3Arm64Optimize:
 
         # --defrag on absolute in-directory leaf symlink disk.img MUST be refused by os.lstat
         with (
-            patch("simbox.optimize.platform.machine", return_value="x86_64"),
+            patch("platform.machine", return_value="x86_64"),
             pytest.raises(VmError, match="Refusing to defragment symlink"),
         ):
             optimize_vm(mgr, "absleaf", defrag=True, mounts_path=mounts, proc_root=tmp_path / "p")
@@ -2145,10 +2160,10 @@ class TestWave3Arm64Optimize:
             return True
 
         with (
-            patch("simbox.optimize.platform.machine", return_value="x86_64"),
-            patch("simbox.optimize.detect_btrfs_nocomp", return_value=False),
+            patch("platform.machine", return_value="x86_64"),
+            patch("simbox.optimize.orchestrator.detect_btrfs_nocomp", return_value=False),
             patch(
-                "simbox.optimize.set_btrfs_compression_none",
+                "simbox.optimize.orchestrator.set_btrfs_compression_none",
                 side_effect=swap_sub_to_outside_with_inward_symlink,
             ),
             patch.object(VmManager, "set_vm_options", return_value="ok") as mock_swapsym_opts,
@@ -2197,10 +2212,10 @@ class TestWave3Arm64Optimize:
         )
         tuned: list[Path] = []
         with (
-            patch("simbox.optimize.platform.machine", return_value="x86_64"),
-            patch("simbox.optimize.detect_btrfs_nocomp", return_value=True),
+            patch("platform.machine", return_value="x86_64"),
+            patch("simbox.optimize.orchestrator.detect_btrfs_nocomp", return_value=True),
             patch(
-                "simbox.optimize.set_btrfs_compression_none",
+                "simbox.optimize.orchestrator.set_btrfs_compression_none",
                 side_effect=lambda p: tuned.append(p) or True,
             ),
         ):
@@ -2231,7 +2246,7 @@ class TestWave3Arm64Optimize:
             f"/dev/nvme0n1p2 {_mount_escape(tmp_path)} ext4 rw 0 0\n",
             encoding="utf-8",
         )
-        with patch("simbox.optimize.platform.machine", return_value="x86_64"):
+        with patch("platform.machine", return_value="x86_64"):
             rep_ext4 = optimize_vm(
                 mgr, "symauxbtrfs", mounts_path=ext4_mounts, proc_root=tmp_path / "p"
             )
@@ -2273,10 +2288,10 @@ class TestWave3Arm64Optimize:
         )
         tuned_case1: list[Path] = []
         with (
-            patch("simbox.optimize.platform.machine", return_value="x86_64"),
-            patch("simbox.optimize.detect_btrfs_nocomp", return_value=False),
+            patch("platform.machine", return_value="x86_64"),
+            patch("simbox.optimize.orchestrator.detect_btrfs_nocomp", return_value=False),
             patch(
-                "simbox.optimize.set_btrfs_compression_none",
+                "simbox.optimize.orchestrator.set_btrfs_compression_none",
                 side_effect=lambda p: tuned_case1.append(p) or True,
             ),
         ):
@@ -2304,10 +2319,10 @@ class TestWave3Arm64Optimize:
         )
         tuned_case2: list[Path] = []
         with (
-            patch("simbox.optimize.platform.machine", return_value="x86_64"),
-            patch("simbox.optimize.detect_btrfs_nocomp", return_value=True),
+            patch("platform.machine", return_value="x86_64"),
+            patch("simbox.optimize.orchestrator.detect_btrfs_nocomp", return_value=True),
             patch(
-                "simbox.optimize.set_btrfs_compression_none",
+                "simbox.optimize.orchestrator.set_btrfs_compression_none",
                 side_effect=lambda p: tuned_case2.append(p) or True,
             ),
         ):
@@ -2359,7 +2374,8 @@ class TestWave4JemallocAndExtraEnvAndLegacyHda:
     def test_detect_host_jemalloc_abi_permissions_roots_and_fallback(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from simbox.optimize import _get_jemalloc_fallback_candidates, detect_host_jemalloc
+        from simbox.optimize import detect_host_jemalloc
+        from simbox.optimize.jemalloc import _get_jemalloc_fallback_candidates
 
         trusted_lib = tmp_path / "usr" / "lib"
         untrusted_lib = tmp_path / "tmp_evil"
@@ -2404,21 +2420,23 @@ class TestWave4JemallocAndExtraEnvAndLegacyHda:
         bad_unreadable.chmod(0o000)
 
         try:
-            monkeypatch.setattr("simbox.optimize._TRUSTED_SYSTEM_LIB_ROOTS", (trusted_lib,))
-            monkeypatch.setattr("simbox.optimize._JEMALLOC_FALLBACK_CANDIDATES", ())
+            monkeypatch.setattr(
+                "simbox.optimize.jemalloc._TRUSTED_SYSTEM_LIB_ROOTS", (trusted_lib,)
+            )
+            monkeypatch.setattr("simbox.optimize.jemalloc._JEMALLOC_FALLBACK_CANDIDATES", ())
 
             # 0. Non-Linux hosts immediately return None without probing ldconfig.
             with (
-                patch("simbox.optimize.sys.platform", "darwin"),
-                patch("simbox.optimize.subprocess.run") as mock_darwin_run,
+                patch("sys.platform", "darwin"),
+                patch("subprocess.run") as mock_darwin_run,
             ):
                 assert detect_host_jemalloc() is None
             mock_darwin_run.assert_not_called()
 
             # 0b. Arch-aware fallback list orders /usr/lib64 ahead of /usr/lib and never
             #     cross-probes foreign multiarch dirs.
-            monkeypatch.setattr("simbox.optimize._JEMALLOC_FALLBACK_CANDIDATES", None)
-            with patch("simbox.optimize.platform.machine", return_value="x86_64"):
+            monkeypatch.setattr("simbox.optimize.jemalloc._JEMALLOC_FALLBACK_CANDIDATES", None)
+            with patch("platform.machine", return_value="x86_64"):
                 x64_cands = _get_jemalloc_fallback_candidates()
             assert x64_cands == (
                 Path("/usr/lib64/libjemalloc.so.2"),
@@ -2427,7 +2445,7 @@ class TestWave4JemallocAndExtraEnvAndLegacyHda:
             )
             assert all("aarch64-linux-gnu" not in str(p) for p in x64_cands)
 
-            with patch("simbox.optimize.platform.machine", return_value="aarch64"):
+            with patch("platform.machine", return_value="aarch64"):
                 arm_cands = _get_jemalloc_fallback_candidates()
             assert arm_cands == (
                 Path("/usr/lib64/libjemalloc.so.2"),
@@ -2436,7 +2454,7 @@ class TestWave4JemallocAndExtraEnvAndLegacyHda:
             )
             assert all("x86_64-linux-gnu" not in str(p) for p in arm_cands)
 
-            monkeypatch.setattr("simbox.optimize._JEMALLOC_FALLBACK_CANDIDATES", ())
+            monkeypatch.setattr("simbox.optimize.jemalloc._JEMALLOC_FALLBACK_CANDIDATES", ())
 
             # 1. ldconfig -p filters native x86-64 ABI, skips 32-bit, wrong-arch, non-ET_DYN,
             #    unreadable, untrusted, world-writable, and symlink escape, returning verified
@@ -2456,10 +2474,10 @@ class TestWave4JemallocAndExtraEnvAndLegacyHda:
                 ["/usr/bin/ldconfig", "-p"], 0, stdout=ldconfig_out, stderr=""
             )
             with (
-                patch("simbox.optimize.sys.platform", "linux"),
-                patch("simbox.optimize.platform.machine", return_value="x86_64"),
-                patch("simbox.optimize.shutil.which", return_value="/usr/bin/ldconfig"),
-                patch("simbox.optimize.subprocess.run", return_value=fake_proc) as mock_run,
+                patch("sys.platform", "linux"),
+                patch("platform.machine", return_value="x86_64"),
+                patch("shutil.which", return_value="/usr/bin/ldconfig"),
+                patch("subprocess.run", return_value=fake_proc) as mock_run,
             ):
                 found = detect_host_jemalloc()
             assert found == good_so.resolve()
@@ -2473,12 +2491,14 @@ class TestWave4JemallocAndExtraEnvAndLegacyHda:
                 stdout=f"\tlibjemalloc.so.2 (libc6) => {good_link}\n",
                 stderr="",
             )
-            monkeypatch.setattr("simbox.optimize._JEMALLOC_FALLBACK_CANDIDATES", (good_link,))
+            monkeypatch.setattr(
+                "simbox.optimize.jemalloc._JEMALLOC_FALLBACK_CANDIDATES", (good_link,)
+            )
             with (
-                patch("simbox.optimize.sys.platform", "linux"),
-                patch("simbox.optimize.platform.machine", return_value="x86_64"),
-                patch("simbox.optimize.shutil.which", return_value="/usr/bin/ldconfig"),
-                patch("simbox.optimize.subprocess.run", return_value=only_32),
+                patch("sys.platform", "linux"),
+                patch("platform.machine", return_value="x86_64"),
+                patch("shutil.which", return_value="/usr/bin/ldconfig"),
+                patch("subprocess.run", return_value=only_32),
             ):
                 assert detect_host_jemalloc() == good_so.resolve()
 
@@ -2497,13 +2517,13 @@ class TestWave4JemallocAndExtraEnvAndLegacyHda:
             if os.geteuid() != 0:
                 neg_candidates.append(bad_unreadable)
             monkeypatch.setattr(
-                "simbox.optimize._JEMALLOC_FALLBACK_CANDIDATES",
+                "simbox.optimize.jemalloc._JEMALLOC_FALLBACK_CANDIDATES",
                 tuple(neg_candidates),
             )
             with (
-                patch("simbox.optimize.sys.platform", "linux"),
-                patch("simbox.optimize.platform.machine", return_value="x86_64"),
-                patch("simbox.optimize.shutil.which", return_value=None),
+                patch("sys.platform", "linux"),
+                patch("platform.machine", return_value="x86_64"),
+                patch("shutil.which", return_value=None),
             ):
                 assert detect_host_jemalloc() is None
         finally:
@@ -2625,7 +2645,7 @@ class TestWave4JemallocAndExtraEnvAndLegacyHda:
 
         with (
             patch.object(mgr, "vm_dir", return_value=vm_dir),
-            patch("simbox.optimize.detect_host_jemalloc", return_value=fake_jemalloc),
+            patch("simbox.optimize.orchestrator.detect_host_jemalloc", return_value=fake_jemalloc),
         ):
             rep1 = optimize_vm(
                 mgr,
@@ -2722,7 +2742,10 @@ class TestWave4JemallocAndExtraEnvAndLegacyHda:
         assert "only applies to q35-x86_64" in steps_arm["legacy_hda"].detail
 
     def test_wave5_guest_summary_and_running_arm64_skip_messages(self, tmp_path: Path) -> None:
-        from simbox.optimize import _parse_guest_optimize_summary, _summarize_guest_optimize_output
+        from simbox.optimize.guest import (
+            _parse_guest_optimize_summary,
+            _summarize_guest_optimize_output,
+        )
 
         full_out = (
             "Applied noise before summary\n"
@@ -2778,7 +2801,7 @@ class TestWave4JemallocAndExtraEnvAndLegacyHda:
         mounts.write_text(f"/dev/sda1 {tmp_path} ext4 rw 0 0\n", encoding="utf-8")
         with (
             patch.object(mgr, "vm_dir", return_value=arm_dir),
-            patch("simbox.optimize.resolve_live_vm_pid", return_value=12345),
+            patch("simbox.optimize.orchestrator.resolve_live_vm_pid", return_value=12345),
         ):
             rep_running_arm = optimize_vm(
                 mgr, "macos27", pin=False, mounts_path=mounts, proc_root=tmp_path / "p"
@@ -2817,7 +2840,7 @@ class TestMultiVendorGpuShaderCacheOptimize:
 
         assert detect_host_gpu_vendors(pci_root=pci_root) == ("nvidia", "amd")
 
-        monkeypatch.setattr("simbox.optimize._SYS_PCI_DEVICES_ROOT", pci_root)
+        monkeypatch.setattr("simbox.optimize.jemalloc._SYS_PCI_DEVICES_ROOT", pci_root)
         vm_dir = tmp_path / "vm"
         vm_dir.mkdir()
         (vm_dir / "vm.toml").write_text(
