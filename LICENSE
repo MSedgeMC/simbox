@@ -1,39 +1,21 @@
-simbox Non-Commercial Source-Available License
+MIT License
 
 Copyright (c) 2026 Ansh
 
-1. Non-Commercial Grant
-Permission is hereby granted, free of charge, to any person obtaining a copy of
-this software and associated documentation files (the "Software"), to use, copy,
-modify, merge, and distribute the Software strictly for personal, educational,
-academic, and non-commercial research purposes, subject to the conditions below.
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
 
-2. Commercial Use Prohibited
-You may NOT use, copy, modify, host, distribute, or otherwise exploit the
-Software, in whole or in part, for any commercial purpose without prior written
-permission from the copyright holder. Prohibited commercial uses include,
-without limitation:
-  - Incorporating the Software into a commercial product, paid service, or SaaS;
-  - Using the Software in commercial CI/CD pipelines, paid cloud build farms, or
-    device-hosting services;
-  - Using the Software on behalf of a for-profit business or for commercial
-    consulting, contracting, or enterprise internal tooling.
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
 
-3. Attribution & Notice Preservation
-The above copyright notice, this license text, and the accompanying NOTICE.md
-file must be included in all copies or substantial portions of the Software.
-
-4. No Affiliation & Third-Party Software Compliance
-This Software is an independent orchestration tool and distributes no Apple Inc.
-software, binaries, firmware, SDKs, or proprietary assets. Users are solely
-responsible for complying with all third-party licenses and agreements
-(including Apple Inc. Software License Agreements) for any external software
-they choose to use alongside this Software.
-
-5. No Warranty & Limitation of Liability
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
-FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
-COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY, WHETHER
-IN AN ACTION OF CONTRACT, TORT, OR OTHERWISE, ARISING FROM, OUT OF, OR IN
-CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

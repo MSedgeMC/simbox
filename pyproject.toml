@@ -5,10 +5,10 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "simbox"
 version = "0.1.0"
-description = "Non-commercial Linux-native Apple Simulator & macOS KVM orchestration CLI"
+description = "Open-source Linux-native Apple Simulator & macOS KVM orchestration CLI"
 readme = "README.md"
-license = "LicenseRef-NonCommercial"
-license-files = ["LICENSE", "NOTICE.md"]
+license = "MIT"
+license-files = ["LICENSE", "NOTICE.md", "TRADEMARK.md"]
 requires-python = ">=3.12"
 authors = [
     { name = "Ansh" },

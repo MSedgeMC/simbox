@@ -37,3 +37,7 @@ pytest
 1. Fork the repository and create a focused branch from `main`.
 2. Keep commits clear and scoped.
 3. Fill out the pull request template with what changed and how you verified it.
+
+## Forks and branding
+
+If you want changes outside our scope, you are welcome to fork the MIT-licensed source code. That license covers the source code only, not the **simbox** name, logos, or branding. Any fork or derivative project must use its own branding and make it unmistakably clear that it is unofficial and not affiliated with or endorsed by the `simbox` author. Using our name, logo, or branding without making it unmistakably clear that your project is unofficial, or indicating that an unofficial project is an official version of `simbox`, is unlawful and will be pursued to the full extent of the law. Truthful, plain-text attribution is fine; see [TRADEMARK.md](./TRADEMARK.md).
