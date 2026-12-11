@@ -1951,7 +1951,10 @@ class TestArm64TcgDoctorCheck:
 
         from simbox.doctor import _check_arm64_tcg, _check_vm_storage, _collect_reims_vm_dirs
         from simbox.errors import VmError
-        from simbox.optimize import _classify_toml_table_header, update_vm_toml_cpu_flags
+        from simbox.optimize.toml_config import (
+            _classify_toml_table_header,
+            update_vm_toml_cpu_flags,
+        )
         from simbox.paths import is_generic_system_root
 
         paths = SimboxPaths(home=tmp_path / "simbox_r5")

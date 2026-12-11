@@ -26,26 +26,37 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from simbox.core.validate import has_control_chars, strict_json_loads
 from simbox.errors import HostCheckError, IphoneBridgeError, SimboxError, SubprocessError
-from simbox.paths import SimboxPaths, atomic_write_json
-from simbox.x86sim import (
+from simbox.native import (
     DEFAULT_X86SIM_TIMEOUT,
-    _has_control_chars,
-    _run_x86sim,
-    _run_x86sim_interactive,
-    _strict_json_loads,
-    _validate_bundle_id,
-    _validate_device_name,
-    _validate_model_name,
-    _validate_non_neg_int,
-    _validate_path,
-    _validate_timeout,
-    _validate_url,
     build_x86sim_argv,
     classify_gpu_vendor,
     has_usable_udmabuf,
     resolve_x86sim_binary,
+    run_x86sim,
+    run_x86sim_interactive,
+    validate_bundle_id,
+    validate_device_name,
+    validate_model_name,
+    validate_non_neg_int,
+    validate_path,
+    validate_timeout,
+    validate_url,
 )
+from simbox.paths import SimboxPaths, atomic_write_json
+
+_has_control_chars = has_control_chars
+_strict_json_loads = strict_json_loads
+_run_x86sim = run_x86sim
+_run_x86sim_interactive = run_x86sim_interactive
+_validate_bundle_id = validate_bundle_id
+_validate_device_name = validate_device_name
+_validate_model_name = validate_model_name
+_validate_non_neg_int = validate_non_neg_int
+_validate_path = validate_path
+_validate_timeout = validate_timeout
+_validate_url = validate_url
 
 logger = logging.getLogger(__name__)
 

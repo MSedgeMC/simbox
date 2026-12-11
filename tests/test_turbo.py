@@ -146,7 +146,7 @@ def test_inspect_app_bundle_diff_cache_lru_and_smart_install(
         install_calls.append(list(cmd))
         return subprocess.CompletedProcess(cmd, 0, "installed ok\n", "")
 
-    monkeypatch.setattr("simbox.x86sim.subprocess.run", fake_run)
+    monkeypatch.setattr("subprocess.run", fake_run)
     client = NativeTurboClient(binary_path=exe, paths=paths)
 
     r1 = client.install_app_smart("iphone18", app_dir, if_changed=True)
@@ -213,7 +213,7 @@ def test_freeze_and_thaw_cgroup_v2_and_sigstop_fallback(
 
     ps_json = json.dumps({"processes": [{"linux_pid": 42424, "name": "SpringBoard"}]})
     monkeypatch.setattr(
-        "simbox.x86sim.subprocess.run",
+        "subprocess.run",
         lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, ps_json, ""),
     )
 
@@ -394,7 +394,7 @@ def test_parse_aot_features_list_and_turbo_validation(
     # Verify translator preset dispatches expected X86SIM_A64_* knobs.
     seen: list[list[str]] = []
     monkeypatch.setattr(
-        "simbox.x86sim.subprocess.run",
+        "subprocess.run",
         lambda cmd, **_kw: (
             seen.append(list(cmd)),
             subprocess.CompletedProcess(cmd, 0, "ok\n", ""),
@@ -781,7 +781,7 @@ def test_adversarial_security_and_correctness_regressions(
         (pdir / "cgroup").write_text("0::/user.slice/x86sim-pool-1.scope\n")
 
     monkeypatch.setattr(
-        "simbox.x86sim.subprocess.run",
+        "subprocess.run",
         lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, '{"processes":[]}', ""),
     )
     killed: list[tuple[int, int]] = []
@@ -819,7 +819,7 @@ def test_adversarial_security_and_correctness_regressions(
     # P0 #3: Leading-'-' path normalized to absolute path, timezone & negative coords safe.
     seen_cmds: list[list[str]] = []
     monkeypatch.setattr(
-        "simbox.x86sim.subprocess.run",
+        "subprocess.run",
         lambda cmd, **_kw: (
             seen_cmds.append(list(cmd)),
             subprocess.CompletedProcess(cmd, 0, '{"applied": true}\n', ""),
@@ -889,7 +889,7 @@ def test_adversarial_security_and_correctness_regressions(
 
     # P1 #8: ax-audit exit 1 propagates failure (ok=False, CLI rc=1); empty stdout surfaces stderr.
     monkeypatch.setattr(
-        "simbox.x86sim.subprocess.run",
+        "subprocess.run",
         lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 1, '{"issues":["contrast"]}\n', ""),
     )
     monkeypatch.setattr("simbox.cli.NativeTurboClient", lambda **_kw: client)
@@ -898,7 +898,7 @@ def test_adversarial_security_and_correctness_regressions(
     assert ax_out["ok"] is False and ax_out["passed"] is False
 
     monkeypatch.setattr(
-        "simbox.x86sim.subprocess.run",
+        "subprocess.run",
         lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 1, "", "device not booted"),
     )
     with pytest.raises(SubprocessError, match="device not booted"):
@@ -925,7 +925,7 @@ def test_adversarial_security_and_correctness_regressions(
     # P1 #11: start_device(home_timeout=86400.0) clamps wait-home timeout cleanly.
     sim_client = NativeSimulatorClient(binary_path=exe)
     monkeypatch.setattr(
-        "simbox.x86sim.subprocess.run",
+        "subprocess.run",
         lambda cmd, **_kw: subprocess.CompletedProcess(
             cmd, 0, '{"schema":1,"phones":[]}\n' if "list" in cmd else "ok\n", ""
         ),
@@ -1149,7 +1149,7 @@ def test_coderabbit_major_and_minor_turbo_regressions(
     with monkeypatch.context() as mp:
         mp.setattr("simbox.turbo._MAX_BUNDLE_WALK_FILES", 0)
         mp.setattr(
-            "simbox.x86sim.subprocess.run",
+            "subprocess.run",
             lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, "installed ok\n", ""),
         )
         res_over_cap = client.install_app_smart("iphone18", app_ok, if_changed=True)
@@ -1160,7 +1160,7 @@ def test_coderabbit_major_and_minor_turbo_regressions(
 
     with monkeypatch.context() as mp:
         mp.setattr(
-            "simbox.x86sim.subprocess.run",
+            "subprocess.run",
             lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, "installed ok\n", ""),
         )
         mp.setattr(
@@ -1191,7 +1191,7 @@ def test_coderabbit_major_and_minor_turbo_regressions(
     seen_args: list[list[str]] = []
     with monkeypatch.context() as mp:
         mp.setattr(
-            "simbox.x86sim.subprocess.run",
+            "subprocess.run",
             lambda cmd, **_kw: (
                 seen_args.append(list(cmd)),
                 subprocess.CompletedProcess(cmd, 0, "PASS\n", ""),
@@ -1241,7 +1241,7 @@ def test_coderabbit_major_and_minor_turbo_regressions(
         mp.setattr("simbox.turbo.os.getpid", lambda: 1001)
         mp.setattr("simbox.turbo.os.getppid", lambda: 1000)
         mp.setattr(
-            "simbox.x86sim.subprocess.run",
+            "subprocess.run",
             lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, '{"processes":[]}', ""),
         )
         mp.setattr(
@@ -1262,7 +1262,7 @@ def test_coderabbit_major_and_minor_turbo_regressions(
         mp.setattr("simbox.turbo.os.getpid", lambda: 1001)
         mp.setattr("simbox.turbo.os.getppid", lambda: 1000)
         mp.setattr(
-            "simbox.x86sim.subprocess.run",
+            "subprocess.run",
             lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, '{"processes":[]}', ""),
         )
         mp.setattr(
@@ -1312,7 +1312,7 @@ def test_coderabbit_major_and_minor_turbo_regressions(
     ):
         with monkeypatch.context() as mp:
             mp.setattr(
-                "simbox.x86sim.subprocess.run",
+                "subprocess.run",
                 lambda cmd, _o=fake_out, **_kw: subprocess.CompletedProcess(cmd, 0, _o, ""),
             )
             assert client._is_app_installed_on_device("iphone18", "com.example.app") is expected_ok
@@ -1337,7 +1337,7 @@ def test_coderabbit_major_and_minor_turbo_regressions(
         return subprocess.CompletedProcess(cmd, 0, "installed ok\n", "")
 
     with monkeypatch.context() as mp:
-        mp.setattr("simbox.x86sim.subprocess.run", fake_rev_run)
+        mp.setattr("subprocess.run", fake_rev_run)
         r_v1 = client.install_app_smart("iphone18", revert_app, if_changed=True)
         assert r_v1["skipped"] is False
         # Oversized v2 triggers scan-limit fallback and invalidates cached v1!
@@ -1380,7 +1380,7 @@ def test_dev_extended_wrappers_and_validation(
             )
         return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
 
-    monkeypatch.setattr("simbox.x86sim.subprocess.run", fake_run)
+    monkeypatch.setattr("subprocess.run", fake_run)
 
     # 1. dev_setup with --mode no-xcode --ipsw --device
     assert (
@@ -1648,13 +1648,13 @@ def test_dev_extended_wrappers_and_validation(
     from simbox.errors import SubprocessError
 
     deploy_dir = tmp_path / "DeployApp"
-    monkeypatch.setattr("simbox.x86sim.subprocess.run", raise_sigint)
+    monkeypatch.setattr("subprocess.run", raise_sigint)
     with pytest.raises(KeyboardInterrupt):
         app_client.dev_device_deploy(deploy_dir, lldb=True, interactive=True)
 
     for interrupted_rc in (130, -2):
         monkeypatch.setattr(
-            "simbox.x86sim.subprocess.run",
+            "subprocess.run",
             lambda cmd, rc=interrupted_rc, **_kw: subprocess.CompletedProcess(cmd, rc),
         )
         with pytest.raises(SubprocessError) as exc_info:
