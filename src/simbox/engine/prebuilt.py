@@ -112,7 +112,12 @@ def _extract_release_assets(
             continue
         name = str(asset.get("name", ""))
         url = str(asset.get("browser_download_url", ""))
-        size = int(asset.get("size", 0) or 0)
+        raw_size = asset.get("size", 0)
+        size = (
+            raw_size
+            if isinstance(raw_size, int) and not isinstance(raw_size, bool) and raw_size >= 0
+            else 0
+        )
         if not name or not url:
             continue
         if name.startswith("reims-vgpu-") and name.endswith("-linux-x86_64.tar.gz"):

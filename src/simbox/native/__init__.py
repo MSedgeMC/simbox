@@ -95,6 +95,7 @@ from simbox.native.parsers import (
 )
 from simbox.native.presets import (
     NATIVE_DEVICE_PRESETS,
+    NATIVE_PRESET_ALIASES,
     estimate_runtime_min_free_gb,
     infer_runtime_platform,
     list_native_device_presets,
@@ -122,6 +123,7 @@ __all__ = [
     "MAX_XCODE_PKG_BYTES",
     "MIN_X86SIM_INSTALL_FREE_BYTES",
     "NATIVE_DEVICE_PRESETS",
+    "NATIVE_PRESET_ALIASES",
     "RUNTIME_CONSERVATIVE_FREE_GB_BY_PLATFORM",
     "RUNTIME_PEAK_FREE_GB_BY_PLATFORM",
     "VALID_BIOMETRIC_ACTIONS",

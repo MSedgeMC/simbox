@@ -98,12 +98,21 @@ def register_engine_parsers(
     )
 
 
+def _check_reims_status_compat(status: Any) -> None:
+    """Emit release-tag drift warning only for prebuilt release installs (not --from-source)."""
+    if getattr(status, "source", None) == "source":
+        return
+    check_upstream_compatibility("reims-vgpu", status.tag or status.version)
+
+
 def handle_engine_command(
     paths: SimboxPaths,
     args: argparse.Namespace,
     *,
     config: SimboxConfig | None = None,
 ) -> int:
+    from simbox.config import resolve_option
+
     if args.engine_cmd == "status":
         if args.backend == "x86sim":
             x_status = resolve_attr("get_x86sim_status")(paths)
@@ -116,7 +125,7 @@ def handle_engine_command(
         if args.backend == "all":
             reims_status = resolve_attr("get_engine_status")(paths)
             x_status = resolve_attr("get_x86sim_status")(paths)
-            check_upstream_compatibility("reims-vgpu", reims_status.tag or reims_status.version)
+            _check_reims_status_compat(reims_status)
             check_upstream_compatibility("x86sim", x_status.tag or x_status.version)
             if args.json:
                 print_json(
@@ -131,7 +140,7 @@ def handle_engine_command(
                 print(format_x86sim_install_status(x_status))
             return 0
         status = resolve_attr("get_engine_status")(paths)
-        check_upstream_compatibility("reims-vgpu", status.tag or status.version)
+        _check_reims_status_compat(status)
         if args.json:
             print_json(status.to_dict())
         else:
@@ -156,10 +165,11 @@ def handle_engine_command(
                     f"{', '.join(unsupported_flags)} cannot be used with --backend x86sim",
                     hint="Use 'simbox engine install --backend x86sim [--tag TAG] [--force]'.",
                 )
-            effective_tag = (
-                args.tag
-                if args.tag is not None
-                else (config.x86sim_tag if config is not None else None)
+            effective_tag = resolve_option(
+                args.tag,
+                env_var="SIMBOX_X86SIM_TAG",
+                config_value=config.x86sim_tag if config is not None else None,
+                default=None,
             )
             x_status = resolve_attr("install_x86sim")(
                 paths,
@@ -216,10 +226,11 @@ def handle_engine_command(
                         "--no-optimize-tcg, or use --tag <TAG> for a prebuilt release."
                     ),
                 )
-            effective_reims_tag = (
-                args.tag
-                if args.tag is not None
-                else (config.reims_tag if config is not None else None)
+            effective_reims_tag = resolve_option(
+                args.tag,
+                env_var="SIMBOX_REIMS_TAG",
+                config_value=config.reims_tag if config is not None else None,
+                default=None,
             )
             status = resolve_attr("install_prebuilt_engine")(
                 paths,

@@ -12,6 +12,7 @@ from simbox.core.net import (
     ALLOWED_DOWNLOAD_HOSTS,
     MAX_ARCHIVE_DOWNLOAD_BYTES,
     MAX_CHECKSUMS_BYTES,
+    MAX_RELEASES_JSON_BYTES,
     USER_AGENT,
 )
 
@@ -19,7 +20,6 @@ REIMS_RELEASES_API = "https://api.github.com/repos/steelbrain/reims-vgpu/release
 REIMS_REPO_URL = "https://github.com/steelbrain/reims-vgpu.git"
 
 MIN_INSTALL_FREE_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB
-MAX_RELEASES_JSON_BYTES = 2 * 1024 * 1024  # 2 MiB
 MAX_REDIRECTS = 5
 
 COMPANION_TOOLS: tuple[str, ...] = ("reims-vgpu-compile", "reims-restore", "reims-util")

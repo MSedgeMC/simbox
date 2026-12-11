@@ -25,7 +25,7 @@ ALLOWED_DOWNLOAD_HOSTS = frozenset(
         "release-assets.githubusercontent.com",
     }
 )
-MAX_RELEASES_JSON_BYTES = 10 * 1024 * 1024  # 10 MiB
+MAX_RELEASES_JSON_BYTES = 2 * 1024 * 1024  # 2 MiB
 MAX_CHECKSUMS_BYTES = 1 * 1024 * 1024  # 1 MiB
 MAX_ARCHIVE_DOWNLOAD_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB
 MAX_REDIRECTS = 5
@@ -233,9 +233,11 @@ def download_https_file(
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})  # noqa: S310  # validated above
     opener = (opener_factory or build_url_opener)(allowed_hosts)
     deadline = time.monotonic() + timeout
+    dest_opened = False
     completed = False
     try:
         with opener.open(req, timeout=timeout) as resp, dest_path.open("wb") as out:
+            dest_opened = True
             read_bounded_stream(
                 resp,
                 max_bytes=max_bytes,
@@ -256,6 +258,7 @@ def download_https_file(
     ) as exc:
         raise EngineInstallError(f"Failed to download {url}: {exc}") from exc
     finally:
-        if not completed:
-            dest_path.unlink(missing_ok=True)
+        if dest_opened and not completed:
+            with contextlib.suppress(OSError):
+                dest_path.unlink(missing_ok=True)
     return dest_path

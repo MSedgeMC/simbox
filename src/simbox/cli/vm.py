@@ -65,13 +65,22 @@ def register_vm_parsers(
     vm_sub.add_parser("list", parents=[json_parent], help="List VMs and simbox metadata.")
 
     vm_show = vm_sub.add_parser("show", help="Show a VM's settings and state.")
-    vm_show.add_argument("name", help="VM name.")
+    vm_show.add_argument(
+        "name",
+        nargs="?",
+        default=None,
+        help="VM name (defaults to SIMBOX_VM_NAME / config.toml vm_name).",
+    )
 
     vm_create = vm_sub.add_parser(
         "create", parents=[json_parent], help="Create and register a macOS VM."
     )
     vm_create.add_argument("name", help="VM name.")
-    vm_create.add_argument("--profile", required=True, help="Built-in VM profile name.")
+    vm_create.add_argument(
+        "--profile",
+        default=None,
+        help="Built-in VM profile name (falls back to SIMBOX_PROFILE / config.toml).",
+    )
     vm_create.add_argument("--ipsw", default=None, help="IPSW path or 'latest' (ARM64 profiles).")
     vm_create.add_argument("--macos", default=None, help="macOS version/name (x86_64 profiles).")
     vm_create.add_argument("--disk", default=None, help="Existing disk image path.")
@@ -100,8 +109,11 @@ def register_vm_parsers(
     )
     vm_create.add_argument(
         "--ssh-user",
-        default="simbox",
-        help="Guest SSH username to record in simbox state (default: simbox).",
+        default=None,
+        help=(
+            "Guest SSH username to record in simbox state "
+            "(default: SIMBOX_SSH_USER / config.toml / simbox)."
+        ),
     )
     vm_create.add_argument(
         "--identity",
@@ -460,7 +472,12 @@ def register_snapshot_parsers(
     snap_sub = snap_parser.add_subparsers(dest="snapshot_cmd", required=True)
 
     snap_list = snap_sub.add_parser("list", parents=[json_parent], help="List snapshots for a VM.")
-    snap_list.add_argument("name", help="VM name.")
+    snap_list.add_argument(
+        "name",
+        nargs="?",
+        default=None,
+        help="VM name (defaults to SIMBOX_VM_NAME / config.toml vm_name).",
+    )
 
     snap_take = snap_sub.add_parser("take", help="Take a named snapshot of a shut-down VM.")
     snap_take.add_argument("name", help="VM name.")
@@ -492,10 +509,31 @@ def handle_vm_command(
         return 0
 
     if args.vm_cmd == "show":
-        _print_output(mgr.show_vm(args.name))
+        from simbox.cli.common import resolve_vm_name_arg
+
+        _print_output(mgr.show_vm(resolve_vm_name_arg(args.name, config=config)))
         return 0
 
     if args.vm_cmd == "create":
+        from simbox.config import resolve_option
+
+        effective_profile = resolve_option(
+            args.profile,
+            env_var="SIMBOX_PROFILE",
+            config_value=config.profile if config is not None else None,
+            default=None,
+        )
+        if effective_profile is None:
+            raise VmError(
+                "--profile is required for 'simbox vm create'",
+                hint="Pass --profile <NAME>, set SIMBOX_PROFILE, or set profile in config.toml.",
+            )
+        effective_ssh_user = resolve_option(
+            args.ssh_user,
+            env_var="SIMBOX_SSH_USER",
+            config_value=config.ssh_user if config is not None else None,
+            default="simbox",
+        )
         create_kwargs: dict[str, Any] = {
             "ipsw": args.ipsw,
             "macos": args.macos,
@@ -507,14 +545,14 @@ def handle_vm_command(
             "memory_gb": args.memory,
             "resolution": args.resolution,
             "ssh_port": args.ssh_port,
-            "ssh_user": args.ssh_user,
+            "ssh_user": effective_ssh_user,
             "start": args.start,
         }
         if args.identity is not None:
             create_kwargs["ssh_identity"] = str(_optional_cli_path(args.identity, "--identity"))
         record = mgr.create_vm(
             args.name,
-            args.profile,
+            effective_profile,
             **create_kwargs,
         )
         if args.json:
@@ -527,16 +565,30 @@ def handle_vm_command(
         return 0
 
     if args.vm_cmd == "register":
+        from simbox.config import resolve_option
+
         reg_identity = (
             str(_optional_cli_path(args.identity, "--identity"))
             if args.identity is not None
             else None
         )
+        reg_profile = resolve_option(
+            args.profile,
+            env_var="SIMBOX_PROFILE",
+            config_value=config.profile if config is not None else None,
+            default=None,
+        )
+        reg_ssh_user = resolve_option(
+            args.ssh_user,
+            env_var="SIMBOX_SSH_USER",
+            config_value=config.ssh_user if config is not None else None,
+            default=None,
+        )
         record = mgr.register_existing_vm(
             args.name,
-            profile_name=args.profile,
+            profile_name=reg_profile,
             ssh_port=args.ssh_port,
-            ssh_user=args.ssh_user,
+            ssh_user=reg_ssh_user,
             ssh_identity=reg_identity,
             notes=args.notes,
         )
@@ -597,6 +649,8 @@ def handle_vm_command(
             )
         if not args.wait_ssh:
             ssh_only: list[str] = []
+            if args.host is not None:
+                ssh_only.append("--host")
             if args.user is not None:
                 ssh_only.append("--user")
             if args.port is not None:
@@ -638,6 +692,7 @@ def handle_vm_command(
             ssh_only = [
                 flag
                 for flag, val in (
+                    ("--host", args.host),
                     ("--user", args.user),
                     ("--port", args.port),
                     ("--identity", args.identity),
@@ -674,6 +729,8 @@ def handle_vm_command(
                 guest_only.append("--minimal-ui")
             if args.no_sim_tune:
                 guest_only.append("--no-sim-tune")
+            if args.host is not None:
+                guest_only.append("--host")
             if args.user is not None:
                 guest_only.append("--user")
             if args.port is not None:
@@ -818,11 +875,19 @@ def handle_vm_command(
     raise SimboxError(f"Unhandled vm subcommand: {args.vm_cmd!r}")
 
 
-def handle_snapshot_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
+def handle_snapshot_command(
+    paths: SimboxPaths,
+    args: argparse.Namespace,
+    *,
+    config: SimboxConfig | None = None,
+) -> int:
+    from simbox.cli.common import resolve_vm_name_arg
+
     mgr = _resolve_attr("VmManager")(paths)
+    vm_name = resolve_vm_name_arg(args.name, config=config)
 
     if args.snapshot_cmd == "list":
-        raw = mgr.snapshot_list(args.name)
+        raw = mgr.snapshot_list(vm_name)
         if args.json:
             _print_json([snap.to_dict() for snap in _resolve_attr("parse_snapshot_list")(raw)])
         else:
@@ -830,15 +895,15 @@ def handle_snapshot_command(paths: SimboxPaths, args: argparse.Namespace) -> int
         return 0
 
     if args.snapshot_cmd == "take":
-        _print_output(mgr.snapshot_take(args.name, args.snapshot))
+        _print_output(mgr.snapshot_take(vm_name, args.snapshot))
         return 0
 
     if args.snapshot_cmd == "restore":
-        _print_output(mgr.snapshot_restore(args.name, args.snapshot))
+        _print_output(mgr.snapshot_restore(vm_name, args.snapshot))
         return 0
 
     if args.snapshot_cmd == "delete":
-        _print_output(mgr.snapshot_delete(args.name, args.snapshot))
+        _print_output(mgr.snapshot_delete(vm_name, args.snapshot))
         return 0
 
     raise SimboxError(f"Unhandled snapshot subcommand: {args.snapshot_cmd!r}")

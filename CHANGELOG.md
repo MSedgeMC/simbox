@@ -36,4 +36,4 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Mac-free Apple dev loop (`simbox dev`) with Swift, `xtool`, `XCTest`, LLDB, React Native/Expo, and Flutter support.
 - Zero-CPU cgroup freeze/thaw, Mach-O app bundle AOT fingerprinting, warm pools, accessibility snapshots, and host hardware tuning (`simbox turbo`, `simbox host tune`).
 - Instant-on macOS 26 & 27 KVM/TCG VM orchestration (`simbox vm`, `simbox iphone`, `simbox engine`, `simbox drivers`, `simbox doctor`) powered by `reims-vgpu`, QEMU/QMP, and OpenSSH ControlMaster.
-- Non-commercial source-available licensing (`LICENSE`, `NOTICE.md`).
+- Open-source MIT licensing with trademark policy (`LICENSE`, `NOTICE.md`, `TRADEMARK.md`).

@@ -22,6 +22,6 @@ repos:
     hooks:
       - id: bash-compat32-syntax
         name: Bash 3.2 compat syntax check (guest scripts)
-        entry: bash -O compat32 -n
+        entry: bash -c 'for f in "$@"; do bash -O compat32 -n "$f" || exit 1; done' --
         language: system
         files: ^src/simbox/guest/.*\.sh$

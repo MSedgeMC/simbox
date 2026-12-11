@@ -48,7 +48,10 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Bash 3.2 compatibility syntax check
-        run: bash -O compat32 -n src/simbox/guest/*.sh
+        run: |
+          for f in src/simbox/guest/*.sh; do
+            bash -O compat32 -n "$f" || exit 1
+          done
 
       - name: ShellCheck guest scripts
         run: shellcheck src/simbox/guest/*.sh

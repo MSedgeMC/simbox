@@ -406,9 +406,12 @@ def handle_iphone_command(
         return 0
 
     if args.iphone_cmd == "list":
+        from simbox.cli.common import resolve_timeout_arg
+
+        eff_timeout = resolve_timeout_arg(args.timeout, config=config)
         devices = (
-            bridge.list_devices(timeout=args.timeout)
-            if args.timeout is not None
+            bridge.list_devices(timeout=eff_timeout)
+            if eff_timeout is not None
             else bridge.list_devices()
         )
         if args.json:
@@ -418,23 +421,32 @@ def handle_iphone_command(
         return 0
 
     if args.iphone_cmd == "boot":
-        if args.timeout is not None:
-            _print_output(bridge.boot(args.device, timeout=args.timeout))
+        from simbox.cli.common import resolve_timeout_arg
+
+        eff_timeout = resolve_timeout_arg(args.timeout, config=config)
+        if eff_timeout is not None:
+            _print_output(bridge.boot(args.device, timeout=eff_timeout))
         else:
             _print_output(bridge.boot(args.device))
         return 0
 
     if args.iphone_cmd == "shutdown":
-        if args.timeout is not None:
-            _print_output(bridge.shutdown(args.device, timeout=args.timeout))
+        from simbox.cli.common import resolve_timeout_arg
+
+        eff_timeout = resolve_timeout_arg(args.timeout, config=config)
+        if eff_timeout is not None:
+            _print_output(bridge.shutdown(args.device, timeout=eff_timeout))
         else:
             _print_output(bridge.shutdown(args.device))
         return 0
 
     if args.iphone_cmd == "install":
+        from simbox.cli.common import resolve_timeout_arg
+
         app_path = _require_cli_path(args.app_path, "app_path")
-        if args.timeout is not None:
-            _print_output(bridge.install_app(args.device, app_path, timeout=args.timeout))
+        eff_timeout = resolve_timeout_arg(args.timeout, config=config)
+        if eff_timeout is not None:
+            _print_output(bridge.install_app(args.device, app_path, timeout=eff_timeout))
         else:
             _print_output(bridge.install_app(args.device, app_path))
         return 0
@@ -496,7 +508,7 @@ def handle_iphone_command(
         if args.print_cmd:
             print(cmd_str)
             return 0
-        client._ensure_known_hosts_dir()
+        client.ensure_known_hosts_dir()
         if not shutil.which("ssh"):
             raise SshError(
                 "OpenSSH client ('ssh') not found in PATH",
@@ -623,10 +635,20 @@ def handle_iphone_command(
         return 0
 
     if args.iphone_cmd == "smoke-test":
+        from simbox.cli.common import resolve_timeout_arg
+        from simbox.config import resolve_option
+
         smoke_app_path = _optional_cli_path(args.app, "--app", err_cls=IphoneBridgeError)
         smoke_out_path = _optional_cli_path(args.out, "--out", err_cls=IphoneBridgeError)
+        eff_device = resolve_option(
+            args.device,
+            env_var="SIMBOX_DEVICE",
+            config_value=config.device if config is not None else None,
+            default=None,
+        )
+        eff_timeout = resolve_timeout_arg(args.timeout, config=config)
         smoke_kwargs: dict[str, Any] = {
-            "device": args.device,
+            "device": eff_device,
             "test_url": args.url,
             "screenshot_out": smoke_out_path,
             "app_bundle": smoke_app_path,
@@ -637,8 +659,8 @@ def handle_iphone_command(
             smoke_kwargs["display"] = args.display
         if args.boot_timeout is not None:
             smoke_kwargs["boot_timeout"] = args.boot_timeout
-        if args.timeout is not None:
-            smoke_kwargs["action_timeout"] = args.timeout
+        if eff_timeout is not None:
+            smoke_kwargs["action_timeout"] = eff_timeout
         smoke_res = _resolve_attr("run_iphone_smoke_test")(bridge, args.name, **smoke_kwargs)
         if args.json:
             _print_json(smoke_res.to_dict())

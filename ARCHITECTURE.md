@@ -42,10 +42,9 @@ flowchart TD
     OPT --> GUEST["simbox.guest (package data)"]
     IPHONE --> SSH
     IPHONE --> PNG["simbox._png"]
+    CLI --> COMPAT["simbox.compat"]
     NATIVE --> SSH
     NATIVE --> PNG
-    NATIVE --> COMPAT["simbox.compat"]
-    ENGINE --> COMPAT
     DRIVERS --> GUEST
 
     SSH --> PATHS["simbox.paths"]

@@ -47,11 +47,6 @@ def register_drivers_parsers(
         required=True,
         help="Destination directory for staged overlay artifacts and installer script.",
     )
-    drv_stage.add_argument(
-        "--boot-args",
-        default=None,
-        help="Optional OpenCore NVRAM boot-args override.",
-    )
 
 
 def handle_drivers_command(paths: SimboxPaths, args: argparse.Namespace) -> int:

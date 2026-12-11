@@ -376,7 +376,7 @@ class GuestSshClient:
             str(resolved_local),
         ]
 
-    def _ensure_known_hosts_dir(self) -> Path:
+    def ensure_known_hosts_dir(self) -> Path:
         known_hosts_dir = self.known_hosts_path.parent
         try:
             known_hosts_dir.mkdir(parents=True, exist_ok=True)
@@ -385,6 +385,8 @@ class GuestSshClient:
                 f"Failed to create known_hosts directory {known_hosts_dir}: {exc}"
             ) from exc
         return known_hosts_dir
+
+    _ensure_known_hosts_dir = ensure_known_hosts_dir
 
     def _prepare_control_path(self) -> Path | None:
         """Ensure known_hosts dir and resolve+create/verify the 0o700 mux dir once."""

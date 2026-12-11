@@ -23,7 +23,7 @@ ruff check .
 ruff format --check .
 mypy src/simbox
 shellcheck src/simbox/guest/*.sh
-bash -O compat32 -n src/simbox/guest/*.sh
+for f in src/simbox/guest/*.sh; do bash -O compat32 -n "$f" || exit 1; done
 pytest -n auto
 ```
 

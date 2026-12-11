@@ -35,7 +35,7 @@ from simbox.logging_setup import configure_logging
 from simbox.paths import SimboxPaths
 
 _CLI_DESCRIPTION = (
-    "Non-commercial Linux orchestrator for zero-VM Apple 27.2 Simulators "
+    "Open-source Linux-native orchestrator for zero-VM Apple 27.2 Simulators "
     "(iOS, iPadOS, watchOS, tvOS, visionOS, foldable iPhone Duo via x86sim), "
     "Mac-free Swift/xtool/XCTest dev loops, and instant-on macOS 26 & 27 KVM/TCG VMs "
     "(reims-vgpu + QEMU/QMP)."
@@ -125,29 +125,32 @@ def _handle_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
     paths = SimboxPaths()
     config = load_config()
 
+    structured = _use_structured_exit_codes()
+
     if args.command == "doctor":
         rc = handle_doctor_command(paths, args, config=config)
-        if rc != 0 and _use_structured_exit_codes():
-            return int(ExitCode.HOST_UNREADY)
-        return rc
+        return int(ExitCode.HOST_UNREADY) if (rc != 0 and structured) else rc
 
     if args.command == "profiles":
         return handle_profiles_command(args)
 
     if args.command == "engine":
-        return handle_engine_command(paths, args, config=config)
+        rc = handle_engine_command(paths, args, config=config)
+        return int(ExitCode.MISSING_ENGINE) if (rc != 0 and structured) else rc
 
     if args.command == "vm":
         return handle_vm_command(paths, args, config=config)
 
     if args.command == "snapshot":
-        return handle_snapshot_command(paths, args)
+        return handle_snapshot_command(paths, args, config=config)
 
     if args.command == "iphone":
-        return handle_iphone_command(paths, args, config=config)
+        rc = handle_iphone_command(paths, args, config=config)
+        return int(ExitCode.GUEST_ERROR) if (rc != 0 and structured) else rc
 
     if args.command == "native":
-        return handle_native_command(paths, args, config=config)
+        rc = handle_native_command(paths, args, config=config)
+        return int(ExitCode.HOST_UNREADY) if (rc != 0 and structured) else rc
 
     if args.command == "host":
         return handle_host_command(paths, args)

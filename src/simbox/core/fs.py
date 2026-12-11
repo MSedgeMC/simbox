@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import ctypes
 import errno
 import fcntl
 import json
@@ -19,7 +18,6 @@ from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
-from simbox._png import MAX_PNG_FILE_BYTES
 from simbox.errors import (
     DiskSpaceError,
     EngineInstallError,
@@ -30,6 +28,7 @@ from simbox.errors import (
 
 logger = logging.getLogger(__name__)
 
+MAX_PNG_FILE_BYTES = 100 * 1024 * 1024  # 100 MiB (shared with simbox._png without eager import)
 MAX_TOML_BYTES = 2 * 1024 * 1024  # 2 MiB cap for reading vm.toml / vms.toml
 VM_LIFECYCLE_LOCK_NAME = ".simbox-vm.lock"
 
@@ -75,7 +74,7 @@ def atomic_write_text(
             mode="w",
             encoding=encoding,
             dir=target.parent,
-            prefix=f".{target.name}.",
+            prefix=".simbox-",
             suffix=".tmp",
             delete=False,
         ) as handle:
@@ -109,7 +108,7 @@ def atomic_write_bytes(path: Path, content: bytes, *, mode: int | None = None) -
         with tempfile.NamedTemporaryFile(
             mode="wb",
             dir=target.parent,
-            prefix=f".{target.name}.",
+            prefix=".simbox-",
             suffix=".tmp",
             delete=False,
         ) as handle:
@@ -147,10 +146,11 @@ def atomic_update_symlink(
 ) -> None:
     """Atomically replace a symlink via temp-symlink + os.replace."""
     link_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_link = link_path.parent / f".{link_path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    tmp_link = link_path.parent / f".simbox-link-{secrets.token_hex(6)}.tmp"
     try:
         os.symlink(target, tmp_link)
         os.replace(tmp_link, link_path)
+        fsync_dir(link_path.parent)
     except OSError as exc:
         tmp_link.unlink(missing_ok=True)
         raise error_cls(
@@ -170,6 +170,8 @@ def remove_path_force(path: Path) -> None:
 
 def try_atomic_dir_exchange(path_a: Path, path_b: Path) -> bool:
     """Atomically exchange two paths via Linux glibc renameat2(RENAME_EXCHANGE) if available."""
+    import ctypes
+
     try:
         libc = ctypes.CDLL(None, use_errno=True)
         renameat2 = libc.renameat2

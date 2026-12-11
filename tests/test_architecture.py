@@ -153,13 +153,13 @@ class TestArchitectureGuardrails:
             )
             assert proc.returncode == 0, f"{script.name} failed bash syntax check: {proc.stderr}"
 
-    def test_non_commercial_license_boundary_intact(self) -> None:
+    def test_license_and_trademark_boundary_intact(self) -> None:
         assert (REPO_ROOT / "LICENSE").is_file()
         assert (REPO_ROOT / "NOTICE.md").is_file()
+        assert (REPO_ROOT / "TRADEMARK.md").is_file()
         pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         project = pyproject["project"]
-        assert project["license"] == "LicenseRef-NonCommercial"
-        assert "Non-commercial" in project["description"]
-        assert set(project["license-files"]) >= {"LICENSE", "NOTICE.md"}
+        assert project["license"] == "MIT"
+        assert set(project["license-files"]) >= {"LICENSE", "NOTICE.md", "TRADEMARK.md"}
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
-        assert "Non-Commercial" in readme or "Non-commercial" in readme
+        assert "MIT" in readme and "TRADEMARK.md" in readme

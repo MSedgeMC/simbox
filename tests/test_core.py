@@ -209,3 +209,50 @@ class TestCoreSubprocAndHost:
         )
         assert parse_mount_fstype(mounts, Path("/home/user/vms")) == "btrfs"
         assert parse_mount_fstype(mounts, Path("/var/lib")) == "ext4"
+
+    def test_review_fixes_long_names_empty_argv_timeout_and_download_cleanup(
+        self, tmp_path: Path
+    ) -> None:
+        from simbox.core.fs import atomic_update_symlink
+        from simbox.core.net import download_https_file
+
+        # 240-char filename must not hit ENAMETOOLONG when staging temp file/symlink.
+        long_file = tmp_path / ("a" * 240)
+        atomic_write_text(long_file, "ok")
+        assert long_file.read_text(encoding="utf-8") == "ok"
+
+        long_link = tmp_path / ("b" * 240)
+        atomic_update_symlink(long_link, long_file)
+        assert long_link.is_symlink() and long_link.readlink() == long_file
+
+        # Empty argv raises cleanly instead of IndexError.
+        with pytest.raises(SubprocessError, match="must not be empty"):
+            run_argv([])
+
+        # Timeout preserves stdout emitted before timeout.
+        with pytest.raises(SubprocessError) as excinfo:
+            run_argv(
+                [
+                    sys.executable,
+                    "-c",
+                    "import sys, time; print('partial', flush=True); time.sleep(5)",
+                ],
+                timeout=0.3,
+            )
+        assert "partial" in excinfo.value.stdout
+
+        # Failed opener.open() must NOT delete an existing dest_path.
+        existing = tmp_path / "existing.bin"
+        existing.write_bytes(b"keep-me")
+
+        class _BoomOpener:
+            def open(self, *_args: object, **_kwargs: object) -> object:
+                raise OSError("network unreachable")
+
+        with pytest.raises(EngineInstallError, match="Failed to download"):
+            download_https_file(
+                "https://github.com/x86sim/x86sim/releases/download/v0.12.6/a.AppImage",
+                existing,
+                opener_factory=lambda _hosts: _BoomOpener(),
+            )
+        assert existing.read_bytes() == b"keep-me"

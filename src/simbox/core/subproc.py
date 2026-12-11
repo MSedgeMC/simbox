@@ -40,6 +40,8 @@ def run_argv(
 ) -> subprocess.CompletedProcess[str]:
     """Run an external command strictly via argv list (never shell=True)."""
     argv = list(cmd)
+    if not argv:
+        raise error_cls("Command argv must not be empty")
     effective_env: dict[str, str] | None
     if c_locale:
         effective_env = c_locale_env(env)
@@ -61,11 +63,21 @@ def run_argv(
             check=False,
         )
     except subprocess.TimeoutExpired as exc:
+        out_txt = (
+            exc.stdout.decode("utf-8", errors="replace")
+            if isinstance(exc.stdout, (bytes, bytearray))
+            else (exc.stdout if isinstance(exc.stdout, str) else "")
+        )
+        err_txt = (
+            exc.stderr.decode("utf-8", errors="replace")
+            if isinstance(exc.stderr, (bytes, bytearray))
+            else (exc.stderr if isinstance(exc.stderr, str) else "")
+        )
         raise SubprocessError(
             f"Command timed out after {timeout}s: {' '.join(argv)}",
             cmd=argv,
-            stdout=exc.stdout if isinstance(exc.stdout, str) else "",
-            stderr=exc.stderr if isinstance(exc.stderr, str) else "",
+            stdout=out_txt,
+            stderr=err_txt,
         ) from exc
     except OSError as exc:
         raise error_cls(f"Failed to execute {argv[0]!r}: {exc}") from exc

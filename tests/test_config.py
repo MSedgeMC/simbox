@@ -129,3 +129,51 @@ reims_tag = "v0.4.0"
             )
             == "from-default"
         )
+
+    def test_dangling_symlink_and_leading_dash_rejected(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cfg_dir = tmp_path / "xdg" / "simbox"
+        cfg_dir.mkdir(parents=True)
+        dangling = cfg_dir / "config.toml"
+        dangling.symlink_to(tmp_path / "missing-target.toml")
+        monkeypatch.delenv(SIMBOX_CONFIG_ENV, raising=False)
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+        with pytest.raises(SimboxError, match="Failed to read or parse"):
+            load_config()
+
+        dash_cfg = tmp_path / "dash.toml"
+        dash_cfg.write_text('gpu = "--evil"\n', encoding="utf-8")
+        with pytest.raises(SimboxError, match="must not start with"):
+            load_config(dash_cfg)
+
+    def test_cli_end_to_end_config_and_env_precedence(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from unittest.mock import MagicMock, patch
+
+        from simbox.cli import main
+
+        cfg = tmp_path / "config.toml"
+        cfg.write_text(
+            'profile = "macos27-arm64"\nvm_name = "myvm"\nssh_user = "cfguser"\n',
+            encoding="utf-8",
+        )
+        monkeypatch.setenv(SIMBOX_CONFIG_ENV, str(cfg))
+
+        mock_report = MagicMock(ok=True)
+        mock_report.to_dict.return_value = {"ok": True}
+        with patch("simbox.cli.run_doctor", return_value=mock_report) as mock_doc:
+            assert main(["doctor", "--json"]) == 0
+            assert mock_doc.call_args.kwargs["profile_name"] == "macos27-arm64"
+
+            monkeypatch.setenv("SIMBOX_PROFILE", "macos26-x64")
+            assert main(["doctor", "--json"]) == 0
+            assert mock_doc.call_args.kwargs["profile_name"] == "macos26-x64"
+
+            assert main(["doctor", "--profile", "macos27-x64-hybrid", "--json"]) == 0
+            assert mock_doc.call_args.kwargs["profile_name"] == "macos27-x64-hybrid"
+
+        with patch("simbox.cli.VmManager.show_vm", return_value="VM: myvm\n") as mock_show:
+            assert main(["vm", "show"]) == 0
+            mock_show.assert_called_once_with("myvm")

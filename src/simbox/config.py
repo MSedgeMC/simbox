@@ -63,7 +63,13 @@ class SimboxConfig:
         }
 
 
-def _optional_clean_str(value: Any, key: str) -> str | None:
+def _optional_clean_str(
+    value: Any,
+    key: str,
+    *,
+    forbid_leading_dash: bool = False,
+    forbid_path_separators: bool = False,
+) -> str | None:
     if value is None:
         return None
     if not isinstance(value, str) or not value.strip() or has_control_chars(value):
@@ -71,7 +77,18 @@ def _optional_clean_str(value: Any, key: str) -> str | None:
             f"Invalid config.toml value for {key!r}: {value!r}",
             hint=f"Set {key!r} to a non-empty string without control characters.",
         )
-    return value.strip()
+    cleaned = value.strip()
+    if forbid_leading_dash and cleaned.startswith("-"):
+        raise SimboxError(
+            f"Invalid config.toml value for {key!r}: must not start with '-'",
+            hint=f"Set {key!r} to a plain identifier without a leading dash.",
+        )
+    if forbid_path_separators and ("/" in cleaned or "\\" in cleaned or cleaned in {".", ".."}):
+        raise SimboxError(
+            f"Invalid config.toml value for {key!r}: must not contain path separators",
+            hint=f"Set {key!r} to a plain name without '/' or '..'.",
+        )
+    return cleaned
 
 
 def _extract_section(doc: dict[str, Any], name: str) -> dict[str, Any]:
@@ -96,7 +113,15 @@ def load_config(path: Path | None = None) -> SimboxConfig:
     explicit = path is not None or bool(os.environ.get(SIMBOX_CONFIG_ENV, "").strip())
     cfg_path = path if path is not None else default_config_path()
 
-    if not cfg_path.exists():
+    try:
+        exists = os.path.lexists(cfg_path)
+    except OSError as exc:
+        raise SimboxError(
+            f"Failed to inspect simbox config {cfg_path}: {exc}",
+            hint="Check directory permissions or unset SIMBOX_CONFIG.",
+        ) from exc
+
+    if not exists:
         if explicit:
             raise SimboxError(
                 f"Configuration file not found: {cfg_path}",
@@ -125,13 +150,18 @@ def load_config(path: Path | None = None) -> SimboxConfig:
     def _pick(key: str, section: dict[str, Any]) -> Any:
         return section[key] if key in section else doc.get(key)
 
-    gpu = _optional_clean_str(_pick("gpu", defaults_tbl), "gpu")
-    profile = _optional_clean_str(_pick("profile", defaults_tbl), "profile")
+    gpu = _optional_clean_str(_pick("gpu", defaults_tbl), "gpu", forbid_leading_dash=True)
+    profile = _optional_clean_str(
+        _pick("profile", defaults_tbl),
+        "profile",
+        forbid_leading_dash=True,
+        forbid_path_separators=True,
+    )
 
     raw_vm_name = _optional_clean_str(_pick("vm_name", defaults_tbl), "vm_name")
     vm_name = validate_vm_name(raw_vm_name) if raw_vm_name is not None else None
 
-    device = _optional_clean_str(_pick("device", defaults_tbl), "device")
+    device = _optional_clean_str(_pick("device", defaults_tbl), "device", forbid_leading_dash=True)
 
     raw_ssh_user = _optional_clean_str(_pick("ssh_user", defaults_tbl), "ssh_user")
     ssh_user = (
@@ -194,10 +224,23 @@ def resolve_option[T](
     return default
 
 
+def parse_timeout_env(raw: str) -> float:
+    """Parse and validate a positive finite float timeout from an environment variable."""
+    try:
+        parsed = float(raw)
+    except ValueError as exc:
+        raise SimboxError(
+            f"Invalid SIMBOX_TIMEOUT value {raw!r}: expected a positive number",
+            hint="Set SIMBOX_TIMEOUT to a finite number > 0 (seconds).",
+        ) from exc
+    return validate_positive_timeout(parsed, "SIMBOX_TIMEOUT", error_cls=SimboxError)
+
+
 __all__ = [
     "SIMBOX_CONFIG_ENV",
     "SimboxConfig",
     "default_config_path",
     "load_config",
+    "parse_timeout_env",
     "resolve_option",
 ]

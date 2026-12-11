@@ -134,3 +134,69 @@ class TestVersionAndStructuredExitCodes:
             monkeypatch.setenv("SIMBOX_STRUCTURED_EXIT_CODES", "1")
             assert main(["engine", "status"]) == int(ExitCode.MISSING_ENGINE)
             capsys.readouterr()
+
+    def test_host_flag_validation_conflict_guards_and_verbosity_exclusivity(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        # --host "" must be rejected with SshError (exit 1).
+        assert main(["iphone", "status", "ios27", "--host", "", "--json"]) == 1
+        assert "cannot be empty" in capsys.readouterr().out
+
+        # --host without --wait-ssh / --guest / --from-vm must be rejected.
+        assert main(["vm", "wake", "ios27", "--host", "127.0.0.2", "--json"]) == 1
+        assert "--host" in capsys.readouterr().out
+
+        assert main(["vm", "optimize", "ios27", "--host", "127.0.0.2", "--json"]) == 1
+        assert "--host" in capsys.readouterr().out
+
+        assert (
+            main(["native", "setup-xcode", "--xip", "/tmp/a.xip", "--host", "127.0.0.2", "--json"])
+            == 1
+        )
+        assert "--host" in capsys.readouterr().out
+
+        # -q and --debug are mutually exclusive.
+        with pytest.raises(SystemExit) as excinfo:
+            main(["-q", "--debug", "version"])
+        assert excinfo.value.code == 2
+
+    def test_completion_escaping_and_source_engine_compat_silence(
+        self, caplog: pytest.LogCaptureFixture, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        import argparse
+
+        from simbox.engine.models import EngineStatus
+
+        # Verify fish escaping handles trailing backslashes and quotes cleanly.
+        p = argparse.ArgumentParser(prog="simbox")
+        sp = p.add_subparsers(dest="cmd", required=True)
+        sub = sp.add_parser("demo", help="Path C:\\dir\\ and 'quotes'")
+        sub.add_argument("--mode", choices=("fast", "safe"))
+        fish_script = generate_completion(p, "fish")
+        assert r"C:\\dir\\ and \'quotes\'" in fish_script
+        zsh_script = generate_completion(p, "zsh")
+        assert "'--mode') compadd -- 'fast' 'safe'" in zsh_script
+        assert 'if [ "$funcstack[1]" = "_simbox" ]; then' in zsh_script
+        bash_script = generate_completion(p, "bash")
+        assert "if (( COMP_CWORD > 0 )); then" in bash_script
+
+        # Source-built reims-vgpu should NOT emit false-positive release tag drift warning.
+        src_status = EngineStatus(
+            installed=True,
+            source="source",
+            tag="master",
+            version=None,
+            engine_root=None,
+            reims_ctl=None,
+            qemu_x86_64=None,
+            qemu_aarch64=None,
+            tools={},
+            manifest_path=None,
+        )
+        with (
+            patch("simbox.cli.get_engine_status", return_value=src_status),
+            caplog.at_level(logging.WARNING, logger="simbox.compat"),
+        ):
+            assert main(["engine", "status", "--json"]) == 0
+        capsys.readouterr()
+        assert caplog.records == []

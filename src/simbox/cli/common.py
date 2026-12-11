@@ -11,7 +11,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from simbox.errors import HostCheckError, SimboxError, SshError
+from simbox.errors import HostCheckError, SimboxError, SshError, VmError
 from simbox.paths import SimboxPaths
 
 if TYPE_CHECKING:
@@ -118,7 +118,7 @@ def add_verbosity_flags(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Suppress non-error log messages.",
     )
-    parser.add_argument(
+    verbosity.add_argument(
         "--debug",
         action="store_true",
         help="Enable DEBUG logging output on stderr.",
@@ -126,7 +126,7 @@ def add_verbosity_flags(parser: argparse.ArgumentParser) -> None:
 
 
 def print_json(payload: Any) -> None:
-    print(json.dumps(payload, indent=2, sort_keys=True))
+    print(json.dumps(payload, indent=2, sort_keys=True, allow_nan=False))
 
 
 def print_output(text: str) -> None:
@@ -135,7 +135,7 @@ def print_output(text: str) -> None:
 
 
 def add_ssh_options(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--host", default="127.0.0.1", help="Guest SSH host (default: 127.0.0.1).")
+    parser.add_argument("--host", default=None, help="Guest SSH host (default: 127.0.0.1).")
     parser.add_argument("--port", type=int, default=None, help="Guest SSH port override.")
     parser.add_argument("--user", default=None, help="Guest SSH username override.")
     parser.add_argument("--identity", default=None, help="Path to SSH private key file.")
@@ -189,6 +189,46 @@ def parse_kv_pairs(pairs: list[str]) -> dict[str, str]:
     return out
 
 
+def resolve_vm_name_arg(
+    cli_name: str | None,
+    *,
+    config: SimboxConfig | None = None,
+) -> str:
+    """Resolve a VM name via CLI > SIMBOX_VM_NAME > config.toml."""
+    from simbox.config import resolve_option
+
+    resolved = resolve_option(
+        cli_name,
+        env_var="SIMBOX_VM_NAME",
+        config_value=config.vm_name if config is not None else None,
+        default=None,
+    )
+    if resolved is None:
+        raise VmError(
+            "VM name is required",
+            hint="Pass <name>, set SIMBOX_VM_NAME, or set vm_name in config.toml.",
+        )
+    return resolved
+
+
+def resolve_timeout_arg(
+    cli_timeout: float | None,
+    *,
+    config: SimboxConfig | None = None,
+    default: float | None = None,
+) -> float | None:
+    """Resolve a timeout via CLI > SIMBOX_TIMEOUT > config.toml > default."""
+    from simbox.config import parse_timeout_env, resolve_option
+
+    return resolve_option(
+        cli_timeout,
+        env_var="SIMBOX_TIMEOUT",
+        config_value=config.timeout if config is not None else None,
+        default=default,
+        parser=parse_timeout_env,
+    )
+
+
 def build_ssh_config(
     vm_name: str,
     args: argparse.Namespace,
@@ -196,15 +236,15 @@ def build_ssh_config(
     *,
     config: SimboxConfig | None = None,
 ) -> SshConfig:
+    from simbox.config import resolve_option
+
     clean_name = resolve_attr("validate_vm_name")(vm_name)
     record = resolve_attr("get_vm_record")(paths, clean_name)
-    default_user = (
-        config.ssh_user if (config is not None and config.ssh_user is not None) else "simbox"
-    )
-    resolved_user = (
-        args.user
-        if args.user is not None
-        else (record.ssh_user if record is not None else default_user)
+    resolved_user = resolve_option(
+        args.user,
+        env_var="SIMBOX_SSH_USER",
+        config_value=None if record is not None else (config.ssh_user if config else None),
+        default=record.ssh_user if record is not None else "simbox",
     )
     if args.port is not None:
         resolved_port = args.port
@@ -224,7 +264,13 @@ def build_ssh_config(
     resolved_identity = optional_cli_path(args.identity, "--identity", err_cls=SshError)
     if resolved_identity is None and record is not None and record.ssh_identity is not None:
         resolved_identity = Path(record.ssh_identity)
-    host = getattr(args, "host", None) or "127.0.0.1"
+    raw_host = getattr(args, "host", None)
+    if raw_host is None:
+        host = "127.0.0.1"
+    else:
+        if not raw_host.strip():
+            raise SshError("Invalid --host value: cannot be empty")
+        host = raw_host
     return resolve_attr("SshConfig")(
         host=host,
         port=resolved_port,

@@ -1,4 +1,4 @@
-"""simbox — Non-commercial Linux orchestrator for Apple Simulators and macOS VMs."""
+"""simbox — Open-source Linux-native orchestrator for Apple Simulators and macOS VMs."""
 
 from __future__ import annotations
 

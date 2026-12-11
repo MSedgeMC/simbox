@@ -35,9 +35,14 @@ def handle_doctor_command(
     *,
     config: SimboxConfig | None = None,
 ) -> int:
-    effective_profile = args.profile
-    if effective_profile is None and config is not None and config.profile is not None:
-        effective_profile = config.profile
+    from simbox.config import resolve_option
+
+    effective_profile = resolve_option(
+        args.profile,
+        env_var="SIMBOX_PROFILE",
+        config_value=config.profile if config is not None else None,
+        default=None,
+    )
     report = resolve_attr("run_doctor")(paths, profile_name=effective_profile)
     if args.json:
         print_json(report.to_dict())

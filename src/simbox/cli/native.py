@@ -772,15 +772,23 @@ def handle_native_command(
         return 0 if report.ready else 1
 
     if args.native_cmd == "gpus":
+        from simbox.config import resolve_option
+
+        eff_device = resolve_option(
+            args.device,
+            env_var="SIMBOX_DEVICE",
+            config_value=config.device if config is not None else None,
+            default=None,
+        )
         if args.gpu_selector is not None:
-            if not args.device:
+            if not eff_device:
                 raise SimboxError(
                     "--set requires --device <NAME>",
                     hint="Example: simbox native gpus --device iphone18 --set auto",
                 )
-            gpu_report = client.set_gpu(args.device, args.gpu_selector)
+            gpu_report = client.set_gpu(eff_device, args.gpu_selector)
         else:
-            gpu_report = client.list_gpus(device=args.device)
+            gpu_report = client.list_gpus(device=eff_device)
         if args.json:
             _print_json({"ok": True, **gpu_report.to_dict()})
         else:
@@ -817,9 +825,15 @@ def handle_native_command(
                 timeout=args.timeout,
             )
         else:
-            if args.user is not None or args.port is not None or args.identity is not None:
+            if (
+                args.host is not None
+                or args.user is not None
+                or args.port is not None
+                or args.identity is not None
+            ):
                 raise SimboxError(
-                    "SSH options (--user, --port, --identity) are only valid with --from-vm",
+                    "SSH options (--host, --user, --port, --identity) are only valid "
+                    "with --from-vm",
                     hint="Remove SSH flags when extracting from --xip, --pkg, or --xcode-app.",
                 )
             raw_src = next(val for val in (args.xip, args.pkg, args.xcode_app) if val is not None)
@@ -906,11 +920,19 @@ def handle_native_command(
                     "'simbox native create ipad13 --model \"iPad Pro 13-inch (M5)\"'."
                 ),
             )
+        from simbox.config import resolve_option
+
         chosen = args.preset if args.preset is not None else args.model
+        eff_gpu = resolve_option(
+            args.gpu,
+            env_var="SIMBOX_GPU",
+            config_value=config.gpu if config is not None else None,
+            default=None,
+        )
         created = client.create_device(
             args.name,
             chosen,
-            gpu=args.gpu if args.gpu is not None else (config.gpu if config is not None else None),
+            gpu=eff_gpu,
             strict_preset=(args.preset is not None),
         )
         if args.json:
@@ -931,12 +953,20 @@ def handle_native_command(
         return 0
 
     if args.native_cmd == "boot":
+        from simbox.config import resolve_option
+
+        eff_gpu = resolve_option(
+            args.gpu,
+            env_var="SIMBOX_GPU",
+            config_value=config.gpu if config is not None else None,
+            default=None,
+        )
         boot_res = client.start_device(
             args.name,
             wait_home=not args.no_wait_home,
             wait_slot_seconds=args.wait_slot,
             home_timeout=args.timeout,
-            gpu=args.gpu if args.gpu is not None else (config.gpu if config is not None else None),
+            gpu=eff_gpu,
         )
         if args.json:
             _print_json({"ok": True, **boot_res.to_dict()})
