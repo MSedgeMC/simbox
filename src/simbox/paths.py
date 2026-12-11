@@ -10,6 +10,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from simbox.errors import SimboxError
+
 SIMBOX_HOME_ENV = "SIMBOX_HOME"
 SIMBOX_X86SIM_BIN_ENV = "SIMBOX_X86SIM_BIN"
 XDG_DATA_HOME_ENV = "XDG_DATA_HOME"
@@ -141,7 +143,16 @@ def lookup_reims_vm_dir(
 def _default_simbox_home() -> Path:
     env_home = os.environ.get(SIMBOX_HOME_ENV, "").strip()
     if env_home:
-        return Path(env_home).expanduser()
+        expanded = _safe_expanduser(env_home)
+        if expanded is None:
+            raise SimboxError(
+                f"Invalid {SIMBOX_HOME_ENV} override: {env_home!r}",
+                hint=(
+                    "Set SIMBOX_HOME to an absolute path whose leading ~ can be expanded, "
+                    "or unset it to use $XDG_DATA_HOME/simbox."
+                ),
+            )
+        return expanded
     return xdg_data_home() / "simbox"
 
 
