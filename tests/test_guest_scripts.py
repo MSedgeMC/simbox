@@ -7,7 +7,6 @@ import os
 import shlex
 import signal
 import subprocess
-import sys
 import time
 from pathlib import Path
 
@@ -3235,8 +3234,10 @@ class TestCompoundProbeFastXcodeAndDebloat:
         finally:
             _bash_supports_compat32.cache_clear()
 
-        monkeypatch.setattr(sys.modules[__name__], "_bash_executable", lambda: "/bin/bash")
-        monkeypatch.setattr(sys.modules[__name__], "_bash_supports_compat32", lambda _exe: False)
+        import _iphone_helpers
+
+        monkeypatch.setattr(_iphone_helpers, "_bash_executable", lambda: "/bin/bash")
+        monkeypatch.setattr(_iphone_helpers, "_bash_supports_compat32", lambda _exe: False)
         assert _bash_compat32_argv("-s", "--", "--restore-ui") == [
             "/bin/bash",
             "-s",
@@ -3244,7 +3245,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
             "--restore-ui",
         ]
 
-        monkeypatch.setattr(sys.modules[__name__], "_bash_supports_compat32", lambda _exe: True)
+        monkeypatch.setattr(_iphone_helpers, "_bash_supports_compat32", lambda _exe: True)
         assert _bash_compat32_argv("-s", "--", "--restore-ui") == [
             "/bin/bash",
             "-O",
