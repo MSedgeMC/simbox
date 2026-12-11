@@ -185,7 +185,7 @@ def parse_kv_pairs(pairs: list[str]) -> dict[str, str]:
         if "=" not in item:
             raise SimboxError(f"Expected KEY=VALUE, got {item!r}")
         k, v = item.split("=", 1)
-        out[k] = v
+        out[k.strip()] = v.strip()
     return out
 
 

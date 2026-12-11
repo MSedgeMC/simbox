@@ -1089,6 +1089,7 @@ class VmManager:
         profile_name: str | None = None,
         ssh_port: int | None = None,
         ssh_user: str | None = None,
+        default_ssh_user: str | None = None,
         ssh_identity: str | None = None,
         notes: str | None = None,
     ) -> VmRecord:
@@ -1122,6 +1123,9 @@ class VmManager:
         validated_prof = get_profile(profile_name) if profile_name is not None else None
         validated_port = _validate_port(ssh_port, "ssh_port") if ssh_port is not None else None
         validated_user = validate_ssh_user(ssh_user) if ssh_user is not None else None
+        validated_default_user = (
+            validate_ssh_user(default_ssh_user) if default_ssh_user is not None else "simbox"
+        )
         validated_identity = (
             _validate_ssh_identity(ssh_identity) if ssh_identity is not None else None
         )
@@ -1177,7 +1181,7 @@ class VmManager:
             eff_user = (
                 validated_user
                 if validated_user is not None
-                else (existing.ssh_user if existing is not None else "simbox")
+                else (existing.ssh_user if existing is not None else validated_default_user)
             )
             eff_identity = (
                 validated_identity

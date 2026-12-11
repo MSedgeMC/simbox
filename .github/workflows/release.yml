@@ -110,7 +110,12 @@ jobs:
           name: release-dist
           path: dist
 
+      - name: Stage wheel and sdist for PyPI (excluding SHA256SUMS.txt)
+        run: |
+          mkdir -p dist-pypi
+          cp dist/*.whl dist/*.tar.gz dist-pypi/
+
       - name: Publish to PyPI via Trusted Publishing
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
-          packages-dir: dist
+          packages-dir: dist-pypi

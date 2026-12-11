@@ -210,10 +210,8 @@ reims_tag = "v0.4.0"
             ssh_identity=None,
         )
         existing.to_dict.return_value = {"name": "old-x64"}
-        with (
-            patch("simbox.cli.get_vm_record", return_value=existing),
-            patch("simbox.cli.VmManager.register_existing_vm", return_value=existing) as mock_reg,
-        ):
+        with patch("simbox.cli.VmManager.register_existing_vm", return_value=existing) as mock_reg:
             assert main(["vm", "register", "old-x64", "--notes", "updated", "--json"]) == 0
             assert mock_reg.call_args.kwargs["profile_name"] is None
             assert mock_reg.call_args.kwargs["ssh_user"] is None
+            assert mock_reg.call_args.kwargs["default_ssh_user"] == "cfguser"

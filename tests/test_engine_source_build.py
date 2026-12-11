@@ -252,7 +252,7 @@ esac
         with (
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
-            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch(
                 "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
@@ -302,7 +302,7 @@ esac
         with (
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
-            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch(
                 "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
@@ -345,7 +345,7 @@ esac
         with (
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
-            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch(
                 "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
@@ -442,7 +442,7 @@ esac
         with (
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
-            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch(
                 "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
@@ -555,7 +555,7 @@ esac
             caplog.at_level("WARNING", logger="simbox.engine"),
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
-            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch(
                 "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
@@ -647,7 +647,7 @@ esac
         with (
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
-            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch(
                 "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
@@ -673,7 +673,7 @@ esac
         script_path.unlink()
         script_path.symlink_to(outside_script)
         with (
-            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch(
                 "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
@@ -691,7 +691,7 @@ esac
         (src_dir / "scripts").rmdir()
         (src_dir / "scripts").symlink_to(outside_scripts_dir)
         with (
-            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch(
                 "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
@@ -715,7 +715,7 @@ esac
         with (
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
-            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch(
                 "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
@@ -805,7 +805,7 @@ esac
         with (
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
-            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch(
                 "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
@@ -831,7 +831,7 @@ esac
         with (
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
-            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch(
                 "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
@@ -850,7 +850,7 @@ esac
         with (
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
-            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch(
                 "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
@@ -874,7 +874,7 @@ esac
         with (
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
-            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch(
                 "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
@@ -899,7 +899,7 @@ esac
         # Holding the lock makes a concurrent source install fail fast without touching git
         with (
             _source_install_lock(paths),
-            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch(
                 "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
@@ -920,7 +920,7 @@ esac
         lock_file.unlink()
         lock_file.symlink_to(outside_lock)
         with (
-            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch(
                 "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
@@ -937,7 +937,7 @@ esac
         outside_dir.mkdir()
         sym_paths.engine_dir.symlink_to(outside_dir)
         with (
-            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("simbox.engine.source_build.ensure_free_disk_space"),
             pytest.raises(EngineInstallError, match="symlinked engine directory"),
         ):
             install_engine_from_source(sym_paths, ref="master")
@@ -1002,7 +1002,7 @@ esac
         with (
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
-            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch(
                 "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
@@ -1039,7 +1039,7 @@ esac
         with (
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
-            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch(
                 "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
@@ -1068,7 +1068,7 @@ esac
         with (
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
-            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch(
                 "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
@@ -1099,7 +1099,7 @@ esac
         with (
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
-            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch(
                 "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
@@ -1313,7 +1313,7 @@ esac
         outside_src.mkdir()
         src_sym_paths.engine_source_dir.parent.symlink_to(outside_src)
         with (
-            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch(
                 "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
@@ -1328,7 +1328,7 @@ esac
         src_sym_paths.engine_source_dir.parent.mkdir(parents=True, exist_ok=True)
         src_sym_paths.engine_source_dir.symlink_to(outside_src)
         with (
-            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch(
                 "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
@@ -1549,7 +1549,7 @@ esac
         with (
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
-            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch(
                 "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
@@ -1609,7 +1609,7 @@ esac
         with (
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="aarch64"),
-            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch(
                 "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
@@ -1672,7 +1672,7 @@ esac
             caplog.at_level("WARNING", logger="simbox.engine"),
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="riscv64"),
-            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch(
                 "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
@@ -1812,7 +1812,7 @@ esac
         with (
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="aarch64"),
-            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch(
                 "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
@@ -1869,7 +1869,7 @@ esac
         with (
             patch("platform.system", return_value="Darwin"),
             patch("platform.machine", return_value="arm64"),
-            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch(
                 "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
@@ -1983,7 +1983,7 @@ esac
         with (
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
-            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch(
                 "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
@@ -2026,7 +2026,7 @@ esac
         with (
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
-            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch(
                 "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
@@ -2085,7 +2085,7 @@ esac
         with (
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
-            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch(
                 "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
@@ -2138,7 +2138,7 @@ esac
         with (
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="aarch64"),
-            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch(
                 "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
@@ -2251,7 +2251,7 @@ esac
         with (
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
-            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch(
                 "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
@@ -2390,7 +2390,7 @@ esac
         with (
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
-            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch(
                 "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
@@ -2682,7 +2682,7 @@ esac
         with (
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
-            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch(
                 "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
@@ -2700,7 +2700,7 @@ esac
         with (
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
-            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch(
                 "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
@@ -2720,7 +2720,7 @@ esac
         with (
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
-            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch(
                 "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
@@ -2784,7 +2784,7 @@ esac
         with (
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
-            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch(
                 "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
@@ -3024,7 +3024,7 @@ esac
         with (
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
-            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch(
                 "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
@@ -3227,7 +3227,7 @@ esac
         with (
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
-            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch(
                 "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
@@ -3297,7 +3297,7 @@ esac
         with (
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
-            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch(
                 "shutil.which",
                 side_effect=lambda name: (
@@ -3400,7 +3400,7 @@ esac
             fcntl.flock(held_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             try:
                 with (
-                    patch("simbox.core.fs.ensure_free_disk_space"),
+                    patch("simbox.engine.source_build.ensure_free_disk_space"),
                     patch(
                         "shutil.which",
                         side_effect=lambda name: (
@@ -3429,7 +3429,7 @@ esac
             fcntl.flock(held_rel_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             try:
                 with (
-                    patch("simbox.core.fs.ensure_free_disk_space"),
+                    patch("simbox.engine.source_build.ensure_free_disk_space"),
                     patch(
                         "shutil.which",
                         side_effect=lambda name: (
@@ -3457,7 +3457,7 @@ esac
         monkeypatch.setenv("CARGO_INSTALL_ROOT", str(never_created_cargo))
         monkeypatch.setenv("XDG_DATA_HOME", str(never_created_xdg))
         with (
-            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch(
                 "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
@@ -3504,7 +3504,7 @@ esac
 
         with (
             patch("simbox.engine.source_build._source_install_locks", side_effect=spy_locks),
-            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch(
                 "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
@@ -3647,7 +3647,7 @@ esac
             fcntl.flock(held_cache_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             try:
                 with (
-                    patch("simbox.core.fs.ensure_free_disk_space"),
+                    patch("simbox.engine.source_build.ensure_free_disk_space"),
                     patch(
                         "shutil.which",
                         side_effect=lambda name: (
@@ -3680,7 +3680,7 @@ esac
             fcntl.flock(held_home_cache_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             try:
                 with (
-                    patch("simbox.core.fs.ensure_free_disk_space"),
+                    patch("simbox.engine.source_build.ensure_free_disk_space"),
                     patch(
                         "shutil.which",
                         side_effect=lambda name: (
@@ -3766,7 +3766,7 @@ esac
         with (
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
-            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch(
                 "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
@@ -4008,7 +4008,7 @@ esac
             with (
                 patch("platform.system", return_value="Linux"),
                 patch("platform.machine", return_value="x86_64"),
-                patch("simbox.core.fs.ensure_free_disk_space"),
+                patch("simbox.engine.source_build.ensure_free_disk_space"),
                 patch(
                     "shutil.which",
                     side_effect=lambda name: (
@@ -4040,7 +4040,7 @@ esac
                 with (
                     patch("platform.system", return_value="Linux"),
                     patch("platform.machine", return_value="x86_64"),
-                    patch("simbox.core.fs.ensure_free_disk_space"),
+                    patch("simbox.engine.source_build.ensure_free_disk_space"),
                     patch(
                         "shutil.which",
                         side_effect=lambda name: (
@@ -4073,7 +4073,7 @@ esac
             with (
                 patch("platform.system", return_value="Linux"),
                 patch("platform.machine", return_value="x86_64"),
-                patch("simbox.core.fs.ensure_free_disk_space"),
+                patch("simbox.engine.source_build.ensure_free_disk_space"),
                 patch(
                     "shutil.which",
                     side_effect=lambda name: (
@@ -4119,7 +4119,7 @@ esac
             with (
                 patch("platform.system", return_value="Linux"),
                 patch("platform.machine", return_value="x86_64"),
-                patch("simbox.core.fs.ensure_free_disk_space"),
+                patch("simbox.engine.source_build.ensure_free_disk_space"),
                 patch("shutil.which", side_effect=fake_which_with_real_path),
                 patch("simbox.engine.source_build._run_checked", side_effect=spy_run_checked),
             ):
@@ -4149,7 +4149,7 @@ esac
             with (
                 patch("platform.system", return_value="Linux"),
                 patch("platform.machine", return_value="x86_64"),
-                patch("simbox.core.fs.ensure_free_disk_space"),
+                patch("simbox.engine.source_build.ensure_free_disk_space"),
                 patch("shutil.which", side_effect=fake_which_with_real_path),
                 patch("simbox.engine.source_build._run_checked", side_effect=spy_run_checked),
             ):
@@ -4187,7 +4187,7 @@ esac
             with (
                 patch("platform.system", return_value="Linux"),
                 patch("platform.machine", return_value="x86_64"),
-                patch("simbox.core.fs.ensure_free_disk_space"),
+                patch("simbox.engine.source_build.ensure_free_disk_space"),
                 patch(
                     "shutil.which",
                     side_effect=lambda name: (
@@ -4252,7 +4252,7 @@ esac
                 with (
                     patch("platform.system", return_value="Linux"),
                     patch("platform.machine", return_value="x86_64"),
-                    patch("simbox.core.fs.ensure_free_disk_space"),
+                    patch("simbox.engine.source_build.ensure_free_disk_space"),
                     patch("shutil.which", side_effect=fake_which_with_real_path),
                     patch(
                         "simbox.engine.source_build._pkg_config_exists",
@@ -4389,7 +4389,7 @@ esac
 
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             with (
-                patch("simbox.core.fs.ensure_free_disk_space"),
+                patch("simbox.engine.source_build.ensure_free_disk_space"),
                 patch("simbox.engine.source_build._run_checked"),
                 patch("shutil.which", side_effect=lambda name: f"/usr/bin/{name}"),
                 pytest.raises(EngineInstallError, match="already in progress"),
@@ -4413,7 +4413,7 @@ esac
             yield  # pragma: no cover
 
         with (
-            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch("simbox.engine.source_build._run_checked"),
             patch("shutil.which", side_effect=lambda name: f"/usr/bin/{name}"),
             patch("simbox.engine.source_build._source_install_locks", side_effect=spy_locks),
@@ -4428,7 +4428,7 @@ esac
             paths_uncloned.engine_source_dir.absolute() / "../shared_cargo_target_rel"
         )
         with (
-            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch("simbox.engine.source_build._run_checked"),
             patch("shutil.which", side_effect=lambda name: f"/usr/bin/{name}"),
             patch("simbox.engine.source_build._source_install_locks", side_effect=spy_locks),
@@ -4603,7 +4603,7 @@ fn vmapple(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
         with (
-            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch("shutil.which", side_effect=lambda name: f"/usr/bin/{name}"),
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
@@ -4691,7 +4691,7 @@ fn vmapple(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
         with (
-            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch("shutil.which", side_effect=lambda name: f"/usr/bin/{name}"),
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
@@ -4718,7 +4718,7 @@ fn vmapple(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
         with (
-            patch("simbox.core.fs.ensure_free_disk_space"),
+            patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch("shutil.which", side_effect=lambda name: f"/usr/bin/{name}"),
             patch("simbox.engine.source_build._run_checked", side_effect=no_opt_run),
         ):

@@ -22,9 +22,9 @@ def c_locale_env(
 ) -> dict[str, str]:
     """Return a copy of the process environment with LC_ALL=C forced."""
     env = dict(os.environ if base is None else base)
-    env["LC_ALL"] = "C"
     if extra:
         env.update(extra)
+    env["LC_ALL"] = "C"
     return env
 
 

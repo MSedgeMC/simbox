@@ -125,27 +125,15 @@ def _detect_zram_and_disk_swap(swaps_path: Path | None = None) -> tuple[bool, bo
 
 
 def _detect_reflink_fstype(target_dir: Path, mounts_path: Path | None = None) -> str | None:
+    from simbox.core.host import parse_mount_fstype
+
     path = mounts_path if mounts_path is not None else _PROC_MOUNTS
     txt = _read_bounded_sysfs_text(path, max_bytes=65536) or ""
     try:
         resolved = target_dir.expanduser().resolve()
     except (OSError, RuntimeError):
         resolved = target_dir.absolute()
-    target_str = str(resolved)
-    best_len = -1
-    best_fs: str | None = None
-    for line in txt.splitlines():
-        parts = line.split()
-        if len(parts) < 3:
-            continue
-        mp = parts[1].replace("\\040", " ")
-        fs = parts[2].lower()
-        if (mp == "/" or target_str == mp or target_str.startswith(mp.rstrip("/") + "/")) and len(
-            mp
-        ) >= best_len:
-            best_len = len(mp)
-            best_fs = fs
-    return best_fs
+    return parse_mount_fstype(txt, resolved)
 
 
 def build_turbo_gpu_env(

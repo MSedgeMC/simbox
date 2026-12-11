@@ -37,7 +37,6 @@ from simbox.optimize.pinning import (
     resolve_live_vm_pid,
 )
 from simbox.optimize.storage import (
-    defrag_btrfs_disk,
     detect_path_fstype,
     has_external_disk_snapshots,
     resolve_vm_toml_file_path,
@@ -63,7 +62,6 @@ __all__ = [
     "OptimizeStep",
     "PinResult",
     "VmManagerProtocol",
-    "defrag_btrfs_disk",
     "detect_btrfs_nocomp",
     "detect_host_gpu_vendors",
     "detect_host_jemalloc",

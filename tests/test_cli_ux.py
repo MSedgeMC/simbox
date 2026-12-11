@@ -6,12 +6,14 @@ import io
 import logging
 import shutil
 import subprocess
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
 import simbox
 from simbox.cli import build_parser, main
+from simbox.cli.common import parse_kv_pairs
 from simbox.cli.completion import SUPPORTED_SHELLS, generate_completion
 from simbox.errors import (
     EngineInstallError,
@@ -23,6 +25,8 @@ from simbox.errors import (
     classify_error_exit_code,
 )
 from simbox.logging_setup import configure_logging, resolve_log_level, should_use_color
+
+_REAL_SHUTIL_WHICH = shutil.which
 
 
 class TestLoggingAndColor:
@@ -84,7 +88,7 @@ class TestShellCompletions:
 
     def test_bash_completion_passes_bash_syntax_check(self) -> None:
         script = generate_completion(build_parser(), "bash")
-        bash = shutil.which("bash") or "/bin/bash"
+        bash = _REAL_SHUTIL_WHICH("bash") or "/bin/bash"
         proc = subprocess.run(
             [bash, "-n"],
             input=script,
@@ -200,3 +204,20 @@ class TestVersionAndStructuredExitCodes:
             assert main(["engine", "status", "--json"]) == 0
         capsys.readouterr()
         assert caplog.records == []
+
+    def test_config_independent_commands_ignore_broken_config_and_kv_strips_spaces(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        bad_cfg = tmp_path / "broken.toml"
+        bad_cfg.write_text('timeout = "soon"\n', encoding="utf-8")
+        monkeypatch.setenv("SIMBOX_CONFIG", str(bad_cfg))
+
+        # `profiles list` does not use config.toml and must still succeed.
+        assert main(["profiles", "list", "--json"]) == 0
+        assert "macos27" in capsys.readouterr().out
+
+        # parse_kv_pairs trims spaces around KEY = VALUE.
+        assert parse_kv_pairs(["X86SIM_MAX_DEVICES = 4", "FOO=bar"]) == {
+            "X86SIM_MAX_DEVICES": "4",
+            "FOO": "bar",
+        }

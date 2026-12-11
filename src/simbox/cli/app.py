@@ -122,17 +122,29 @@ def _handle_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
         sys.stdout.write(generate_completion(parser, args.shell))
         return int(ExitCode.OK)
 
-    paths = SimboxPaths()
-    config = load_config()
+    if args.command == "profiles":
+        return handle_profiles_command(args)
 
+    paths = SimboxPaths()
+
+    if args.command == "host":
+        return handle_host_command(paths, args)
+
+    if args.command == "turbo":
+        return handle_turbo_command(paths, args)
+
+    if args.command == "dev":
+        return handle_dev_command(paths, args)
+
+    if args.command == "drivers":
+        return handle_drivers_command(paths, args)
+
+    config = load_config()
     structured = _use_structured_exit_codes()
 
     if args.command == "doctor":
         rc = handle_doctor_command(paths, args, config=config)
         return int(ExitCode.HOST_UNREADY) if (rc != 0 and structured) else rc
-
-    if args.command == "profiles":
-        return handle_profiles_command(args)
 
     if args.command == "engine":
         rc = handle_engine_command(paths, args, config=config)
@@ -150,19 +162,11 @@ def _handle_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
 
     if args.command == "native":
         rc = handle_native_command(paths, args, config=config)
-        return int(ExitCode.HOST_UNREADY) if (rc != 0 and structured) else rc
-
-    if args.command == "host":
-        return handle_host_command(paths, args)
-
-    if args.command == "turbo":
-        return handle_turbo_command(paths, args)
-
-    if args.command == "dev":
-        return handle_dev_command(paths, args)
-
-    if args.command == "drivers":
-        return handle_drivers_command(paths, args)
+        if rc != 0 and structured:
+            if getattr(args, "native_cmd", None) == "runtime":
+                return int(ExitCode.GUEST_ERROR)
+            return int(ExitCode.HOST_UNREADY)
+        return rc
 
     raise SimboxError(f"Unhandled command: {args.command!r}")
 

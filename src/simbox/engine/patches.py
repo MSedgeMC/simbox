@@ -15,6 +15,7 @@ from simbox.engine.models import (
     DEFAULT_TCG_TB_SIZE_MB,
     MIN_TCG_TB_2G_RAM_BYTES,
     QemuRsPatchResult,
+    derive_native_cpu,
 )
 from simbox.errors import EngineInstallError
 
@@ -920,16 +921,7 @@ def _extract_target_cpu_from_tokens(tokens: Sequence[str]) -> str | None:
     return last_cpu
 
 
-def _derive_native_cpu(
-    qemu_native_march: bool | None,
-    rust_native_cpu: bool | None,
-) -> bool | None:
-    """Derive aggregate native_cpu from component flags without contradicting partial states."""
-    if qemu_native_march is True and rust_native_cpu is True:
-        return True
-    if qemu_native_march is False or rust_native_cpu is False:
-        return False
-    return None
+_derive_native_cpu = derive_native_cpu
 
 
 def _rust_env_targets_native_cpu(env: Mapping[str, str]) -> bool | None:

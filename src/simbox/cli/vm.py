@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import re
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from simbox.cli.common import (
@@ -39,7 +40,12 @@ _SIM_UDID_RE = re.compile(
 _DISK_CONTROLLER_CHOICES = DISK_CONTROLLER_CHOICES
 _add_ssh_options = add_ssh_options
 _build_ssh_config = build_ssh_config
-_optional_cli_path = optional_cli_path
+
+
+def _optional_cli_path(raw: str | None, flag: str) -> Path | None:
+    return optional_cli_path(raw, flag, err_cls=VmError)
+
+
 _require_cli_path = require_cli_path
 _print_json = print_json
 _print_output = print_output
@@ -572,32 +578,24 @@ def handle_vm_command(
             if args.identity is not None
             else None
         )
-        # Preserve existing state.json / vm.toml auto-detection for profile & ssh_user:
-        # only fall back to SIMBOX_SSH_USER / config.ssh_user when registering a new VM.
-        clean_reg_name = _resolve_attr("validate_vm_name")(args.name)
-        existing_record = _resolve_attr("get_vm_record")(paths, clean_reg_name)
-        reg_ssh_user = (
-            args.ssh_user
-            if args.ssh_user is not None
-            else (
-                None
-                if existing_record is not None
-                else resolve_option(
-                    None,
-                    env_var="SIMBOX_SSH_USER",
-                    config_value=config.ssh_user if config is not None else None,
-                    default=None,
-                )
-            )
+        # Keep configured SSH user fallback separate from explicit --ssh-user so
+        # register_existing_vm() resolves precedence atomically under the state lock.
+        fallback_ssh_user = resolve_option(
+            None,
+            env_var="SIMBOX_SSH_USER",
+            config_value=config.ssh_user if config is not None else None,
+            default=None,
         )
-        record = mgr.register_existing_vm(
-            args.name,
-            profile_name=args.profile,
-            ssh_port=args.ssh_port,
-            ssh_user=reg_ssh_user,
-            ssh_identity=reg_identity,
-            notes=args.notes,
-        )
+        reg_kwargs: dict[str, Any] = {
+            "profile_name": args.profile,
+            "ssh_port": args.ssh_port,
+            "ssh_user": args.ssh_user,
+            "ssh_identity": reg_identity,
+            "notes": args.notes,
+        }
+        if fallback_ssh_user is not None:
+            reg_kwargs["default_ssh_user"] = fallback_ssh_user
+        record = mgr.register_existing_vm(args.name, **reg_kwargs)
         if args.json:
             _print_json({"ok": True, **record.to_dict()})
         else:
