@@ -66,9 +66,9 @@ def _isolate_host_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iter
         monkeypatch.setattr(
             "simbox.engine.patches._PROC_MEMINFO", tmp_path / "_isolated_proc_meminfo"
         )
-        monkeypatch.setattr("simbox.optimize._JEMALLOC_FALLBACK_CANDIDATES", ())
-        monkeypatch.setattr("simbox.optimize._JEMALLOC_LDCONFIG_FALLBACK_PATHS", ())
-        monkeypatch.setattr("simbox.optimize._TRUSTED_SYSTEM_LIB_ROOTS", ())
+        monkeypatch.setattr("simbox.optimize.jemalloc._JEMALLOC_FALLBACK_CANDIDATES", ())
+        monkeypatch.setattr("simbox.optimize.jemalloc._JEMALLOC_LDCONFIG_FALLBACK_PATHS", ())
+        monkeypatch.setattr("simbox.optimize.jemalloc._TRUSTED_SYSTEM_LIB_ROOTS", ())
         fake_sys = tmp_path / "_isolated_sys"
         monkeypatch.setattr("simbox.doctor._PROC_CPUINFO", tmp_path / "_isolated_proc_cpuinfo")
         monkeypatch.setattr("simbox.doctor._PROC_SWAPS", tmp_path / "_isolated_proc_swaps")
@@ -101,5 +101,7 @@ def _isolate_host_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iter
             "simbox.doctor._SYS_KVM_INTEL_APICV", fake_sys / "kvm_intel_enable_apicv"
         )
         monkeypatch.setattr("simbox.doctor._SYS_KVM_INTEL_EPT", fake_sys / "kvm_intel_ept")
-        monkeypatch.setattr("simbox.optimize._SYS_PCI_DEVICES_ROOT", fake_sys / "pci_devices")
+        monkeypatch.setattr(
+            "simbox.optimize.jemalloc._SYS_PCI_DEVICES_ROOT", fake_sys / "pci_devices"
+        )
         yield

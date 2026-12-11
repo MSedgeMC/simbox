@@ -30,7 +30,7 @@ from simbox.errors import (
 
 logger = logging.getLogger(__name__)
 
-MAX_TOML_BYTES = 1024 * 1024  # 1 MiB cap for reading vm.toml / vms.toml
+MAX_TOML_BYTES = 2 * 1024 * 1024  # 2 MiB cap for reading vm.toml / vms.toml
 VM_LIFECYCLE_LOCK_NAME = ".simbox-vm.lock"
 
 _AT_FDCWD = -100

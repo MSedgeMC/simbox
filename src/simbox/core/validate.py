@@ -19,7 +19,7 @@ from simbox.errors import (
 
 MAX_VM_CPUS = 1024
 MAX_VM_MEMORY_GB = 4096
-VALID_DISK_CONTROLLERS: tuple[str, ...] = ("ahci", "nvme", "virtio")
+VALID_DISK_CONTROLLERS: frozenset[str] = frozenset({"nvme", "virtio", "ahci"})
 
 SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 VM_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
