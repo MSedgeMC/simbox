@@ -84,6 +84,46 @@ class TestParsersAndValidators:
         with pytest.raises(IphoneBridgeError, match="missing 'devices'"):
             parse_simctl_devices("{}")
 
+    def test_parse_simctl_devices_ignores_malformed_fields(self) -> None:
+        sample = json.dumps(
+            {
+                "devices": {
+                    "com.apple.CoreSimulator.SimRuntime.iOS-27-2": [
+                        {
+                            "udid": None,
+                            "name": "iPhone 17",
+                            "state": "Shutdown",
+                            "isAvailable": True,
+                        },
+                        {
+                            "udid": SAMPLE_UDID,
+                            "name": None,
+                            "state": "Shutdown",
+                            "isAvailable": True,
+                        },
+                        {
+                            "udid": 12345,
+                            "name": "iPhone 18",
+                            "state": "Shutdown",
+                            "isAvailable": True,
+                        },
+                        {
+                            "udid": SAMPLE_UDID_2,
+                            "name": "iPhone 19",
+                            "state": None,
+                            "isAvailable": "false",
+                        },
+                    ]
+                }
+            }
+        )
+        devices = parse_simctl_devices(sample)
+        assert len(devices) == 1
+        assert devices[0].udid == SAMPLE_UDID_2
+        assert devices[0].name == "iPhone 19"
+        assert devices[0].state == "Unknown"
+        assert devices[0].is_available is False
+
     def test_parse_guest_environment_probe_and_json(self) -> None:
         probe_out = (
             "MACOS_VERSION=27.2.1\n"

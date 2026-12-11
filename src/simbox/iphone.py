@@ -572,15 +572,24 @@ def parse_simctl_devices(json_text: str) -> list[SimulatorDevice]:
         for item in raw_list:
             if not isinstance(item, dict):
                 continue
-            udid = str(item.get("udid", "")).strip()
-            name = str(item.get("name", "")).strip()
-            state = str(item.get("state", "Unknown")).strip()
+            raw_udid = item.get("udid")
+            raw_name = item.get("name")
+            if not isinstance(raw_udid, str) or not isinstance(raw_name, str):
+                continue
+            udid = raw_udid.strip()
+            name = raw_name.strip()
             if not udid or not name:
                 continue
-            if "isAvailable" in item:
-                is_available = bool(item["isAvailable"])
+            raw_state = item.get("state")
+            state = (
+                raw_state.strip() if isinstance(raw_state, str) and raw_state.strip() else "Unknown"
+            )
+            raw_available = item.get("isAvailable")
+            if isinstance(raw_available, bool):
+                is_available = raw_available
             else:
-                avail_str = str(item.get("availability", "")).lower()
+                raw_availability = item.get("availability")
+                avail_str = raw_availability.lower() if isinstance(raw_availability, str) else ""
                 is_available = "unavailable" not in avail_str and bool(avail_str)
             devices.append(
                 SimulatorDevice(
