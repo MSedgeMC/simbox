@@ -13,15 +13,16 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from simbox.engine import EngineStatus, get_engine_status
-from simbox.errors import HostCheckError, SimboxError, VmError
-from simbox.optimize import (
-    _MAX_TOML_BYTES,
-    MAX_VM_CPUS,
-    _read_bounded_regular_bytes,
+from simbox.core.fs import MAX_TOML_BYTES, read_bounded_regular_bytes
+from simbox.core.host import (
     detect_btrfs_nocomp,
+    is_software_vulkan_gpu,
+    parse_mount_fstype,
     read_host_cpuinfo_flags,
 )
+from simbox.core.validate import MAX_VM_CPUS, validate_vm_name
+from simbox.engine import EngineStatus, get_engine_status
+from simbox.errors import HostCheckError, SimboxError, VmError
 from simbox.paths import (
     REIMS_CTL_CONFIG_DIR_ENV,
     REIMS_CTL_DATA_DIR_ENV,
@@ -33,7 +34,6 @@ from simbox.paths import (
     reims_data_dir,
 )
 from simbox.profiles import Architecture, VmProfile, get_profile, recommend_resources
-from simbox.vm import validate_vm_name
 
 MIN_KERNEL_VERSION: tuple[int, int, int] = (7, 2, 0)
 DEFAULT_MIN_FREE_GB = 80
@@ -94,6 +94,11 @@ _BYTES_PER_GIB = 1024.0**3
 _MAX_SYSFS_BYTES = 64 * 1024
 _MAX_PROC_BYTES = 4 * 1024 * 1024
 _REIMS_MAX_SAVE_CPUS = 256
+
+
+_MAX_TOML_BYTES = MAX_TOML_BYTES
+_read_bounded_regular_bytes = read_bounded_regular_bytes
+_is_software_vulkan_gpu = is_software_vulkan_gpu
 
 
 def _read_bounded_text(path: Path, max_bytes: int) -> str:
@@ -272,56 +277,6 @@ def parse_vulkaninfo_summary(output: str) -> list[dict[str, str]]:
     return gpus
 
 
-def _unescape_mount_path(raw: str) -> str:
-    return _OCTAL_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 8)), raw)
-
-
-def _normalize_posix_parts(path: Path | str) -> tuple[str, ...]:
-    raw = str(path)
-    if not raw.startswith("/"):
-        raw = str(Path.cwd() / raw)
-    parts: list[str] = ["/"]
-    for part in raw.split("/"):
-        if part in ("", "."):
-            continue
-        if part == "..":
-            if len(parts) > 1:
-                parts.pop()
-            continue
-        parts.append(part)
-    return tuple(parts)
-
-
-def parse_mount_fstype(mounts_content: str, target_path: Path) -> str | None:
-    """Find the filesystem type for target_path via longest mountpoint prefix match."""
-    target_parts = _normalize_posix_parts(target_path)
-    best_len = -1
-    best_fstype: str | None = None
-
-    for line in mounts_content.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        fields = stripped.split()
-        if len(fields) < 3:
-            continue
-        mountpoint = _unescape_mount_path(fields[1])
-        fstype = fields[2]
-        mount_parts = _normalize_posix_parts(mountpoint)
-
-        if len(mount_parts) > len(target_parts):
-            continue
-        if target_parts[: len(mount_parts)] != mount_parts:
-            continue
-
-        # Prefer longest mountpoint; on equal length, later entries shadow earlier ones.
-        if len(mount_parts) >= best_len:
-            best_len = len(mount_parts)
-            best_fstype = fstype
-
-    return best_fstype
-
-
 def parse_ldconfig_libs(output: str, *, machine: str | None = None) -> set[str]:
     """Parse `ldconfig -p` output into a set of available 64-bit/native shared library sonames."""
     arch = (machine if machine is not None else platform.machine()).strip().lower()
@@ -423,14 +378,6 @@ def _check_device_rw(name: str, device_path: Path, fix_hint: str) -> CheckResult
         severity=Severity.OK,
         summary=f"{device_path} available (R/W)",
     )
-
-
-def _is_software_vulkan_gpu(gpu: dict[str, str]) -> bool:
-    if gpu.get("device_type") == "PHYSICAL_DEVICE_TYPE_CPU":
-        return True
-    name_lower = gpu.get("device_name", "").lower()
-    driver_lower = gpu.get("driver_name", "").lower()
-    return any(marker in name_lower or marker in driver_lower for marker in _SW_RENDERER_MARKERS)
 
 
 def _check_vulkan() -> tuple[CheckResult, tuple[dict[str, str], ...]]:

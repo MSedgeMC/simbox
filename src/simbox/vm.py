@@ -18,17 +18,28 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from simbox.errors import DiskSpaceError, ProfileError, QmpError, VmError
-from simbox.optimize import (
-    _MAX_TOML_BYTES,
+from simbox.core.fs import (
+    MAX_TOML_BYTES,
+    read_bounded_regular_bytes,
+    vm_lifecycle_lock,
+)
+from simbox.core.validate import (
     MAX_VM_CPUS,
     MAX_VM_MEMORY_GB,
     VALID_DISK_CONTROLLERS,
+    has_control_chars,
+    validate_bounded_int,
+    validate_port,
+    validate_positive_timeout,
+    validate_snapshot_name,
+    validate_ssh_user,
+    validate_vm_name,
+)
+from simbox.errors import DiskSpaceError, ProfileError, QmpError, VmError
+from simbox.optimize import (
     PinResult,
-    _read_bounded_regular_bytes,
     pin_vm_threads,
     resolve_live_vm_pid,
-    vm_lifecycle_lock,
 )
 from simbox.paths import (
     SimboxPaths,
@@ -80,76 +91,12 @@ _EACS_HARD_FAILURE_MARKERS: tuple[str, ...] = (
 )
 
 
-def _has_control_chars(value: str) -> bool:
-    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
-
-
-def validate_vm_name(name: str) -> str:
-    """Validate a VM name against option injection and path traversal."""
-    if not isinstance(name, str) or ".." in name or not _VM_NAME_RE.match(name):
-        raise VmError(
-            f"Invalid VM name {name!r}",
-            hint=(
-                "VM names must start with an alphanumeric character, be at most 64 chars, "
-                "use only letters, digits, '.', '_', '-', and never contain '..'."
-            ),
-        )
-    return name
-
-
-def validate_snapshot_name(name: str) -> str:
-    """Validate a snapshot name against option injection, path traversal, and control chars."""
-    if (
-        not isinstance(name, str)
-        or ".." in name
-        or name != name.strip()
-        or not _SNAPSHOT_NAME_RE.match(name)
-    ):
-        raise VmError(
-            f"Invalid snapshot name {name!r}",
-            hint=(
-                "Snapshot names must start with an alphanumeric character, be at most 64 chars, "
-                "and contain only letters, digits, spaces, '.', '_', '-'."
-            ),
-        )
-    return name
-
-
-def validate_ssh_user(user: str) -> str:
-    """Validate a guest SSH username strictly."""
-    if not isinstance(user, str) or not _SSH_USER_RE.match(user):
-        raise VmError(
-            f"Invalid SSH username {user!r}",
-            hint="Username must match ^[a-z_][a-z0-9_.-]{0,63}$.",
-        )
-    return user
-
-
-def _validate_port(port: int, field_name: str = "ssh_port") -> int:
-    if isinstance(port, bool) or not isinstance(port, int):
-        raise VmError(
-            f"{field_name} must be an integer between 1 and 65535, got {type(port).__name__}"
-        )
-    if not (1 <= port <= 65535):
-        raise VmError(f"{field_name} must be an integer between 1 and 65535")
-    return port
-
-
-def _validate_bounded_int(
-    value: int,
-    field_name: str,
-    *,
-    minimum: int = 1,
-    maximum: int,
-) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise VmError(
-            f"{field_name} must be an integer between {minimum} and {maximum}, "
-            f"got {type(value).__name__}"
-        )
-    if value < minimum or value > maximum:
-        raise VmError(f"{field_name} must be an integer between {minimum} and {maximum}")
-    return value
+_MAX_TOML_BYTES = MAX_TOML_BYTES
+_read_bounded_regular_bytes = read_bounded_regular_bytes
+_has_control_chars = has_control_chars
+_validate_port = validate_port
+_validate_bounded_int = validate_bounded_int
+_validate_positive_timeout = validate_positive_timeout
 
 
 def _validate_positive_int(value: int, field_name: str) -> int:
@@ -166,18 +113,6 @@ def _validate_non_negative_int(value: int, field_name: str) -> int:
     if value < 0:
         raise VmError(f"{field_name} must be an integer >= 0")
     return value
-
-
-def _validate_positive_timeout(value: float, field_name: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise VmError(f"{field_name} must be a finite number > 0, got {value!r}")
-    try:
-        numeric = float(value)
-    except OverflowError as exc:
-        raise VmError(f"{field_name} is too large to represent as a finite float") from exc
-    if not math.isfinite(numeric) or numeric <= 0.0:
-        raise VmError(f"{field_name} must be a finite number > 0, got {numeric!r}")
-    return numeric
 
 
 def _validate_resolution(resolution: str) -> str:
