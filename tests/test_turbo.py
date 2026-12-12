@@ -1693,7 +1693,7 @@ def test_run_xctest_preflights_swift_and_prepends_managed_toolchain(
         seen.append((list(cmd), dict(kwargs["env"])))
         return subprocess.CompletedProcess(cmd, 0, "built\n", "")
 
-    monkeypatch.setattr(subprocess.run, fake_run)
+    monkeypatch.setattr(subprocess, "run", fake_run)
     passed, output = client.run_xctest("iphone18", spm_dir=spm)
     assert passed is True
     assert output == "built"
@@ -1715,7 +1715,8 @@ def test_run_xctest_translates_missing_swift_failure(
         lambda name: "/usr/bin/swift" if name == "swift" else None,
     )
     monkeypatch.setattr(
-        subprocess.run,
+        subprocess,
+        "run",
         lambda cmd, **_kw: subprocess.CompletedProcess(
             cmd,
             1,
