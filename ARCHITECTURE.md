@@ -1,0 +1,111 @@
+# Architecture
+
+`simbox` is a pure-stdlib Python 3.12+ orchestrator with two complementary backends—zero-VM Linux-native Apple 27.2 Simulators (`x86sim` + rootless Darling) and instant-on macOS 26/27 VMs (`reims-vgpu` + QEMU/KVM/TCG)—unified under a single CLI and strict one-way dependency DAG.
+
+## Layered Dependency DAG
+
+Every internal import flows strictly downward from higher layers to lower layers. Circular imports and cross-module `_private` imports inside `src/simbox/` are forbidden and enforced by automated architecture tests.
+
+```mermaid
+flowchart TD
+    MAIN["simbox.__main__"] --> CLI["simbox.cli (PEP 562 lazy CLI)"]
+
+    CLI --> BENCH["simbox.benchmark"]
+    CLI --> MACOS27["simbox.macos27"]
+    CLI --> DOCTOR["simbox.doctor"]
+    CLI --> DEPLOY["simbox.deploy"]
+    CLI --> SMOKE["simbox.smoke"]
+    CLI --> TURBO["simbox.turbo"]
+    CLI --> VM["simbox.vm"]
+    CLI --> OPT["simbox.optimize"]
+    CLI --> IPHONE["simbox.iphone"]
+    CLI --> NATIVE["simbox.native (facade: x86sim)"]
+    CLI --> ENGINE["simbox.engine"]
+    CLI --> DRIVERS["simbox.drivers"]
+    CLI --> CONFIG["simbox.config"]
+
+    BENCH --> VM
+    BENCH --> SSH["simbox.ssh"]
+    MACOS27 --> VM
+    SMOKE --> IPHONE
+    DOCTOR --> ENGINE
+    DOCTOR --> NATIVE
+    DOCTOR --> PROFILES["simbox.profiles"]
+    DEPLOY --> TURBO
+    DEPLOY --> NATIVE
+    TURBO --> NATIVE
+    VM --> OPT
+    VM --> SSH
+    VM --> QMP["simbox.qmp"]
+    VM --> PROFILES
+    OPT --> IPHONE
+    OPT --> SSH
+    OPT --> QMP
+    OPT --> PROFILES
+    OPT --> GUEST["simbox.guest (package data)"]
+    IPHONE --> SSH
+    IPHONE --> PNG["simbox._png"]
+    CLI --> COMPAT["simbox.compat"]
+    NATIVE --> SSH
+    NATIVE --> PNG
+    DRIVERS --> GUEST
+
+    SSH --> PATHS["simbox.paths"]
+    QMP --> PATHS
+    CONFIG --> PATHS
+    PATHS --> CORE["simbox.core"]
+    CORE --> ERRORS["simbox.errors"]
+```
+
+## Package Breakdown
+
+### Layer 0 — Leaf Primitives
+- `simbox/__init__.py` — Single-sourced `__version__` via `importlib.metadata` (with `_FALLBACK_VERSION` source fallback).
+- `simbox/errors.py` — Structured `SimboxError` exception hierarchy and `ExitCode` constants.
+- `simbox/compat.py` — Verified upstream compatibility baselines for `x86sim` and `reims-vgpu` with drift warnings.
+- `simbox/logging_setup.py` — Centralized `logging` configuration (`-v`/`--verbose`, `--debug`, `-q`/`--quiet`, `NO_COLOR`).
+- `simbox/_png.py` — RFC 2083 PNG structural and content validator (including Adam7 interlace and `tRNS`/alpha handling).
+- `simbox/guest/` — Packaged macOS Bash 3.2 guest scripts (`bootstrap-simulator.sh`, `debloat-macos.sh`, `install-driver-overlay.sh`), accessed via `importlib.resources`.
+
+### Layer 1 — Shared Core Infrastructure (`simbox/core/`)
+- `validate.py` — Control-char checks, VM/snapshot/segment/port/timeout validators, strict JSON loading, ELF binary verification.
+- `fs.py` — Atomic text/bytes/JSON writers, `fsync_dir`, Linux `renameat2(RENAME_EXCHANGE)`, `dir_fd`-anchored staging/backup/rollback, `fcntl.flock` locks, bounded regular-file reads, disk-space guards.
+- `net.py` — Strict HTTPS URL & redirect validator (`HTTPRedirectHandler`), bounded streaming downloads, GitHub Releases API client.
+- `archive.py` — Hardened `tarfile` extraction (`filter="data"`, backslash/symlink/cap enforcement) and SHA-256 checksum parsing/verification.
+- `subproc.py` — Safe argv subprocess execution, `LC_ALL=C` helper, bounded non-blocking `selectors` stream draining.
+- `host.py` — Pure Linux host probes (`/proc/mounts` fstype, btrfs `NOCOMP` ioctl, `/proc/cpuinfo` flags, software Vulkan GPU detection).
+
+### Layer 2 — Paths, Configuration & Profiles
+- `simbox/paths.py` — `SimboxPaths` (`SIMBOX_HOME`), XDG directory resolution, `vms.toml` registry lookup, and engine/QEMU/`x86sim` binary discovery.
+- `simbox/config.py` — Optional `$XDG_CONFIG_HOME/simbox/config.toml` loader implementing `CLI flags > env vars > config.toml > defaults`.
+- `simbox/profiles.py` — Built-in VM profiles (`macos26-x64`, `macos27-arm64`, etc.), resource recommendations, and 13 Mac display presets.
+
+### Layer 3 — Protocols, Drivers & Engine Management
+- `simbox/qmp.py` — Short-lived single-client QEMU Machine Protocol (QMP) client, FNV-1a socket discovery, HID input, screendump, standby/resume, and JIT stats.
+- `simbox/ssh/` — OpenSSH configuration validation (`config.py`), `ControlMaster` lifecycle and locking (`mux.py`), and streaming SSH/SCP client with Bash 3.2 timeout watchdogs (`client.py`).
+- `simbox/drivers.py` — `reims-vgpu` hybrid driver inspection, OpenCore plist generation, and atomic overlay staging using `simbox.guest/install-driver-overlay.sh`.
+- `simbox/engine/` — `reims-vgpu` data models (`models.py`), status probing (`status.py`), `ldd`/`ldconfig` library checks (`libs.py`), prebuilt archive installer (`prebuilt.py`), source build patches (`patches.py`), and source builder (`source_build.py`).
+
+### Layer 4 — Execution Backends
+- `simbox/native/` (compatibility facade: `simbox/x86sim.py`) — Zero-VM Apple 27.2 Simulator backend:
+  - `models.py`, `presets.py`, `installer.py`, `parsers.py`, `xcode.py`, `client.py`.
+- `simbox/iphone.py` — macOS guest `simctl` bridge (`IphoneBridge`), multi-display `iPhone Duo` support, app bundle tar streaming, and unwedge recovery.
+- `simbox/optimize/` — Discrete host & guest VM optimization pipeline:
+  - `lock.py`, `storage.py`, `pinning.py`, `toml_config.py`, `jemalloc.py`, `guest.py`, `orchestrator.py`.
+- `simbox/vm.py` — `VmManager` lifecycle, `state.json` persistence, snapshots, EACS recovery, QMP standby/wake, and standby benchmarking.
+- `simbox/turbo/` — Zero-CPU freeze/thaw (`freeze.py`), Mach-O AOT fingerprinting (`macho.py`), host hardware tuning (`host_tune.py`), and modular `NativeTurboClient` (`pool.py`, `dev.py`, `automation.py`, `runtime.py`, `client.py`).
+
+### Layer 5 — Diagnostics, Verification & Workflows
+- `simbox/doctor.py` — Multi-backend host readiness checks (kernel, `/dev/kvm`, `/dev/udmabuf`, Vulkan, disk, libs, engine, MGLRU, KVM tuning, VM storage, ARM64 TCG, native iOS).
+- `simbox/deploy/` — Clean-room cloud deployment gateway (`models.py`, `probe.py`, `onboarding.py`, `ui.py`, `server.py`) powering `simbox serve` (capability probing, fail-closed Bearer/HttpOnly session auth, SSRF-hardened BYO onboarding, loopback simulator proxy).
+- `simbox/smoke.py` — End-to-end iOS Simulator smoke test with RFC 2083 non-blank screenshot verification.
+- `simbox/benchmark.py` — VM boot, SSH, and `simctl` latency benchmark suite.
+- `simbox/macos27.py` — ARM64 macOS 27 `finish-eacs` first-boot monitor and orchestrator.
+
+### Layer 6 — CLI (`simbox/cli/`)
+- `simbox/cli/__init__.py` — PEP 562 lazy exports (`main`, `build_parser`, and lazy domain symbols so `simbox --help` stays fast).
+- `app.py` — Root parser assembly, top-level dispatch, config/logging wiring, and structured error/exit-code handling.
+- `common.py` — Shared parent parsers (`--json`, `-v`/`--verbose`, `--debug`, `-q`/`--quiet`, SSH options, path/int validators).
+- `formatting.py` — Human-readable report formatters across all domains.
+- `completion.py` — Zero-dependency `bash`/`zsh`/`fish` completion script generator introspecting the `argparse` parser tree.
+- Per-namespace command modules: `vm.py`, `iphone.py`, `native.py`, `turbo.py`, `dev.py`, `engine.py`, `doctor.py`, `drivers.py`, `profiles.py`, `serve.py`.

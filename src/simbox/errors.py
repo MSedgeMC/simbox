@@ -1,7 +1,27 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from enum import IntEnum
 from pathlib import Path
+
+
+class ExitCode(IntEnum):
+    """Structured CLI exit codes for simbox.
+
+    By default ``simbox`` returns ``0`` on success, ``1`` on runtime errors, and
+    ``2`` on CLI usage/argparse errors for backward compatibility. Set
+    ``SIMBOX_STRUCTURED_EXIT_CODES=1`` to map domain failures to specific codes
+    (``3`` host readiness/doctor, ``4`` missing/broken engine, ``5`` guest/simulator).
+    """
+
+    OK = 0
+    GENERAL_ERROR = 1
+    USAGE_ERROR = 2
+    HOST_UNREADY = 3
+    MISSING_ENGINE = 4
+    GUEST_ERROR = 5
+    INTERRUPTED = 130
+    BROKEN_PIPE = 141
 
 
 class SimboxError(Exception):
@@ -103,3 +123,20 @@ class IphoneBridgeError(SimboxError):
 
 class DriverError(SimboxError):
     """Raised when inspecting, validating, or staging guest driver overlays fails."""
+
+
+def classify_error_exit_code(exc: BaseException) -> ExitCode:
+    """Classify an exception into its structured :class:`ExitCode`."""
+    if isinstance(exc, KeyboardInterrupt):
+        return ExitCode.INTERRUPTED
+    if isinstance(exc, BrokenPipeError):
+        return ExitCode.BROKEN_PIPE
+    if isinstance(exc, HostCheckError):
+        return ExitCode.HOST_UNREADY
+    if isinstance(exc, EngineInstallError):
+        return ExitCode.MISSING_ENGINE
+    if isinstance(exc, (IphoneBridgeError, SshError, QmpError, DriverError)):
+        return ExitCode.GUEST_ERROR
+    if isinstance(exc, (SimboxError, OSError)):
+        return ExitCode.GENERAL_ERROR
+    return ExitCode.GENERAL_ERROR

@@ -1,0 +1,357 @@
+"""Shared CLI helpers, parent parsers, lazy attribute resolution, and argument validators."""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import importlib
+import json
+import re
+import sys
+from collections.abc import Iterator
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, overload
+
+from simbox.errors import HostCheckError, SimboxError, SshError, VmError
+from simbox.paths import SimboxPaths
+
+if TYPE_CHECKING:
+    from simbox.config import SimboxConfig
+    from simbox.ssh import SshConfig
+
+DISK_CONTROLLER_CHOICES: tuple[str, ...] = ("ahci", "nvme", "virtio")
+
+LAZY_ATTRS: dict[str, tuple[str, str]] = {
+    "BenchmarkReport": ("simbox.benchmark", "BenchmarkReport"),
+    "run_vm_benchmark": ("simbox.benchmark", "run_vm_benchmark"),
+    "format_doctor_report": ("simbox.doctor", "format_doctor_report"),
+    "run_doctor": ("simbox.doctor", "run_doctor"),
+    "DriverArtifact": ("simbox.drivers", "DriverArtifact"),
+    "DriverBundleManifest": ("simbox.drivers", "DriverBundleManifest"),
+    "inspect_reims_guest_drivers": ("simbox.drivers", "inspect_reims_guest_drivers"),
+    "resolve_reims_source_dir": ("simbox.drivers", "resolve_reims_source_dir"),
+    "stage_hybrid_driver_overlay": ("simbox.drivers", "stage_hybrid_driver_overlay"),
+    "EngineStatus": ("simbox.engine", "EngineStatus"),
+    "LibCheckResult": ("simbox.engine", "LibCheckResult"),
+    "check_engine_libs": ("simbox.engine", "check_engine_libs"),
+    "get_engine_status": ("simbox.engine", "get_engine_status"),
+    "install_engine_from_source": ("simbox.engine", "install_engine_from_source"),
+    "install_prebuilt_engine": ("simbox.engine", "install_prebuilt_engine"),
+    "GuestEnvironmentInfo": ("simbox.iphone", "GuestEnvironmentInfo"),
+    "GuestSshClient": ("simbox.ssh", "GuestSshClient"),
+    "IphoneBridge": ("simbox.iphone", "IphoneBridge"),
+    "SimulatorDevice": ("simbox.iphone", "SimulatorDevice"),
+    "SimulatorDisplay": ("simbox.iphone", "SimulatorDisplay"),
+    "SshConfig": ("simbox.ssh", "SshConfig"),
+    "UnwedgeResult": ("simbox.iphone", "UnwedgeResult"),
+    "render_ssh_config_entry": ("simbox.ssh", "render_ssh_config_entry"),
+    "EacsMonitorResult": ("simbox.macos27", "EacsMonitorResult"),
+    "orchestrate_eacs_first_boot": ("simbox.macos27", "orchestrate_eacs_first_boot"),
+    "VALID_DISK_CONTROLLERS": ("simbox.optimize", "VALID_DISK_CONTROLLERS"),
+    "OptimizeReport": ("simbox.optimize", "OptimizeReport"),
+    "PinResult": ("simbox.optimize", "PinResult"),
+    "optimize_vm": ("simbox.optimize", "optimize_vm"),
+    "pin_vm_threads": ("simbox.optimize", "pin_vm_threads"),
+    "MacDisplayPreset": ("simbox.profiles", "MacDisplayPreset"),
+    "VmProfile": ("simbox.profiles", "VmProfile"),
+    "effective_accelerator": ("simbox.profiles", "effective_accelerator"),
+    "get_profile": ("simbox.profiles", "get_profile"),
+    "list_mac_display_presets": ("simbox.profiles", "list_mac_display_presets"),
+    "list_profiles": ("simbox.profiles", "list_profiles"),
+    "SmokeTestResult": ("simbox.smoke", "SmokeTestResult"),
+    "run_iphone_smoke_test": ("simbox.smoke", "run_iphone_smoke_test"),
+    "VmManager": ("simbox.vm", "VmManager"),
+    "VmStandbyBenchmarkResult": ("simbox.vm", "VmStandbyBenchmarkResult"),
+    "VmWakeResult": ("simbox.vm", "VmWakeResult"),
+    "get_vm_record": ("simbox.vm", "get_vm_record"),
+    "parse_snapshot_list": ("simbox.vm", "parse_snapshot_list"),
+    "validate_vm_name": ("simbox.core.validate", "validate_vm_name"),
+    "NativeSimulatorClient": ("simbox.native", "NativeSimulatorClient"),
+    "describe_gpu_transport": ("simbox.native", "describe_gpu_transport"),
+    "get_x86sim_status": ("simbox.native", "get_x86sim_status"),
+    "has_usable_udmabuf": ("simbox.native", "has_usable_udmabuf"),
+    "install_x86sim": ("simbox.native", "install_x86sim"),
+    "list_native_device_presets": ("simbox.native", "list_native_device_presets"),
+    "setup_x86sim_xcode_parts": ("simbox.native", "setup_x86sim_xcode_parts"),
+    "setup_x86sim_xcode_parts_from_vm": ("simbox.native", "setup_x86sim_xcode_parts_from_vm"),
+    "NativeTurboClient": ("simbox.turbo", "NativeTurboClient"),
+    "audit_host_turbo": ("simbox.turbo", "audit_host_turbo"),
+    "DeployConfig": ("simbox.deploy", "DeployConfig"),
+    "probe_host_capabilities": ("simbox.deploy", "probe_host_capabilities"),
+    "run_deploy_server": ("simbox.deploy", "run_deploy_server"),
+    "_format_engine_status": ("simbox.cli.formatting", "format_engine_status"),
+    "_format_jit_stats": ("simbox.cli.formatting", "format_jit_stats"),
+    "_format_native_benchmark": ("simbox.cli.formatting", "format_native_benchmark"),
+    "_format_native_readiness": ("simbox.cli.formatting", "format_native_readiness"),
+}
+
+
+def resolve_attr(name: str) -> Any:
+    """Resolve a lazy CLI dependency, honoring monkeypatches on ``simbox.cli`` first."""
+    cli_pkg = sys.modules.get("simbox.cli")
+    if cli_pkg is not None and name in cli_pkg.__dict__:
+        return cli_pkg.__dict__[name]
+    target = LAZY_ATTRS.get(name)
+    if target is None:
+        raise AttributeError(f"module 'simbox.cli' has no attribute {name!r}")
+    module_name, attr_name = target
+    module = importlib.import_module(module_name)
+    return getattr(module, attr_name)
+
+
+def make_json_parent() -> argparse.ArgumentParser:
+    """Shared parent parser providing ``--json`` to subcommands without repetition."""
+    parent = argparse.ArgumentParser(add_help=False)
+    parent.add_argument("--json", action="store_true", help="Output JSON.")
+    return parent
+
+
+def add_verbosity_flags(parser: argparse.ArgumentParser) -> None:
+    """Register global logging verbosity flags on the root parser."""
+    verbosity = parser.add_mutually_exclusive_group()
+    verbosity.add_argument(
+        "-v",
+        "--verbose",
+        action="count",
+        default=0,
+        help="Increase log verbosity (-v for INFO, -vv for DEBUG).",
+    )
+    verbosity.add_argument(
+        "-q",
+        "--quiet",
+        action="store_true",
+        help="Suppress non-error log messages.",
+    )
+    verbosity.add_argument(
+        "--debug",
+        action="store_true",
+        help="Enable DEBUG logging output on stderr.",
+    )
+
+
+def print_json(payload: Any) -> None:
+    print(json.dumps(payload, indent=2, sort_keys=True, allow_nan=False))
+
+
+def print_output(text: str) -> None:
+    if text:
+        print(text, end="" if text.endswith("\n") else "\n")
+
+
+def add_ssh_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--host", default=None, help="Guest SSH host (default: 127.0.0.1).")
+    parser.add_argument("--port", type=int, default=None, help="Guest SSH port override.")
+    parser.add_argument("--user", default=None, help="Guest SSH username override.")
+    parser.add_argument("--identity", default=None, help="Path to SSH private key file.")
+
+
+def optional_cli_path(
+    raw: str | None,
+    flag_name: str,
+    *,
+    err_cls: type[SimboxError] = SimboxError,
+) -> Path | None:
+    if raw is None:
+        return None
+    if not raw or not raw.strip():
+        raise err_cls(f"Invalid {flag_name} path: cannot be empty")
+    return Path(raw)
+
+
+def require_cli_path(
+    raw: str,
+    flag_name: str,
+    *,
+    err_cls: type[SimboxError] = SimboxError,
+) -> Path:
+    if not raw or not raw.strip():
+        raise err_cls(f"Invalid {flag_name} path: cannot be empty")
+    return Path(raw)
+
+
+def strip_leading_double_dash(items: list[str] | None) -> list[str]:
+    out = list(items or [])
+    if out and out[0] == "--":
+        out = out[1:]
+    return out
+
+
+def parse_int_arg(raw: str, label: str) -> int:
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise HostCheckError(f"{label} must be an integer, got {raw!r}") from exc
+
+
+def parse_kv_pairs(pairs: list[str]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for item in pairs:
+        if "=" not in item:
+            raise SimboxError(f"Expected KEY=VALUE, got {item!r}")
+        k, v = item.split("=", 1)
+        out[k.strip()] = v.strip()
+    return out
+
+
+_NATIVE_DEVICE_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def resolve_native_device_arg(
+    cli_device: str | None,
+    *,
+    config: SimboxConfig | None = None,
+) -> str | None:
+    """Resolve an optional native x86sim device slug via CLI > SIMBOX_DEVICE > config.toml.
+
+    Non-native config.toml device names (such as macOS simctl display names like
+    ``"iPhone 17 Pro"``) are not forwarded implicitly to native commands, while
+    explicit ``--device`` flags and ``SIMBOX_DEVICE`` values are still passed
+    through unchanged so invalid overrides fail loudly.
+    """
+    from simbox.config import resolve_option
+
+    cfg_device = (
+        config.device
+        if config is not None
+        and config.device is not None
+        and _NATIVE_DEVICE_SLUG_RE.fullmatch(config.device)
+        else None
+    )
+    return resolve_option(
+        cli_device,
+        env_var="SIMBOX_DEVICE",
+        config_value=cfg_device,
+        default=None,
+    )
+
+
+def resolve_vm_name_arg(
+    cli_name: str | None,
+    *,
+    config: SimboxConfig | None = None,
+) -> str:
+    """Resolve a VM name via CLI > SIMBOX_VM_NAME > config.toml."""
+    from simbox.config import resolve_option
+
+    resolved = resolve_option(
+        cli_name,
+        env_var="SIMBOX_VM_NAME",
+        config_value=config.vm_name if config is not None else None,
+        default=None,
+    )
+    if resolved is None:
+        raise VmError(
+            "VM name is required",
+            hint="Pass <name>, set SIMBOX_VM_NAME, or set vm_name in config.toml.",
+        )
+    return resolved
+
+
+@overload
+def resolve_timeout_arg(
+    cli_timeout: float | None,
+    *,
+    config: SimboxConfig | None = None,
+    default: float,
+) -> float: ...
+
+
+@overload
+def resolve_timeout_arg(
+    cli_timeout: float | None,
+    *,
+    config: SimboxConfig | None = None,
+    default: None = None,
+) -> float | None: ...
+
+
+def resolve_timeout_arg(
+    cli_timeout: float | None,
+    *,
+    config: SimboxConfig | None = None,
+    default: float | None = None,
+) -> float | None:
+    """Resolve a timeout via CLI > SIMBOX_TIMEOUT > config.toml > default."""
+    from simbox.config import parse_timeout_env, resolve_option
+    from simbox.core.validate import validate_positive_timeout
+
+    if cli_timeout is not None:
+        return validate_positive_timeout(cli_timeout, "--timeout", error_cls=SimboxError)
+
+    return resolve_option(
+        None,
+        env_var="SIMBOX_TIMEOUT",
+        config_value=config.timeout if config is not None else None,
+        default=default,
+        parser=parse_timeout_env,
+    )
+
+
+def build_ssh_config(
+    vm_name: str,
+    args: argparse.Namespace,
+    paths: SimboxPaths,
+    *,
+    config: SimboxConfig | None = None,
+) -> SshConfig:
+    from simbox.config import resolve_option
+
+    clean_name = resolve_attr("validate_vm_name")(vm_name)
+    record = resolve_attr("get_vm_record")(paths, clean_name)
+    resolved_user = resolve_option(
+        args.user,
+        env_var="SIMBOX_SSH_USER",
+        config_value=None if record is not None else (config.ssh_user if config else None),
+        default=record.ssh_user if record is not None else "simbox",
+    )
+    if args.port is not None:
+        resolved_port = args.port
+    else:
+        resolution = resolve_attr("VmManager")(paths).resolve_vm_toml_ssh_port(clean_name)
+        if resolution.network_disabled:
+            raise SshError(
+                f"VM {clean_name!r} has networking disabled in vm.toml (network.enabled = false)",
+                hint="Enable networking on the VM or pass an explicit --port <PORT>.",
+            )
+        if record is not None:
+            resolved_port = record.ssh_port
+        elif resolution.port is not None:
+            resolved_port = resolution.port
+        else:
+            resolved_port = 2222
+    resolved_identity = optional_cli_path(args.identity, "--identity", err_cls=SshError)
+    if resolved_identity is None and record is not None and record.ssh_identity is not None:
+        resolved_identity = Path(record.ssh_identity)
+    raw_host = getattr(args, "host", None)
+    if raw_host is None:
+        host = "127.0.0.1"
+    else:
+        if not raw_host.strip():
+            raise SshError("Invalid --host value: cannot be empty")
+        host = raw_host
+    return resolve_attr("SshConfig")(
+        host=host,
+        port=resolved_port,
+        user=resolved_user,
+        identity_file=resolved_identity,
+        known_hosts_file=paths.home / "known_hosts",
+    )
+
+
+@contextlib.contextmanager
+def resolve_guest_script(paths: SimboxPaths, script_name: str) -> Iterator[Path]:
+    """Yield local SIMBOX_HOME override if present, else packaged simbox.guest script."""
+    override = paths.home / "guest" / script_name
+    if override.is_file():
+        yield override
+        return
+    import importlib.resources
+
+    resource = importlib.resources.files("simbox.guest").joinpath(script_name)
+    if not resource.is_file():
+        raise SimboxError(
+            f"Packaged guest script {script_name!r} not found",
+            hint=f"Reinstall simbox or provide a script at {override}.",
+        )
+    with importlib.resources.as_file(resource) as packaged_path:
+        yield packaged_path

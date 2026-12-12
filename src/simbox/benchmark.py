@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from simbox.errors import QmpError, SshError, VmError
-from simbox.iphone import GuestSshClient, SshConfig
+from simbox.ssh import GuestSshClient, SshConfig
 from simbox.vm import VmManager, get_vm_record, validate_vm_name
 
 _RT_PLATFORM_DEVICE_RE = re.compile(

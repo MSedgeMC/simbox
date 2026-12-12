@@ -1,14 +1,18 @@
 from __future__ import annotations
 
-import json
 import os
 import shutil
-import stat
-import tempfile
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+
+from simbox.core.fs import (
+    atomic_write_json,
+    atomic_write_text,
+    fsync_dir,
+)
+from simbox.core.validate import has_control_chars, is_executable_file
+from simbox.errors import SimboxError
 
 SIMBOX_HOME_ENV = "SIMBOX_HOME"
 SIMBOX_X86SIM_BIN_ENV = "SIMBOX_X86SIM_BIN"
@@ -46,21 +50,33 @@ def _safe_reims_data_dir() -> Path | None:
 
 def xdg_data_home() -> Path:
     """Return $XDG_DATA_HOME if absolute and non-empty, otherwise ~/.local/share."""
-    env_xdg = os.environ.get(XDG_DATA_HOME_ENV, "").strip()
-    if env_xdg:
-        candidate = Path(env_xdg)
-        if candidate.is_absolute():
-            return candidate
+    raw_xdg = os.environ.get(XDG_DATA_HOME_ENV)
+    if raw_xdg is not None:
+        if has_control_chars(raw_xdg):
+            raise ValueError(
+                f"Invalid {XDG_DATA_HOME_ENV}: {raw_xdg!r} contains control characters"
+            )
+        env_xdg = raw_xdg.strip()
+        if env_xdg:
+            candidate = Path(env_xdg)
+            if candidate.is_absolute():
+                return candidate
     return Path.home() / ".local" / "share"
 
 
 def xdg_config_home() -> Path:
     """Return $XDG_CONFIG_HOME if absolute and non-empty, otherwise ~/.config."""
-    env_xdg = os.environ.get(XDG_CONFIG_HOME_ENV, "").strip()
-    if env_xdg:
-        candidate = Path(env_xdg)
-        if candidate.is_absolute():
-            return candidate
+    raw_xdg = os.environ.get(XDG_CONFIG_HOME_ENV)
+    if raw_xdg is not None:
+        if has_control_chars(raw_xdg):
+            raise ValueError(
+                f"Invalid {XDG_CONFIG_HOME_ENV}: {raw_xdg!r} contains control characters"
+            )
+        env_xdg = raw_xdg.strip()
+        if env_xdg:
+            candidate = Path(env_xdg)
+            if candidate.is_absolute():
+                return candidate
     return Path.home() / ".config"
 
 
@@ -68,9 +84,12 @@ def _safe_expanduser(raw: str) -> Path | None:
     """Expand leading ``~`` safely, returning None when ``~user`` cannot be expanded."""
     path = Path(raw)
     try:
-        return path.expanduser()
+        expanded = path.expanduser()
     except (RuntimeError, ValueError, OSError):
         return None
+    if str(expanded).startswith("~"):
+        return None
+    return expanded
 
 
 def reims_data_dir() -> Path:
@@ -110,7 +129,7 @@ def reims_runtime_dirs() -> list[Path]:
     if env_tmp:
         _append_unique(dirs, Path(env_tmp) / f"reims-ctl-{uid}")
 
-    _append_unique(dirs, Path(f"/tmp/reims-ctl-{uid}"))
+    _append_unique(dirs, Path(f"/tmp/reims-ctl-{uid}"))  # noqa: S108  # short Unix socket fallback dir (0o700, UID-scoped)
     return dirs
 
 
@@ -138,11 +157,94 @@ def lookup_reims_vm_dir(
     return data_root / "vms" / vm_name
 
 
+_SIMBOX_HOME_HINT = (
+    "Set SIMBOX_HOME to a valid path without control characters "
+    "(with an expandable leading ~ if used), or unset it to use $XDG_DATA_HOME/simbox."
+)
+_XDG_DATA_HOME_HINT = (
+    "Set XDG_DATA_HOME to a valid absolute path without control characters, "
+    "unset XDG_DATA_HOME, or set SIMBOX_HOME explicitly."
+)
+
+
+def _normalize_simbox_home(
+    raw: str | Path,
+    *,
+    source: str,
+    hint: str = _SIMBOX_HOME_HINT,
+) -> Path:
+    """Validate and expand a SIMBOX_HOME path, raising SimboxError on invalid input."""
+    raw_str = os.fspath(raw)
+    if has_control_chars(raw_str):
+        raise SimboxError(
+            f"Invalid {source}: {raw_str!r} contains control characters",
+            hint=hint,
+        )
+    if not raw_str.strip():
+        raise SimboxError(
+            f"Invalid {source}: path must not be empty",
+            hint=hint,
+        )
+    expanded = _safe_expanduser(raw_str)
+    if expanded is None:
+        raise SimboxError(
+            f"Invalid {source}: {raw_str!r}",
+            hint=hint,
+        )
+    expanded_str = str(expanded)
+    if has_control_chars(expanded_str):
+        raise SimboxError(
+            f"Invalid {source}: expanded path {expanded_str!r} contains control characters",
+            hint=hint,
+        )
+    if not expanded_str.strip():
+        raise SimboxError(
+            f"Invalid {source}: expanded path must not be empty",
+            hint=hint,
+        )
+    return expanded
+
+
 def _default_simbox_home() -> Path:
-    env_home = os.environ.get(SIMBOX_HOME_ENV, "").strip()
-    if env_home:
-        return Path(env_home).expanduser()
-    return xdg_data_home() / "simbox"
+    raw_env_home = os.environ.get(SIMBOX_HOME_ENV)
+    if raw_env_home is not None:
+        if has_control_chars(raw_env_home):
+            raise SimboxError(
+                f"Invalid {SIMBOX_HOME_ENV} override: {raw_env_home!r} contains control characters",
+                hint=_SIMBOX_HOME_HINT,
+            )
+        env_home = raw_env_home.strip()
+        if env_home:
+            return _normalize_simbox_home(env_home, source=f"{SIMBOX_HOME_ENV} override")
+
+    raw_xdg = os.environ.get(XDG_DATA_HOME_ENV)
+    if raw_xdg is not None and has_control_chars(raw_xdg):
+        raise SimboxError(
+            f"Invalid {XDG_DATA_HOME_ENV}: {raw_xdg!r} contains control characters",
+            hint=_XDG_DATA_HOME_HINT,
+        )
+
+    try:
+        base_dir = xdg_data_home()
+    except (RuntimeError, OSError, ValueError) as exc:
+        raise SimboxError(
+            f"Could not determine default {SIMBOX_HOME_ENV} directory: {exc}",
+            hint=_SIMBOX_HOME_HINT,
+        ) from exc
+
+    base_str = str(base_dir)
+    if has_control_chars(base_str):
+        raise SimboxError(
+            f"Invalid default {SIMBOX_HOME_ENV} directory: "
+            f"{base_str!r} contains control characters",
+            hint=_SIMBOX_HOME_HINT,
+        )
+    if base_str.startswith("~") or not base_dir.is_absolute():
+        raise SimboxError(
+            f"Invalid default {SIMBOX_HOME_ENV} directory derived from HOME: {base_str!r}",
+            hint="Set HOME to an absolute path without control characters, or set SIMBOX_HOME.",
+        )
+    return base_dir / "simbox"
 
 
 def is_generic_system_root(root: Path) -> bool:
@@ -173,14 +275,15 @@ class SimboxPaths:
     home: Path = field(default_factory=_default_simbox_home)
 
     def __post_init__(self) -> None:
-        normalized = Path(self.home).expanduser()
+        normalized = _normalize_simbox_home(self.home, source=SIMBOX_HOME_ENV)
         object.__setattr__(self, "home", normalized)
 
     @classmethod
     def resolve(cls, home: Path | str | None = None) -> SimboxPaths:
         if home is None:
             return cls()
-        return cls(home=Path(home))
+        normalized = _normalize_simbox_home(home, source=SIMBOX_HOME_ENV)
+        return cls(home=normalized)
 
     @property
     def engine_dir(self) -> Path:
@@ -259,8 +362,8 @@ class SimboxPaths:
             directory.mkdir(parents=True, exist_ok=True)
 
 
-def _is_executable_file(path: Path) -> bool:
-    return path.is_file() and os.access(path, os.X_OK)
+_is_executable_file = is_executable_file
+_fsync_dir = fsync_dir
 
 
 def _append_unique(items: list[Path], candidate: Path) -> None:
@@ -434,75 +537,34 @@ def find_x86sim_binary(paths: SimboxPaths | None = None) -> Path | None:
 
     try:
         xdg_candidate = xdg_data_home() / "x86sim" / "x86sim.AppImage"
-    except (RuntimeError, OSError):
+    except (RuntimeError, OSError, ValueError):
         xdg_candidate = None
     if xdg_candidate is not None and _is_executable_file(xdg_candidate):
         return xdg_candidate
     return None
 
 
-def _fsync_dir(directory: Path) -> None:
-    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-    try:
-        dir_fd = os.open(directory, flags)
-    except OSError:
-        return
-    try:
-        os.fsync(dir_fd)
-    except OSError:
-        pass
-    finally:
-        os.close(dir_fd)
-
-
-def atomic_write_text(
-    path: Path,
-    content: str,
-    *,
-    encoding: str = "utf-8",
-    mode: int | None = None,
-) -> None:
-    """Atomically write UTF-8 text via a same-directory temp file and os.replace."""
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    effective_mode = mode
-    if effective_mode is None:
-        try:
-            effective_mode = stat.S_IMODE(target.stat().st_mode)
-        except FileNotFoundError:
-            effective_mode = None
-
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding=encoding,
-            dir=target.parent,
-            prefix=f".{target.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            tmp_path = Path(handle.name)
-            handle.write(content)
-            handle.flush()
-            os.fsync(handle.fileno())
-        if effective_mode is not None:
-            os.chmod(tmp_path, effective_mode)
-        os.replace(tmp_path, target)
-        tmp_path = None
-        _fsync_dir(target.parent)
-    finally:
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
-
-
-def atomic_write_json(
-    path: Path,
-    payload: Any,
-    *,
-    indent: int = 2,
-    mode: int | None = None,
-) -> None:
-    """Atomically serialize payload as formatted JSON and write it to path."""
-    serialized = json.dumps(payload, indent=indent, sort_keys=True, allow_nan=False) + "\n"
-    atomic_write_text(path, serialized, mode=mode)
+__all__ = [
+    "REIMS_CTL_CONFIG_DIR_ENV",
+    "REIMS_CTL_DATA_DIR_ENV",
+    "SIMBOX_HOME_ENV",
+    "SIMBOX_X86SIM_BIN_ENV",
+    "XDG_CONFIG_HOME_ENV",
+    "XDG_DATA_HOME_ENV",
+    "XDG_RUNTIME_DIR_ENV",
+    "SimboxPaths",
+    "atomic_write_json",
+    "atomic_write_text",
+    "find_engine_tool",
+    "find_qemu_binary",
+    "find_reims_ctl",
+    "find_x86sim_binary",
+    "fsync_dir",
+    "is_generic_system_root",
+    "lookup_reims_vm_dir",
+    "reims_config_dir",
+    "reims_data_dir",
+    "reims_runtime_dirs",
+    "xdg_config_home",
+    "xdg_data_home",
+]

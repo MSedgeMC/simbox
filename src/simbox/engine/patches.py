@@ -1,0 +1,970 @@
+"""Upstream reims-vgpu build script and Rust source patchers for Linux hosts."""
+
+from __future__ import annotations
+
+import os
+import platform
+import re
+import shlex
+import shutil
+import subprocess
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
+
+from simbox.engine.models import (
+    DEFAULT_TCG_TB_SIZE_MB,
+    MIN_TCG_TB_2G_RAM_BYTES,
+    QemuRsPatchResult,
+    derive_native_cpu,
+)
+from simbox.errors import EngineInstallError
+
+_CASE_ARM_BODY_RE = r"(?:(?!;;|;&|^[ \t]*esac(?:\s|;|#|$)).)*?"
+_LINUX_X64_CASE_RE = re.compile(
+    rf"(^[ \t]*Linux/x86_64\){_CASE_ARM_BODY_RE}^[ \t]*QEMU_CONFIGURE=)(\([^)]*\))",
+    flags=re.DOTALL | re.MULTILINE,
+)
+_MARCH_FLAG_RE = re.compile(r"(?:^|\s)-march=(\S+)")
+_RUSTFLAGS_TARGET_CPU_RE = re.compile(r"(?:^|\s)(?:-C\s*|--codegen(?:\s+|=))target[-_]cpu=")
+_TARGET_CPU_PREFIXES: tuple[str, ...] = ("target-cpu=", "target_cpu=")
+_COMBINED_TARGET_CPU_PREFIXES: tuple[str, ...] = (
+    "-Ctarget-cpu=",
+    "-Ctarget_cpu=",
+    "--codegen=target-cpu=",
+    "--codegen=target_cpu=",
+)
+_PKG_CONFIG_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}\Z")
+_PKG_CONFIG_VERSION_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)*\Z")
+MIN_LIBURING_VERSION = "0.3"
+_MIN_LIBURING_VERSION = MIN_LIBURING_VERSION
+_BASH_UNQUOTED_SEPARATORS: tuple[str, ...] = (" ", "\t", "\n")
+_MEMTOTAL_RE = re.compile(r"^MemTotal:\s+([0-9]+)\s*kB\s*$")
+_PROC_MEMINFO = Path("/proc/meminfo")
+_MAX_MEMINFO_BYTES = 256 * 1024
+_MAX_MEMINFO_KB_DIGITS = 20
+_MIN_TCG_TB_2G_RAM_BYTES = MIN_TCG_TB_2G_RAM_BYTES
+_DEFAULT_TCG_TB_SIZE_MB = DEFAULT_TCG_TB_SIZE_MB
+
+
+_HOST_RS_VMAPPLE_TCG_LINE = '(Profile::VmappleArm64, "tcg") => "tcg,thread=multi",'
+_QEMU_RS_VIRTIO_BLOCK = (
+    "        DiskController::Virtio => push(&[\n"
+    '            "-object",\n'
+    '            "iothread,id=io0",\n'
+    '            "-drive",\n'
+    '            &format!("{disk},discard=unmap"),\n'
+    '            "-device",\n'
+    '            "virtio-blk-pci,drive=disk,iothread=io0,addr=0x6",\n'
+    "        ]),"
+)
+_QEMU_RS_VIRTIO_PATCHED_URING = (
+    "        DiskController::Virtio => {\n"
+    '            #[cfg(target_os = "linux")]\n'
+    "            fn simbox_io_uring_usable(\n"
+    "                extra_env: &std::collections::BTreeMap<String, String>,\n"
+    "            ) -> bool {\n"
+    "                let disabled = extra_env\n"
+    '                    .get("REIMS_DISABLE_IO_URING")\n'
+    "                    .map(String::as_str)\n"
+    "                    .map_or_else(\n"
+    '                        || std::env::var("REIMS_DISABLE_IO_URING").as_deref() == Ok("1"),\n'
+    '                        |v| v == "1",\n'
+    "                    );\n"
+    "                if disabled {\n"
+    "                    return false;\n"
+    "                }\n"
+    "                let mut params = [0u64; 15];\n"
+    "                let fd = unsafe {\n"
+    "                    libc::syscall(\n"
+    "                        libc::SYS_io_uring_setup,\n"
+    "                        1u32 as libc::c_uint,\n"
+    "                        params.as_mut_ptr().cast::<libc::c_void>(),\n"
+    "                    )\n"
+    "                };\n"
+    "                if fd >= 0 {\n"
+    "                    unsafe { libc::close(fd as libc::c_int) };\n"
+    "                    true\n"
+    "                } else {\n"
+    "                    false\n"
+    "                }\n"
+    "            }\n"
+    '            #[cfg(not(target_os = "linux"))]\n'
+    "            fn simbox_io_uring_usable(\n"
+    "                _extra_env: &std::collections::BTreeMap<String, String>,\n"
+    "            ) -> bool {\n"
+    "                false\n"
+    "            }\n"
+    "            let use_uring =\n"
+    "                ctx.host.os == Os::Linux && simbox_io_uring_usable(&c.extra_env);\n"
+    '            let aio_opt = if use_uring { ",aio=io_uring" } else { "" };\n'
+    "            push(&[\n"
+    '                "-object",\n'
+    '                "iothread,id=io0",\n'
+    '                "-drive",\n'
+    '                &format!("{disk},discard=unmap{aio_opt}"),\n'
+    '                "-device",\n'
+    '                "virtio-blk-pci,drive=disk,iothread=io0,num-queues=4,addr=0x6",\n'
+    "            ]);\n"
+    "        }"
+)
+_QEMU_RS_VIRTIO_PATCHED_NO_URING = (
+    "        DiskController::Virtio => push(&[\n"
+    '            "-object",\n'
+    '            "iothread,id=io0",\n'
+    '            "-drive",\n'
+    '            &format!("{disk},discard=unmap"),\n'
+    '            "-device",\n'
+    '            "virtio-blk-pci,drive=disk,iothread=io0,num-queues=4,addr=0x6",\n'
+    "        ]),"
+)
+_QEMU_RS_VMAPPLE_BLOCK = (
+    "    push(&[\n"
+    '        "-drive",\n'
+    '        &format!("file={aux},if=pflash,format=raw"),\n'
+    '        "-drive",\n'
+    '        &format!("file={disk},if=pflash,format={format}"),\n'
+    '        "-drive",\n'
+    '        &format!("file={aux},if=none,id=aux,format=raw"),\n'
+    '        "-drive",\n'
+    '        &format!("file={disk},if=none,id=root,format={format}"),\n'
+    '        "-device",\n'
+    '        "vmapple-virtio-blk-pci,variant=aux,drive=aux",\n'
+    '        "-device",\n'
+    '        "vmapple-virtio-blk-pci,variant=root,drive=root",\n'
+    "    ]);"
+)
+_QEMU_RS_VMAPPLE_PATCHED_URING = (
+    "    let vmapple_aio_opt = {\n"
+    '        #[cfg(target_os = "linux")]\n'
+    "        fn simbox_io_uring_usable(\n"
+    "            extra_env: &std::collections::BTreeMap<String, String>,\n"
+    "        ) -> bool {\n"
+    "            let disabled = extra_env\n"
+    '                .get("REIMS_DISABLE_IO_URING")\n'
+    "                .map(String::as_str)\n"
+    "                .map_or_else(\n"
+    '                    || std::env::var("REIMS_DISABLE_IO_URING").as_deref() == Ok("1"),\n'
+    '                    |v| v == "1",\n'
+    "                );\n"
+    "            if disabled {\n"
+    "                return false;\n"
+    "            }\n"
+    "            let mut params = [0u64; 15];\n"
+    "            let fd = unsafe {\n"
+    "                libc::syscall(\n"
+    "                    libc::SYS_io_uring_setup,\n"
+    "                    1u32 as libc::c_uint,\n"
+    "                    params.as_mut_ptr().cast::<libc::c_void>(),\n"
+    "                )\n"
+    "            };\n"
+    "            if fd >= 0 {\n"
+    "                unsafe { libc::close(fd as libc::c_int) };\n"
+    "                true\n"
+    "            } else {\n"
+    "                false\n"
+    "            }\n"
+    "        }\n"
+    '        #[cfg(not(target_os = "linux"))]\n'
+    "        fn simbox_io_uring_usable(\n"
+    "            _extra_env: &std::collections::BTreeMap<String, String>,\n"
+    "        ) -> bool {\n"
+    "            false\n"
+    "        }\n"
+    "        if ctx.host.os == Os::Linux && simbox_io_uring_usable(&c.extra_env) {\n"
+    '            ",aio=io_uring"\n'
+    "        } else {\n"
+    '            ""\n'
+    "        }\n"
+    "    };\n"
+    "    push(&[\n"
+    '        "-object",\n'
+    '        "iothread,id=io0",\n'
+    '        "-drive",\n'
+    '        &format!("file={aux},if=pflash,format=raw"),\n'
+    '        "-drive",\n'
+    '        &format!("file={disk},if=pflash,format={format}"),\n'
+    '        "-drive",\n'
+    '        &format!("file={aux},if=none,id=aux,format=raw"),\n'
+    '        "-drive",\n'
+    "        &format!(\n"
+    '            "file={disk},if=none,id=root,format={format}{vmapple_aio_opt},discard=unmap"\n'
+    "        ),\n"
+    '        "-device",\n'
+    '        "vmapple-virtio-blk-pci,variant=aux,drive=aux",\n'
+    '        "-device",\n'
+    '        "vmapple-virtio-blk-pci,variant=root,drive=root,iothread=io0",\n'
+    "    ]);"
+)
+_QEMU_RS_VMAPPLE_PATCHED_NO_URING = (
+    "    push(&[\n"
+    '        "-object",\n'
+    '        "iothread,id=io0",\n'
+    '        "-drive",\n'
+    '        &format!("file={aux},if=pflash,format=raw"),\n'
+    '        "-drive",\n'
+    '        &format!("file={disk},if=pflash,format={format}"),\n'
+    '        "-drive",\n'
+    '        &format!("file={aux},if=none,id=aux,format=raw"),\n'
+    '        "-drive",\n'
+    '        &format!("file={disk},if=none,id=root,format={format},discard=unmap"),\n'
+    '        "-device",\n'
+    '        "vmapple-virtio-blk-pci,variant=aux,drive=aux",\n'
+    '        "-device",\n'
+    '        "vmapple-virtio-blk-pci,variant=root,drive=root,iothread=io0",\n'
+    "    ]);"
+)
+_QEMU_RS_LEGACY_HDA_BLOCK = (
+    "    if c.audio.enabled {\n"
+    '        let sound = virtio_sound(vm, ctx, Some(("0x7", "0x8")));\n'
+    "        push(&sound.iter().map(String::as_str).collect::<Vec<_>>());\n"
+    "        // At ICH9's own slot for it.\n"
+    '        push(&["-device", "ich9-intel-hda,id=hda,addr=0x1b"]);\n'
+    '        push(&["-device", "hda-output,bus=hda.0,audiodev=snd0"]);\n'
+    "    }"
+)
+_QEMU_RS_LEGACY_HDA_PATCHED = (
+    "    if c.audio.enabled {\n"
+    '        let sound = virtio_sound(vm, ctx, Some(("0x7", "0x8")));\n'
+    "        push(&sound.iter().map(String::as_str).collect::<Vec<_>>());\n"
+    '        if c.extra_env.get("REIMS_NO_LEGACY_HDA").map(String::as_str) != Some("1") {\n'
+    "            // At ICH9's own slot for it.\n"
+    '            push(&["-device", "ich9-intel-hda,id=hda,addr=0x1b"]);\n'
+    '            push(&["-device", "hda-output,bus=hda.0,audiodev=snd0"]);\n'
+    "        }\n"
+    "    }"
+)
+_COMPANION_TOOLS: tuple[str, ...] = ("reims-vgpu-compile", "reims-restore", "reims-util")
+
+
+def _trailing_backslash_count(text: str) -> int:
+    """Count consecutive trailing backslashes at the end of ``text``."""
+    count = 0
+    idx = len(text) - 1
+    while idx >= 0 and text[idx] == "\\":
+        count += 1
+        idx -= 1
+    return count
+
+
+def _ends_with_unescaped_separator(text: str) -> bool:
+    """Return True if ``text`` ends with an unescaped bash separator."""
+    if not text or text[-1] not in _BASH_UNQUOTED_SEPARATORS:
+        return False
+    return (_trailing_backslash_count(text[:-1]) % 2) == 0
+
+
+def _append_configure_flags(configure_block: str, flags: Sequence[str]) -> str:
+    """Append flags inside a bash `(...)` configure array while preserving formatting."""
+    if not flags:
+        return configure_block
+    inner = configure_block[:-1]
+    if "\n" in inner:
+        before_last_nl, closing_indent = inner.rsplit("\n", 1)
+        if closing_indent.strip(" \t") == "":
+            flag_indent = "      "
+            for line in reversed(before_last_nl.splitlines()):
+                stripped = line.lstrip(" \t")
+                if stripped and not stripped.startswith(("(", "#")):
+                    flag_indent = line[: len(line) - len(stripped)]
+                    break
+            injected = "".join(f"{flag_indent}{flag}\n" for flag in flags)
+            continuation_break = (
+                "\n"
+                if not flag_indent and (_trailing_backslash_count(before_last_nl) % 2) == 1
+                else ""
+            )
+            return f"{before_last_nl}\n{continuation_break}{injected}{closing_indent})"
+        sep = "" if _ends_with_unescaped_separator(inner) else " "
+        return f"{inner}{sep}{' '.join(flags)})"
+    sep = "" if inner == "(" or _ends_with_unescaped_separator(inner) else " "
+    return f"{inner}{sep}{' '.join(flags)})"
+
+
+def _scan_configure_block_spans(configure_block: str) -> list[tuple[int, int, str]] | None:
+    """Scan standalone bash array elements inside `(...)`, returning ``(start, end, value)``."""
+    if not (configure_block.startswith("(") and configure_block.endswith(")")):
+        return None
+    spans: list[tuple[int, int, str]] = []
+    i = 1
+    end = len(configure_block) - 1
+    while i < end:
+        ch = configure_block[i]
+        if ch in _BASH_UNQUOTED_SEPARATORS:
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < end and configure_block[i + 1] == "\n":
+            i += 2
+            continue
+        if ch == "#":
+            while i < end and configure_block[i] != "\n":
+                i += 1
+            continue
+        start = i
+        buf: list[str] = []
+        while i < end and configure_block[i] not in _BASH_UNQUOTED_SEPARATORS:
+            cur = configure_block[i]
+            if cur == "'":
+                i += 1
+                while i < end and configure_block[i] != "'":
+                    buf.append(configure_block[i])
+                    i += 1
+                if i >= end:
+                    return None
+                i += 1
+            elif cur == '"':
+                i += 1
+                while i < end and configure_block[i] != '"':
+                    if configure_block[i] == "\\" and i + 1 < end:
+                        nxt = configure_block[i + 1]
+                        if nxt == "\n":
+                            i += 2
+                            continue
+                        if nxt in ('"', "\\", "$", "`"):
+                            buf.append(nxt)
+                            i += 2
+                            continue
+                    buf.append(configure_block[i])
+                    i += 1
+                if i >= end:
+                    return None
+                i += 1
+            elif cur == "\\":
+                if i + 1 < end:
+                    nxt = configure_block[i + 1]
+                    if nxt == "\n":
+                        i += 2
+                        continue
+                    buf.append(nxt)
+                    i += 2
+                else:
+                    buf.append("\\")
+                    i += 1
+            else:
+                buf.append(cur)
+                i += 1
+        spans.append((start, i, "".join(buf)))
+    return spans
+
+
+def _patch_install_ctl_disable_spice(
+    script_text: str,
+    *,
+    host_key: str | None = "Linux/x86_64",
+) -> tuple[str, bool]:
+    """Patch host_key's QEMU_CONFIGURE in scripts/install-ctl.sh to disable SPICE server."""
+    target_label = host_key or f"{platform.system()}/{platform.machine()}"
+    match = _find_qemu_configure_block(script_text, host_key=host_key)
+    if match is None:
+        raise EngineInstallError(
+            f"Could not locate {target_label} QEMU_CONFIGURE=(...) block in scripts/install-ctl.sh",
+            hint="Upstream reims-vgpu scripts/install-ctl.sh format may have changed.",
+        )
+
+    prefix = match.group(1)
+    configure_block = match.group(2)
+    tokens = _tokenize_configure_block(configure_block)
+    if _configure_tri_state_flag(tokens, "--disable-spice", "--enable-spice") is True:
+        return script_text, False
+
+    has_enable_spice = "--enable-spice" in tokens
+    has_protocol = "--enable-spice-protocol" in tokens
+    fallback_flags = (
+        ["--disable-spice", "--enable-spice-protocol"]
+        if (has_enable_spice and not has_protocol)
+        else ["--disable-spice"]
+    )
+
+    new_block: str | None = None
+    if has_enable_spice:
+        spans = _scan_configure_block_spans(configure_block)
+        matching_spans = (
+            [(start, end) for start, end, value in spans if value == "--enable-spice"]
+            if spans is not None
+            else []
+        )
+        if matching_spans:
+            pieces: list[str] = []
+            cursor = 0
+            for idx, (span_start, span_end) in enumerate(matching_spans):
+                pieces.append(configure_block[cursor:span_start])
+                if idx == 0 and not has_protocol:
+                    pieces.append("--disable-spice --enable-spice-protocol")
+                else:
+                    pieces.append("--disable-spice")
+                cursor = span_end
+            pieces.append(configure_block[cursor:])
+            candidate_block = "".join(pieces)
+            if (
+                _configure_tri_state_flag(
+                    _tokenize_configure_block(candidate_block),
+                    "--disable-spice",
+                    "--enable-spice",
+                )
+                is True
+            ):
+                new_block = candidate_block
+
+    if new_block is None:
+        new_block = _append_configure_flags(configure_block, fallback_flags)
+
+    patched = script_text[: match.start()] + prefix + new_block + script_text[match.end() :]
+    return patched, patched != script_text
+
+
+def _detect_host_ram_bytes() -> int | None:
+    """Return total host RAM in bytes from /proc/meminfo, or None if unavailable."""
+    try:
+        with _PROC_MEMINFO.open("rb") as fh:
+            raw = fh.read(_MAX_MEMINFO_BYTES).decode("utf-8", errors="replace")
+        for line in raw.splitlines():
+            match = _MEMTOTAL_RE.match(line.strip())
+            if match:
+                kb_token = match.group(1)
+                if len(kb_token) > _MAX_MEMINFO_KB_DIGITS:
+                    return None
+                kib = int(kb_token)
+                return kib * 1024 if kib > 0 else None
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _has_unsafe_pkg_config_chars(value: str) -> bool:
+    """Return True if value contains control chars or any whitespace.
+
+    QEMU's configure writes ``${PKG_CONFIG}`` unquoted into Meson's executable array,
+    so any path containing whitespace or control characters cannot be safely shared
+    between the host probe and QEMU/Meson configure.
+    """
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in value)
+
+
+def _has_path_separator(value: str) -> bool:
+    return "/" in value or (os.sep != "/" and os.sep in value)
+
+
+def _is_executable_file(path: str | Path) -> bool:
+    try:
+        return os.path.isfile(path) and os.access(path, os.X_OK)
+    except (OSError, ValueError):
+        return False
+
+
+def _which_in_path(cmd: str, path: str | None) -> str | None:
+    """Resolve a bare command name via ``shutil.which``, supporting 1-arg test stubs."""
+    which_fn = shutil.which
+    if path is None:
+        return which_fn(cmd)
+    if path == "":
+        return None
+    try:
+        return which_fn(cmd, path=path)
+    except TypeError:
+        return which_fn(cmd)
+
+
+def _normalize_search_path(
+    raw_path: str,
+    get_anchor: Callable[[], Path | None],
+) -> str | None:
+    """Absolutize relative (and empty/CWD) ``PATH`` entries against ``get_anchor``."""
+    if not raw_path:
+        return ""
+    parts = raw_path.split(os.pathsep)
+    normalized: list[str] = []
+    for entry in parts:
+        if entry and os.path.isabs(entry):
+            normalized.append(entry)
+            continue
+        resolved_anchor = get_anchor()
+        if resolved_anchor is None:
+            return None
+        normalized.append(str(resolved_anchor / entry) if entry else str(resolved_anchor))
+    return os.pathsep.join(normalized)
+
+
+def _resolve_effective_pkg_config(
+    env: Mapping[str, str],
+    *,
+    base_dir: Path | None = None,
+    require_executable_relative: bool = False,
+) -> tuple[str | None, bool]:
+    """Resolve the effective space-free absolute ``pkg-config`` executable for ``env``.
+
+    Returns ``(resolved_abs_path, should_export_to_env)``. Returns ``(None, False)``
+    when ``PKG_CONFIG`` (or its resolved path) is missing, non-executable, or contains
+    whitespace/control characters that QEMU/Meson would split.
+    """
+    anchor: Path | None = None
+
+    def _get_anchor() -> Path | None:
+        nonlocal anchor
+        if anchor is None:
+            try:
+                anchor = (base_dir if base_dir is not None else Path.cwd()).absolute()
+            except OSError:
+                return None
+        return anchor
+
+    raw_pkg_config = env.get("PKG_CONFIG", "")
+    if raw_pkg_config:
+        if _has_unsafe_pkg_config_chars(raw_pkg_config):
+            return None, False
+        if _has_path_separator(raw_pkg_config):
+            if Path(raw_pkg_config).is_absolute():
+                return raw_pkg_config, False
+            resolved_anchor = _get_anchor()
+            if resolved_anchor is None:
+                return None, False
+            candidate = resolved_anchor / raw_pkg_config
+            candidate_str = str(candidate)
+            if _has_unsafe_pkg_config_chars(candidate_str):
+                return None, False
+            if require_executable_relative and not _is_executable_file(candidate):
+                return None, False
+            return candidate_str, True
+        cmd = raw_pkg_config
+    else:
+        cmd = "pkg-config"
+
+    if "PATH" in env:
+        search_path = _normalize_search_path(env["PATH"], _get_anchor)
+        if not search_path:
+            return None, False
+    else:
+        search_path = os.defpath
+
+    resolved = _which_in_path(cmd, search_path)
+    if not resolved:
+        return None, False
+    if not os.path.isabs(resolved):
+        resolved_anchor = _get_anchor()
+        if resolved_anchor is None:
+            return None, False
+        resolved = str(resolved_anchor / resolved)
+    if _has_unsafe_pkg_config_chars(resolved):
+        return None, False
+    return resolved, True
+
+
+def _normalize_pkg_config_env(
+    env: dict[str, str],
+    *,
+    base_dir: Path | None = None,
+) -> None:
+    """Resolve space-free PKG_CONFIG and absolutize PKG_CONFIG_PATH/PKG_CONFIG_LIBDIR."""
+    resolved_pkg_config, should_export = _resolve_effective_pkg_config(
+        env,
+        base_dir=base_dir,
+        require_executable_relative=True,
+    )
+    if resolved_pkg_config is not None and should_export:
+        env["PKG_CONFIG"] = resolved_pkg_config
+
+    anchor: Path | None = None
+
+    def _get_anchor() -> Path | None:
+        nonlocal anchor
+        if anchor is None:
+            try:
+                anchor = (base_dir if base_dir is not None else Path.cwd()).absolute()
+            except OSError:
+                return None
+        return anchor
+
+    for var_name in ("PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR"):
+        raw = env.get(var_name)
+        if not raw:
+            continue
+        parts = raw.split(os.pathsep)
+        changed = False
+        normalized: list[str] = []
+        for entry in parts:
+            if not entry or os.path.isabs(entry):
+                normalized.append(entry)
+                continue
+            resolved_anchor = _get_anchor()
+            if resolved_anchor is None:
+                return
+            normalized.append(str(resolved_anchor / entry))
+            changed = True
+        if changed:
+            env[var_name] = os.pathsep.join(normalized)
+
+
+def _pkg_config_exists(
+    pkg: str,
+    *,
+    min_version: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True if ``${PKG_CONFIG:-pkg-config}`` confirms ``pkg`` (>= ``min_version``) exists."""
+    if not isinstance(pkg, str) or not _PKG_CONFIG_NAME_RE.match(pkg):
+        return False
+    if min_version is not None:
+        if not isinstance(min_version, str) or not _PKG_CONFIG_VERSION_RE.match(min_version):
+            return False
+        probe_flag = f"--atleast-version={min_version}"
+    else:
+        probe_flag = "--exists"
+    probe_env = dict(os.environ if env is None else env)
+    probe_env["LC_ALL"] = "C"
+    pkg_config, _ = _resolve_effective_pkg_config(probe_env)
+    if pkg_config is None:
+        return False
+    try:
+        proc = subprocess.run(
+            [pkg_config, probe_flag, "--", pkg],
+            capture_output=True,
+            text=True,
+            env=probe_env,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return proc.returncode == 0
+
+
+def _tokenize_configure_block(configure_block: str) -> list[str]:
+    """Tokenize the interior of a bash `QEMU_CONFIGURE=(...)` array."""
+    wrapped = (
+        configure_block
+        if configure_block.startswith("(") and configure_block.endswith(")")
+        else f"({configure_block})"
+    )
+    spans = _scan_configure_block_spans(wrapped)
+    if spans is not None:
+        return [value for _, _, value in spans]
+
+    body = wrapped[1:-1]
+    try:
+        return shlex.split(body, comments=True, posix=True)
+    except ValueError:
+        tokens: list[str] = []
+        for line in body.splitlines():
+            stripped = line.split("#", 1)[0].strip()
+            if not stripped:
+                continue
+            for part in stripped.split():
+                cleaned = part.strip("'\"")
+                if cleaned:
+                    tokens.append(cleaned)
+        return tokens
+
+
+def _configure_tri_state_flag(
+    tokens: Sequence[str],
+    enable_flag: str,
+    disable_flag: str,
+) -> bool | None:
+    """Return True if enable_flag wins, False if disable_flag wins, or None if neither is set."""
+    state: bool | None = None
+    for tok in tokens:
+        if tok == enable_flag:
+            state = True
+        elif tok == disable_flag:
+            state = False
+    return state
+
+
+def _configure_has_march(tokens: Sequence[str], *, native_only: bool = False) -> bool:
+    """Return True if configure tokens specify `-march=...` (or last `-march=` is `native`)."""
+    last_march: str | None = None
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok.startswith("--extra-cflags="):
+            for match in _MARCH_FLAG_RE.finditer(tok.split("=", 1)[1]):
+                last_march = match.group(1)
+        elif tok == "--extra-cflags" and idx + 1 < len(tokens):
+            idx += 1
+            for match in _MARCH_FLAG_RE.finditer(tokens[idx]):
+                last_march = match.group(1)
+        else:
+            for match in _MARCH_FLAG_RE.finditer(tok):
+                last_march = match.group(1)
+        idx += 1
+    if native_only:
+        return last_march == "native"
+    return last_march is not None
+
+
+def _detect_install_ctl_host_key() -> str | None:
+    """Map the current build host (OS, arch) to its scripts/install-ctl.sh case label."""
+    system = platform.system()
+    machine = platform.machine().lower()
+    if system == "Linux":
+        if machine in ("x86_64", "amd64"):
+            return "Linux/x86_64"
+        if machine in ("aarch64", "arm64"):
+            return "Linux/aarch64"
+    elif system == "Darwin" and machine in ("arm64", "aarch64"):
+        return "Darwin/arm64"
+    return None
+
+
+def _find_qemu_configure_block(
+    script_text: str,
+    host_key: str | None = "Linux/x86_64",
+) -> re.Match[str] | None:
+    """Locate the QEMU_CONFIGURE=(...) block for host_key in scripts/install-ctl.sh."""
+    if not host_key:
+        return None
+    if host_key == "Linux/x86_64":
+        return _LINUX_X64_CASE_RE.search(script_text)
+    pattern = re.compile(
+        rf"(^[ \t]*{re.escape(host_key)}\){_CASE_ARM_BODY_RE}^[ \t]*QEMU_CONFIGURE=)(\([^)]*\))",
+        flags=re.DOTALL | re.MULTILINE,
+    )
+    return pattern.search(script_text)
+
+
+def _patch_install_ctl_perf_flags(
+    script_text: str,
+    *,
+    disable_qom_cast_debug: bool = True,
+    enable_io_uring: bool = False,
+    native_march: bool = False,
+    host_key: str | None = "Linux/x86_64",
+) -> tuple[str, bool]:
+    """Inject missing performance configure flags into the host's QEMU_CONFIGURE=(...)."""
+    if not isinstance(disable_qom_cast_debug, bool):
+        raise EngineInstallError(
+            f"disable_qom_cast_debug must be a bool, got {disable_qom_cast_debug!r}"
+        )
+    if not isinstance(enable_io_uring, bool):
+        raise EngineInstallError(f"enable_io_uring must be a bool, got {enable_io_uring!r}")
+    if not isinstance(native_march, bool):
+        raise EngineInstallError(f"native_march must be a bool, got {native_march!r}")
+
+    if not (disable_qom_cast_debug or enable_io_uring or native_march):
+        return script_text, False
+
+    match = _find_qemu_configure_block(script_text, host_key=host_key)
+    if match is None:
+        return script_text, False
+
+    prefix = match.group(1)
+    configure_block = match.group(2)
+    tokens = _tokenize_configure_block(configure_block)
+
+    missing_flags: list[str] = []
+    if (
+        disable_qom_cast_debug
+        and _configure_tri_state_flag(
+            tokens,
+            "--disable-qom-cast-debug",
+            "--enable-qom-cast-debug",
+        )
+        is not True
+    ):
+        missing_flags.append("--disable-qom-cast-debug")
+    if (
+        enable_io_uring
+        and _configure_tri_state_flag(
+            tokens,
+            "--enable-linux-io-uring",
+            "--disable-linux-io-uring",
+        )
+        is not True
+    ):
+        missing_flags.append("--enable-linux-io-uring")
+    if native_march and not _configure_has_march(tokens):
+        # Never inject -O3 or --enable-lto: empirical Zen 3 benchmarks showed L1i bloat
+        # slows ARM64 TCG boot by +4.7% and QMP latency by +35%.
+        missing_flags.append("'--extra-cflags=-march=native'")
+
+    if not missing_flags:
+        return script_text, False
+
+    new_block = _append_configure_flags(configure_block, missing_flags)
+    patched = script_text[: match.start()] + prefix + new_block + script_text[match.end() :]
+    return patched, patched != script_text
+
+
+def _patch_reims_ctl_tcg_tb_size(
+    host_rs_text: str,
+    tb_size_mb: int = _DEFAULT_TCG_TB_SIZE_MB,
+) -> tuple[str, bool]:
+    """Patch crates/reims-ctl/src/host.rs to raise VmappleArm64 TCG TB cache size."""
+    if (
+        isinstance(tb_size_mb, bool)
+        or not isinstance(tb_size_mb, int)
+        or not (64 <= tb_size_mb <= 16384)
+    ):
+        display = (
+            f"<int ({tb_size_mb.bit_length()} bits)>"
+            if isinstance(tb_size_mb, int)
+            and not isinstance(tb_size_mb, bool)
+            and tb_size_mb.bit_length() > 1024
+            else repr(tb_size_mb)
+        )
+        raise EngineInstallError(
+            f"tb_size_mb must be an integer between 64 and 16384, got {display}"
+        )
+    replacement = f'(Profile::VmappleArm64, "tcg") => "tcg,thread=multi,tb-size={tb_size_mb}",'
+    if replacement in host_rs_text or _HOST_RS_VMAPPLE_TCG_LINE not in host_rs_text:
+        return host_rs_text, False
+    patched = host_rs_text.replace(_HOST_RS_VMAPPLE_TCG_LINE, replacement, 1)
+    return patched, patched != host_rs_text
+
+
+def _apply_exact_qemu_rs_block(
+    text: str,
+    original: str,
+    target: str,
+    *,
+    label: str,
+) -> tuple[str, bool]:
+    """Replace an exact anchor block once, or confirm the exact target is already present."""
+    orig_hits = text.count(original)
+    if orig_hits == 1:
+        return text.replace(original, target, 1), True
+    if orig_hits == 0:
+        target_hits = text.count(target)
+        if target_hits == 1:
+            return text, False
+    raise EngineInstallError(
+        f"Could not uniquely locate {label} anchor in crates/reims-ctl/src/qemu.rs "
+        f"(found {orig_hits} match(es))",
+        hint=(
+            "Upstream reims-vgpu crates/reims-ctl/src/qemu.rs format may have changed; "
+            "re-run with --no-optimize-tcg."
+        ),
+    )
+
+
+def _patch_reims_ctl_qemu_rs(
+    qemu_rs_text: str,
+    *,
+    io_uring_enabled: bool = False,
+) -> QemuRsPatchResult:
+    """Patch crates/reims-ctl/src/qemu.rs for virtio multiqueue/io_uring, vmapple iothread, HDA."""
+    if not isinstance(io_uring_enabled, bool):
+        raise EngineInstallError(f"io_uring_enabled must be a bool, got {io_uring_enabled!r}")
+
+    virtio_target = (
+        _QEMU_RS_VIRTIO_PATCHED_URING if io_uring_enabled else _QEMU_RS_VIRTIO_PATCHED_NO_URING
+    )
+    vmapple_target = (
+        _QEMU_RS_VMAPPLE_PATCHED_URING if io_uring_enabled else _QEMU_RS_VMAPPLE_PATCHED_NO_URING
+    )
+
+    working = qemu_rs_text
+    working, virtio_changed = _apply_exact_qemu_rs_block(
+        working,
+        _QEMU_RS_VIRTIO_BLOCK,
+        virtio_target,
+        label="q35 DiskController::Virtio",
+    )
+    working, vmapple_changed = _apply_exact_qemu_rs_block(
+        working,
+        _QEMU_RS_VMAPPLE_BLOCK,
+        vmapple_target,
+        label="vmapple root block device",
+    )
+    working, hda_changed = _apply_exact_qemu_rs_block(
+        working,
+        _QEMU_RS_LEGACY_HDA_BLOCK,
+        _QEMU_RS_LEGACY_HDA_PATCHED,
+        label="q35 legacy HDA audio",
+    )
+    changed = virtio_changed or vmapple_changed or hda_changed
+    return QemuRsPatchResult(
+        patched_text=working,
+        changed=changed,
+        qemu_storage_tuned=True,
+        virtio_io_uring_patched=io_uring_enabled,
+        vmapple_iothread_patched=True,
+        legacy_hda_gated=True,
+    )
+
+
+def _append_native_rustflags(existing: str | None) -> str:
+    """Append `-C target-cpu=native` to RUSTFLAGS unless target-cpu is already set."""
+    raw = (existing or "").strip()
+    if _RUSTFLAGS_TARGET_CPU_RE.search(raw):
+        return raw
+    return f"{raw} -C target-cpu=native".strip()
+
+
+def _encoded_rustflags_has_target_cpu(tokens: Sequence[str]) -> bool:
+    for idx, tok in enumerate(tokens):
+        if tok.startswith(_COMBINED_TARGET_CPU_PREFIXES):
+            return True
+        if (
+            tok in ("-C", "--codegen")
+            and idx + 1 < len(tokens)
+            and tokens[idx + 1].startswith(_TARGET_CPU_PREFIXES)
+        ):
+            return True
+    return False
+
+
+def _extract_target_cpu_from_tokens(tokens: Sequence[str]) -> str | None:
+    """Return the effective rustc target-cpu value from a flag token sequence, or None."""
+    last_cpu: str | None = None
+    for idx, tok in enumerate(tokens):
+        matched_prefix = next(
+            (prefix for prefix in _COMBINED_TARGET_CPU_PREFIXES if tok.startswith(prefix)),
+            None,
+        )
+        if matched_prefix is not None:
+            last_cpu = tok[len(matched_prefix) :]
+        elif tok in ("-C", "--codegen") and idx + 1 < len(tokens):
+            nxt = tokens[idx + 1]
+            for prefix in _TARGET_CPU_PREFIXES:
+                if nxt.startswith(prefix):
+                    last_cpu = nxt[len(prefix) :]
+                    break
+    return last_cpu
+
+
+_derive_native_cpu = derive_native_cpu
+
+
+def _rust_env_targets_native_cpu(env: Mapping[str, str]) -> bool | None:
+    """Return True/False if Cargo env flags deterministically control target-cpu, else None.
+
+    Cargo ignores ``RUSTFLAGS`` and ``.cargo/config.toml`` whenever
+    ``CARGO_ENCODED_RUSTFLAGS`` is present (even if empty). A non-empty ``RUSTFLAGS`` also
+    overrides config files. When neither overrides config, Cargo may still read
+    ``[build].rustflags`` from config, so return ``None`` (unknown).
+    """
+    if "CARGO_ENCODED_RUSTFLAGS" in env:
+        encoded = env["CARGO_ENCODED_RUSTFLAGS"]
+        tokens = encoded.split("\x1f") if encoded else []
+        return _extract_target_cpu_from_tokens(tokens) == "native"
+    rustflags = env.get("RUSTFLAGS")
+    if rustflags is not None and rustflags.strip():
+        return _extract_target_cpu_from_tokens(rustflags.split()) == "native"
+    return None
+
+
+def _append_native_encoded_rustflags(existing: str) -> str:
+    """Append `-C\\x1ftarget-cpu=native` to CARGO_ENCODED_RUSTFLAGS unless target-cpu is set."""
+    if not existing:
+        return "-C\x1ftarget-cpu=native"
+    tokens = existing.split("\x1f")
+    if _encoded_rustflags_has_target_cpu(tokens):
+        return existing
+    return f"{existing}\x1f-C\x1ftarget-cpu=native"
+
+
+detect_host_ram_bytes = _detect_host_ram_bytes
+pkg_config_exists = _pkg_config_exists
+patch_install_ctl_disable_spice = _patch_install_ctl_disable_spice
+patch_install_ctl_perf_flags = _patch_install_ctl_perf_flags
+patch_reims_ctl_tcg_tb_size = _patch_reims_ctl_tcg_tb_size
+patch_reims_ctl_qemu_rs = _patch_reims_ctl_qemu_rs
+normalize_pkg_config_env = _normalize_pkg_config_env
+derive_native_cpu = _derive_native_cpu
+rust_env_targets_native_cpu = _rust_env_targets_native_cpu
+append_native_rustflags = _append_native_rustflags
+append_native_encoded_rustflags = _append_native_encoded_rustflags
+detect_install_ctl_host_key = _detect_install_ctl_host_key
+find_qemu_configure_block = _find_qemu_configure_block
+tokenize_configure_block = _tokenize_configure_block
+configure_tri_state_flag = _configure_tri_state_flag
+configure_has_march = _configure_has_march

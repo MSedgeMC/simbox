@@ -1412,7 +1412,14 @@ class TestWave4LazyCliAndIphoneDuoCommands:
             "leaked = [m for m in forbidden if m in sys.modules]\n"
             "assert not leaked, f'eagerly imported: {leaked}'\n"
             "assert simbox.cli.main(['version']) == 0\n"
-            "leaked_after = [m for m in forbidden if m in sys.modules]\n"
+            # On Python <3.14, importlib.metadata (used to single-source __version__)
+            # transitively imports importlib.resources when the version command runs.
+            "forbidden_after = (\n"
+            "    [m for m in forbidden if m != 'importlib.resources']\n"
+            "    if sys.version_info < (3, 14)\n"
+            "    else forbidden\n"
+            ")\n"
+            "leaked_after = [m for m in forbidden_after if m in sys.modules]\n"
             "assert not leaked_after, f'version command imported: {leaked_after}'\n"
         )
         proc = subprocess.run(

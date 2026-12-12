@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2217 # Streamed via `ssh ... bash -s --`: explicit </dev/null protects script stdin.
 set -euo pipefail
 
 # simbox guest optimizer for macOS VMs (idempotent, non-destructive, Bash 3.2 compatible).
@@ -244,9 +245,11 @@ cleanup_timeout_temps() {
       _sbx_collect_tree "$TIMEOUT_CMD_PID"
       local _cleanup_tree="$_SBX_TREE"
       _sbx_kill_tree "$TIMEOUT_CMD_PID" TERM
+      # shellcheck disable=SC2086 # Intentional word-splitting of numeric PID list (Bash 3.2).
       if kill -0 "$TIMEOUT_CMD_PID" 2>/dev/null || _sbx_any_alive $_cleanup_tree; then
         sleep 1 || true
       fi
+      # shellcheck disable=SC2086 # Intentional word-splitting of numeric PID list (Bash 3.2).
       if kill -0 "$TIMEOUT_CMD_PID" 2>/dev/null || _sbx_any_alive $_cleanup_tree; then
         _sbx_kill_tree "$TIMEOUT_CMD_PID" KILL
         local _k=""
@@ -320,18 +323,21 @@ run_with_timeout() {
       _sbx_collect_tree "$cmd_pid"
       _wd_tree="$_SBX_TREE"
       _sbx_kill_tree "$cmd_pid" TERM
+      # shellcheck disable=SC2086 # Intentional word-splitting of numeric PID list (Bash 3.2).
       if kill -0 "$cmd_pid" 2>/dev/null || _sbx_any_alive $_wd_tree; then
         sleep 1 </dev/null >/dev/null 2>&1 &
         _sbx_slp=$!
         wait "$_sbx_slp" 2>/dev/null || true
         _sbx_slp=""
       fi
+      # shellcheck disable=SC2086 # Intentional word-splitting of numeric PID list (Bash 3.2).
       if kill -0 "$cmd_pid" 2>/dev/null || _sbx_any_alive $_wd_tree; then
         sleep 1 </dev/null >/dev/null 2>&1 &
         _sbx_slp=$!
         wait "$_sbx_slp" 2>/dev/null || true
         _sbx_slp=""
       fi
+      # shellcheck disable=SC2086 # Intentional word-splitting of numeric PID list (Bash 3.2).
       if kill -0 "$cmd_pid" 2>/dev/null || _sbx_any_alive $_wd_tree; then
         _sbx_kill_tree "$cmd_pid" KILL
         for _k in $_wd_tree; do

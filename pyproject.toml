@@ -1,10 +1,10 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "simbox"
-version = "0.1.0"
+version = "0.1.1"
 description = "Open-source Linux-native Apple Simulator & macOS KVM orchestration CLI"
 readme = "README.md"
 license = "MIT"
@@ -34,6 +34,7 @@ classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Software Development :: Build Tools",
     "Topic :: Software Development :: Testing",
     "Topic :: System :: Emulators",
@@ -43,11 +44,16 @@ dependencies = []
 [project.urls]
 Homepage = "https://github.com/anshpay/simbox"
 Repository = "https://github.com/anshpay/simbox"
+Changelog = "https://github.com/anshpay/simbox/blob/main/CHANGELOG.md"
 Issues = "https://github.com/anshpay/simbox/issues"
 
 [project.optional-dependencies]
 dev = [
+    "build>=1.2",
+    "mypy>=1.14",
     "pytest>=8.0",
+    "pytest-cov>=6.0",
+    "pytest-xdist>=3.6",
     "ruff>=0.8",
 ]
 
@@ -58,15 +64,45 @@ simbox = "simbox.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
+"simbox" = ["py.typed"]
 "simbox.guest" = ["*.sh"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
 
+[tool.mypy]
+python_version = "3.12"
+warn_unused_ignores = true
+warn_redundant_casts = true
+no_implicit_optional = true
+show_error_codes = true
+
 [tool.ruff]
 line-length = 100
 target-version = "py312"
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "B", "UP", "SIM", "RUF"]
+select = ["E", "F", "I", "B", "UP", "SIM", "RUF", "C90", "S", "PT", "T20"]
+ignore = [
+    "S603",  # intentional argv-list subprocesses (never shell=True; verified by architecture guardrail test)
+]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 50
+
+[tool.ruff.lint.per-file-ignores]
+"src/simbox/cli/*.py" = [
+    "T201",  # CLI modules intentionally print user-facing output
+    "C901",  # subcommand dispatch tables
+]
+"tests/*.py" = [
+    "S101",  # pytest assertions
+    "S104",  # explicit 0.0.0.0 QEMU port-forward tests
+    "S105",  # synthetic test secret strings for redaction tests
+    "S108",  # synthetic /tmp paths in mocked test fixtures
+    "S311",  # deterministic seeded RNG for PNG property tests
+    "S607",  # mocked PATH executable names in tests
+    "PT018",  # multi-condition assertions in regression suites
+    "C901",  # end-to-end regression test functions
+]

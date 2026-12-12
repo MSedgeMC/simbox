@@ -1,0 +1,822 @@
+"""Unit tests for simbox.core shared infrastructure modules."""
+
+from __future__ import annotations
+
+import hashlib
+import http.client
+import io
+import os
+import stat
+import sys
+import tarfile
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from simbox.core.archive import (
+    parse_sha256sums,
+    safe_extract_tar_gz,
+    verify_sha256,
+)
+from simbox.core.fs import (
+    atomic_write_json,
+    atomic_write_text,
+    ensure_free_disk_space,
+    read_bounded_regular_bytes,
+)
+from simbox.core.host import is_software_vulkan_gpu, parse_mount_fstype
+from simbox.core.net import (
+    ALLOWED_API_HOSTS,
+    ALLOWED_DOWNLOAD_HOSTS,
+    download_https_file,
+    fetch_github_releases,
+    read_bounded_stream,
+    validate_https_url,
+)
+from simbox.core.subproc import c_locale_env, run_argv
+from simbox.core.validate import (
+    has_control_chars,
+    validate_int_range,
+    validate_port,
+    validate_positive_timeout,
+    validate_safe_segment,
+    validate_ssh_user,
+    validate_vm_name,
+)
+from simbox.errors import (
+    ChecksumMismatchError,
+    DiskSpaceError,
+    EngineInstallError,
+    IphoneBridgeError,
+    SubprocessError,
+    UnsafeArchiveError,
+    VmError,
+)
+
+
+class TestCoreValidate:
+    def test_control_chars_and_ports(self) -> None:
+        assert has_control_chars("ok") is False
+        assert has_control_chars("bad\x00name") is True
+        assert has_control_chars("bad\nname") is True
+        assert has_control_chars("bad\x7fname") is True
+
+        assert validate_port(2222) == 2222
+        assert validate_port(1) == 1
+        assert validate_port(65535) == 65535
+        for bad_port in (0, 65536, True, "2222"):
+            with pytest.raises((ValueError, VmError)):
+                validate_port(bad_port)  # type: ignore[arg-type]
+
+    def test_vm_name_and_safe_segment(self) -> None:
+        assert validate_vm_name("macos27-arm64") == "macos27-arm64"
+        with pytest.raises(VmError, match="Invalid VM name"):
+            validate_vm_name("../escape")
+        with pytest.raises(VmError, match="Invalid VM name"):
+            validate_vm_name("-leading-dash")
+
+        assert validate_safe_segment("v0.12.6", label="tag") == "v0.12.6"
+        with pytest.raises(EngineInstallError, match="tag"):
+            validate_safe_segment("a/b", label="tag")
+        with pytest.raises(EngineInstallError, match="tag"):
+            validate_safe_segment("..", label="tag")
+
+    def test_int_range_timeout_and_ssh_user(self) -> None:
+        assert validate_int_range(4, label="cpus", minimum=1, maximum=64) == 4
+        with pytest.raises(IphoneBridgeError, match="cpus"):
+            validate_int_range(True, label="cpus", minimum=1, maximum=64)
+        with pytest.raises(IphoneBridgeError, match="cpus"):
+            validate_int_range(0, label="cpus", minimum=1, maximum=64)
+
+        assert validate_positive_timeout(12.5, label="timeout") == 12.5
+        for bad in (0, -1, float("nan"), float("inf"), True):
+            with pytest.raises(VmError, match="timeout"):
+                validate_positive_timeout(bad, label="timeout")  # type: ignore[arg-type]
+
+        assert validate_ssh_user("simbox") == "simbox"
+        with pytest.raises(VmError, match="SSH"):
+            validate_ssh_user("bad user")
+
+
+class TestCoreFs:
+    def test_atomic_write_text_and_json_and_bounded_read(self, tmp_path: Path) -> None:
+        txt = tmp_path / "sub" / "hello.txt"
+        atomic_write_text(txt, "world\n")
+        assert read_bounded_regular_bytes(txt, 1024) == b"world\n"
+
+        with pytest.raises(OSError, match="exceeds"):
+            read_bounded_regular_bytes(txt, 3)
+
+        js = tmp_path / "data.json"
+        atomic_write_json(js, {"ok": True, "count": 2})
+        assert b'"ok": true' in read_bounded_regular_bytes(js, 1024)
+
+        with pytest.raises(ValueError, match=r"NaN|JSON"):
+            atomic_write_json(js, {"bad": float("nan")})
+
+    def test_bounded_read_rejects_symlink_by_default(self, tmp_path: Path) -> None:
+        target = tmp_path / "real.txt"
+        target.write_text("secret", encoding="utf-8")
+        link = tmp_path / "link.txt"
+        link.symlink_to(target)
+
+        with pytest.raises(OSError, match=r"(?i)too many levels|symlink|loop"):
+            read_bounded_regular_bytes(link, 1024)
+        assert read_bounded_regular_bytes(link, 1024, follow_symlinks=True) == b"secret"
+
+    def test_ensure_disk_space_guard(self, tmp_path: Path) -> None:
+        ensure_free_disk_space(tmp_path, 1)
+        with pytest.raises(DiskSpaceError, match="Insufficient free disk space"):
+            ensure_free_disk_space(tmp_path, 10**18)
+
+
+class TestCoreNetAndArchive:
+    def test_validate_https_url_allowlist(self) -> None:
+        url = "https://api.github.com/repos/x86sim/x86sim/releases"
+        assert validate_https_url(url, allowed_hosts=ALLOWED_API_HOSTS) == url
+
+        with pytest.raises(EngineInstallError, match="HTTPS"):
+            validate_https_url(
+                "http://api.github.com/repos/x86sim/x86sim/releases",
+                allowed_hosts=ALLOWED_API_HOSTS,
+            )
+        with pytest.raises(EngineInstallError, match="untrusted host"):
+            validate_https_url(
+                "https://evil.example.com/payload.tar.gz",
+                allowed_hosts=ALLOWED_DOWNLOAD_HOSTS,
+            )
+
+    def test_validate_https_url_rejects_non_default_and_malformed_ports(self) -> None:
+        default_port_url = "https://api.github.com:443/repos/x86sim/x86sim/releases"
+        assert validate_https_url(default_port_url, allowed_hosts=ALLOWED_API_HOSTS) == (
+            default_port_url
+        )
+
+        for bad_url in (
+            "https://api.github.com:8443/repos/x86sim/x86sim/releases",
+            "https://api.github.com:80/repos/x86sim/x86sim/releases",
+            "https://api.github.com:bad/repos/x86sim/x86sim/releases",
+            "https://api.github.com:99999/repos/x86sim/x86sim/releases",
+        ):
+            with pytest.raises(EngineInstallError, match=r"[Pp]ort"):
+                validate_https_url(bad_url, allowed_hosts=ALLOWED_API_HOSTS)
+
+    def test_sha256_and_safe_extract(self, tmp_path: Path) -> None:
+        payload = tmp_path / "artifact.bin"
+        payload.write_bytes(b"simbox-core-payload")
+        digest = hashlib.sha256(b"simbox-core-payload").hexdigest()
+
+        parsed = parse_sha256sums(f"{digest}  artifact.bin\n")
+        assert parsed == {"artifact.bin": digest}
+        assert verify_sha256(payload, digest) == digest
+
+        with pytest.raises(ChecksumMismatchError, match="SHA-256 mismatch"):
+            verify_sha256(payload, "0" * 64)
+
+        tar_path = tmp_path / "good.tar.gz"
+        with tarfile.open(tar_path, "w:gz") as tf:
+            info = tarfile.TarInfo("bin/tool")
+            data = b"#!/bin/sh\necho ok\n"
+            info.size = len(data)
+            info.mode = 0o755
+            tf.addfile(info, io.BytesIO(data))
+
+        out_dir = tmp_path / "out"
+        safe_extract_tar_gz(tar_path, out_dir)
+        extracted = out_dir / "bin" / "tool"
+        assert extracted.is_file()
+        assert stat.S_IMODE(os.lstat(extracted).st_mode) == 0o755
+
+        bad_tar = tmp_path / "traversal.tar.gz"
+        with tarfile.open(bad_tar, "w:gz") as tf:
+            info = tarfile.TarInfo("../escape.txt")
+            data = b"nope"
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+
+        with pytest.raises(UnsafeArchiveError):
+            safe_extract_tar_gz(bad_tar, tmp_path / "bad_out")
+
+    def test_content_length_truncation_exact_and_cleanup(self, tmp_path: Path) -> None:
+        class _StreamResp:
+            def __init__(self, chunks: list[bytes], headers: Any = None) -> None:
+                self._chunks = list(chunks)
+                self.headers = headers
+                self.read_calls = 0
+
+            def read(self, _size: int = -1) -> bytes:
+                self.read_calls += 1
+                return self._chunks.pop(0) if self._chunks else b""
+
+            def __enter__(self) -> _StreamResp:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+        class _StaticOpener:
+            def __init__(self, resp: _StreamResp) -> None:
+                self._resp = resp
+
+            def open(self, *_args: object, **_kwargs: object) -> _StreamResp:
+                return self._resp
+
+        url = "https://github.com/x86sim/x86sim/releases/download/v0.12.6/archive.tar.gz"
+        dest = tmp_path / "archive.tar.gz"
+
+        # 1. Truncated binary file download is rejected and partial file is unlinked.
+        with pytest.raises(EngineInstallError, match="received 5 of 64 bytes"):
+            download_https_file(
+                url,
+                dest,
+                max_bytes=1024,
+                opener_factory=lambda _hosts: _StaticOpener(
+                    _StreamResp([b"short"], headers={"Content-Length": "64"})
+                ),
+            )
+        assert not dest.exists()
+
+        # 2. Truncated JSON releases response is rejected.
+        with pytest.raises(EngineInstallError, match="truncated"):
+            fetch_github_releases(
+                "https://api.github.com/repos/x86sim/x86sim/releases",
+                opener_factory=lambda _hosts: _StaticOpener(
+                    _StreamResp([b'[{"tag_name": "v1.0.0"}]'], headers={"Content-Length": "4096"})
+                ),
+            )
+
+        # 3. Exact matching Content-Length (dict, lowercase key, HTTPMessage, 0-byte) succeeds.
+        download_https_file(
+            url,
+            dest,
+            max_bytes=1024,
+            opener_factory=lambda _hosts: _StaticOpener(
+                _StreamResp([b"full", b"-body"], headers={"content-length": " 9\t"})
+            ),
+        )
+        assert dest.read_bytes() == b"full-body"
+
+        msg_exact = http.client.HTTPMessage()
+        msg_exact.add_header("Content-Length", "0")
+        assert (
+            read_bounded_stream(
+                _StreamResp([], headers=msg_exact),
+                max_bytes=1024,
+                deadline=time.monotonic() + 10.0,
+                url=url,
+            )
+            == b""
+        )
+
+        # 4. Oversized declared Content-Length fails fast BEFORE calling resp.read()
+        # and does not create or clobber dest_path.
+        oversized_resp = _StreamResp([b"should-not-read"], headers={"Content-Length": "2048"})
+        dest_oversized = tmp_path / "oversized.bin"
+        with pytest.raises(EngineInstallError, match="exceeding size limit of 1024 bytes"):
+            download_https_file(
+                url,
+                dest_oversized,
+                max_bytes=1024,
+                opener_factory=lambda _hosts: _StaticOpener(oversized_resp),
+            )
+        assert oversized_resp.read_calls == 0
+        assert not dest_oversized.exists()
+
+        existing_dest = tmp_path / "existing.bin"
+        existing_dest.write_bytes(b"preserve-me")
+        oversized_resp_existing = _StreamResp(
+            [b"should-not-read"], headers={"Content-Length": "2048"}
+        )
+        with pytest.raises(EngineInstallError, match="exceeding size limit of 1024 bytes"):
+            download_https_file(
+                url,
+                existing_dest,
+                max_bytes=1024,
+                opener_factory=lambda _hosts: _StaticOpener(oversized_resp_existing),
+            )
+        assert oversized_resp_existing.read_calls == 0
+        assert existing_dest.read_bytes() == b"preserve-me"
+
+        # 5. Body larger than declared Content-Length fails fast inside the read loop
+        # before draining subsequent chunks, and unlinks the partial file.
+        over_resp = _StreamResp(
+            [b"0123456789", b"should-not-read"], headers={"Content-Length": "5"}
+        )
+        dest_over = tmp_path / "over.bin"
+        with pytest.raises(EngineInstallError, match="exceeded declared Content-Length"):
+            download_https_file(
+                url,
+                dest_over,
+                max_bytes=1024,
+                opener_factory=lambda _hosts: _StaticOpener(over_resp),
+            )
+        assert over_resp.read_calls == 1
+        assert not dest_over.exists()
+
+    @pytest.mark.parametrize(
+        ("bad_header", "expected_match"),
+        [
+            ("", "Invalid Content-Length"),
+            ("   ", "Invalid Content-Length"),
+            ("abc", "Invalid Content-Length"),
+            ("-5", "Invalid Content-Length"),
+            ("+5", "Invalid Content-Length"),
+            ("1_000", "Invalid Content-Length"),
+            (
+                "\u0661\u0662\u0663",  # Arabic-Indic Unicode digits ("١٢٣") must NOT parse as 123
+                "Invalid Content-Length",
+            ),
+            ("9\n", "Invalid Content-Length"),
+            ("9, ", "Invalid Content-Length"),
+            ("9, abc", "Invalid Content-Length"),
+            ("9, 18, bogus", "Invalid Content-Length"),
+            ("bogus, 9, 18", "Invalid Content-Length"),
+            (True, "Invalid Content-Length"),
+            (False, "Invalid Content-Length"),
+            (-5, "Invalid Content-Length"),
+            (12.5, "Invalid Content-Length"),
+            pytest.param("9" * 65, "oversized Content-Length", id="65-digit-str"),
+            pytest.param("9" * 5000, "oversized Content-Length", id="huge-digit-str"),
+            pytest.param(10**5000, "oversized Content-Length", id="huge-int"),
+        ],
+    )
+    def test_content_length_malformed_non_ascii_and_oversized_fail_closed(
+        self, tmp_path: Path, bad_header: object, expected_match: str
+    ) -> None:
+        url = "https://github.com/x86sim/x86sim/releases/download/v0.12.6/a.bin"
+
+        class _Resp:
+            def __init__(self, payload: bytes, headers: Any) -> None:
+                self._chunks = [payload]
+                self.headers = headers
+                self.read_calls = 0
+
+            def read(self, _size: int = -1) -> bytes:
+                self.read_calls += 1
+                return self._chunks.pop(0) if self._chunks else b""
+
+            def __enter__(self) -> _Resp:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+        class _Opener:
+            def __init__(self, resp: _Resp) -> None:
+                self._resp = resp
+
+            def open(self, *_args: object, **_kwargs: object) -> _Resp:
+                return self._resp
+
+        resp = _Resp(b"short", {"Content-Length": bad_header})
+        with pytest.raises(EngineInstallError, match=expected_match):
+            read_bounded_stream(
+                resp,
+                max_bytes=1024,
+                deadline=time.monotonic() + 10.0,
+                url=url,
+            )
+        assert resp.read_calls == 0
+
+        dest = tmp_path / "bad.bin"
+        dl_resp = _Resp(b"short", {"Content-Length": bad_header})
+        with pytest.raises(EngineInstallError, match=expected_match):
+            download_https_file(
+                url,
+                dest,
+                max_bytes=1024,
+                opener_factory=lambda _hosts: _Opener(dl_resp),
+            )
+        assert dl_resp.read_calls == 0
+        assert not dest.exists()
+
+    def test_content_length_missing_headers_transfer_encoding_and_repeated_vs_conflicting(
+        self, tmp_path: Path
+    ) -> None:
+        url = "https://github.com/x86sim/x86sim/releases/download/v0.12.6/a.bin"
+
+        class _NoHeadersResp:
+            def __init__(self, payload: bytes) -> None:
+                self._chunks = [payload]
+
+            def read(self, _size: int = -1) -> bytes:
+                return self._chunks.pop(0) if self._chunks else b""
+
+        class _HeadersResp:
+            def __init__(self, payload: bytes, headers: Any) -> None:
+                self._chunks = [payload]
+                self.headers = headers
+
+            def read(self, _size: int = -1) -> bytes:
+                return self._chunks.pop(0) if self._chunks else b""
+
+            def __enter__(self) -> _HeadersResp:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+        # Object without .headers attribute, headers=None, or Content-Length: None succeeds.
+        assert (
+            read_bounded_stream(
+                _NoHeadersResp(b"ok"),
+                max_bytes=1024,
+                deadline=time.monotonic() + 10.0,
+                url=url,
+            )
+            == b"ok"
+        )
+        assert (
+            read_bounded_stream(
+                _HeadersResp(b"ok", None),
+                max_bytes=1024,
+                deadline=time.monotonic() + 10.0,
+                url=url,
+            )
+            == b"ok"
+        )
+        assert (
+            read_bounded_stream(
+                _HeadersResp(b"ok", {"Content-Length": None}),
+                max_bytes=1024,
+                deadline=time.monotonic() + 10.0,
+                url=url,
+            )
+            == b"ok"
+        )
+
+        # Leading zeros beyond 64 chars still normalize to their valid value.
+        assert (
+            read_bounded_stream(
+                _HeadersResp(b"full-body", {"Content-Length": ("0" * 64) + "9"}),
+                max_bytes=1024,
+                deadline=time.monotonic() + 10.0,
+                url=url,
+            )
+            == b"full-body"
+        )
+
+        # Minimal header objects exposing only .get() enforce truncation on exact/lowercase keys.
+        class _GetOnlyHeaders:
+            def __init__(self, key: str) -> None:
+                self._key = key
+
+            def get(self, name: str) -> str | None:
+                return "64" if name == self._key else None
+
+        for key_name in ("Content-Length", "content-length"):
+            with pytest.raises(EngineInstallError, match="truncated"):
+                read_bounded_stream(
+                    _HeadersResp(b"short", _GetOnlyHeaders(key_name)),
+                    max_bytes=1024,
+                    deadline=time.monotonic() + 10.0,
+                    url=url,
+                )
+
+        # Transfer-Encoding: chunked overrides Content-Length when decoded by HTTPResponse,
+        # while unsupported/undecoded transfer codings fail closed before opening dest_path,
+        # and empty/comma-only Transfer-Encoding does NOT disable Content-Length.
+        class _RawHttpSocket:
+            def __init__(self, raw_wire: bytes) -> None:
+                self._raw_wire = raw_wire
+
+            def makefile(self, _mode: str, _buffering: int = -1) -> io.BytesIO:
+                return io.BytesIO(self._raw_wire)
+
+        def _make_http_response(raw_wire: bytes) -> http.client.HTTPResponse:
+            response = http.client.HTTPResponse(_RawHttpSocket(raw_wire))  # type: ignore[arg-type]
+            response.begin()
+            return response
+
+        chunked_resp = _make_http_response(
+            b"HTTP/1.1 200 OK\r\n"
+            b"Transfer-Encoding: chunked\r\n"
+            b"Content-Length: 9999\r\n"
+            b"\r\n"
+            b"5\r\nchunk\r\n0\r\n\r\n"
+        )
+        assert (
+            read_bounded_stream(
+                chunked_resp,
+                max_bytes=64,
+                deadline=time.monotonic() + 10.0,
+                url=url,
+            )
+            == b"chunk"
+        )
+
+        # CPython's HTTPResponse does NOT decode `gzip, chunked` (leaves chunked=False)
+        # or a second header after an empty Transfer-Encoding header, nor duplicate chunked.
+        for bad_wire in (
+            b"HTTP/1.1 200 OK\r\n"
+            b"Transfer-Encoding: gzip, chunked\r\n"
+            b"Content-Length: 0\r\n"
+            b"\r\n"
+            b"5\r\nhello\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\n"
+            b"Transfer-Encoding: \r\n"
+            b"Transfer-Encoding: chunked\r\n"
+            b"Content-Length: 0\r\n"
+            b"\r\n"
+            b"5\r\nhello\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\n"
+            b"Transfer-Encoding: chunked, chunked\r\n"
+            b"\r\n"
+            b"5\r\nhello\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\npayload",
+        ):
+            dest_te = tmp_path / "unsupported-te.bin"
+            dest_te.write_bytes(b"keep-existing")
+
+            class _HttpRespOpener:
+                def __init__(self, wire: bytes) -> None:
+                    self._wire = wire
+
+                def open(self, *_args: object, **_kwargs: object) -> http.client.HTTPResponse:
+                    return _make_http_response(self._wire)
+
+            with pytest.raises(EngineInstallError, match="Unsupported Transfer-Encoding"):
+                download_https_file(
+                    url,
+                    dest_te,
+                    max_bytes=1024,
+                    opener_factory=lambda _hosts, w=bad_wire: _HttpRespOpener(w),
+                )
+            assert dest_te.read_bytes() == b"keep-existing"
+
+        # Injected response declaring Transfer-Encoding: chunked without affirmative
+        # resp.chunked=True must fail closed (never skipping Content-Length blindly).
+        with pytest.raises(EngineInstallError, match="Unsupported Transfer-Encoding"):
+            read_bounded_stream(
+                _HeadersResp(b"5\r\nhello\r\n0\r\n\r\n", {"Transfer-Encoding": "chunked"}),
+                max_bytes=1024,
+                deadline=time.monotonic() + 10.0,
+                url=url,
+            )
+
+        # Real HTTPResponse with repeated Content-Length ("9, 9") leaves resp.length=None;
+        # read_bounded_stream must apply the normalized length before the first read so a
+        # keep-alive peer that does not signal EOF after byte 9 still completes cleanly.
+        class _KeepAliveStream(io.RawIOBase):
+            def __init__(self, wire: bytes) -> None:
+                self._buf = wire
+                self._pos = 0
+
+            def readable(self) -> bool:
+                return True
+
+            def readinto(self, b: Any) -> int:
+                if self._pos >= len(self._buf):
+                    raise TimeoutError("peer kept connection open without EOF")
+                n = min(len(b), len(self._buf) - self._pos)
+                b[:n] = self._buf[self._pos : self._pos + n]
+                self._pos += n
+                return n
+
+        class _KeepAliveSocket:
+            def __init__(self, wire: bytes) -> None:
+                self._wire = wire
+
+            def makefile(self, _mode: str, _buffering: int = -1) -> io.BufferedReader:
+                return io.BufferedReader(_KeepAliveStream(self._wire), buffer_size=1)
+
+        keepalive_resp = http.client.HTTPResponse(
+            _KeepAliveSocket(  # type: ignore[arg-type]
+                b"HTTP/1.1 200 OK\r\nContent-Length: 9, 9\r\n\r\nfull-body"
+            )
+        )
+        keepalive_resp.begin()
+        assert keepalive_resp.length is None
+        assert (
+            read_bounded_stream(
+                keepalive_resp,
+                max_bytes=1024,
+                deadline=time.monotonic() + 10.0,
+                url=url,
+            )
+            == b"full-body"
+        )
+
+        # Real HTTPResponse leading-zero padding: supported length (65 digits) succeeds;
+        # padding beyond CPython's 4300-digit int-str limit fails closed as EngineInstallError.
+        padded_ok_resp = _make_http_response(
+            b"HTTP/1.1 200 OK\r\nContent-Length: " + (b"0" * 64) + b"9\r\n\r\nfull-body"
+        )
+        assert (
+            read_bounded_stream(
+                padded_ok_resp,
+                max_bytes=1024,
+                deadline=time.monotonic() + 10.0,
+                url=url,
+            )
+            == b"full-body"
+        )
+
+        class _OverLimitPaddedOpener:
+            def open(self, *_args: object, **_kwargs: object) -> http.client.HTTPResponse:
+                return _make_http_response(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: " + (b"0" * 4305) + b"9\r\n\r\nfull-body"
+                )
+
+        dest_padded = tmp_path / "overlimit-padded.bin"
+        with pytest.raises(EngineInstallError, match="Invalid Content-Length"):
+            download_https_file(
+                url,
+                dest_padded,
+                max_bytes=1024,
+                opener_factory=lambda _hosts: _OverLimitPaddedOpener(),
+            )
+        assert not dest_padded.exists()
+
+        for empty_te in ("", "   ", ",", " , "):
+            msg_empty_te = http.client.HTTPMessage()
+            msg_empty_te.add_header("Transfer-Encoding", empty_te)
+            msg_empty_te.add_header("Content-Length", "64")
+            with pytest.raises(EngineInstallError, match="truncated"):
+                read_bounded_stream(
+                    _HeadersResp(b"short", msg_empty_te),
+                    max_bytes=1024,
+                    deadline=time.monotonic() + 10.0,
+                    url=url,
+                )
+
+        # Repeated identical Content-Length (HTTPMessage & comma-separated) succeeds and enforces.
+        msg_dup = http.client.HTTPMessage()
+        msg_dup.add_header("Content-Length", "9")
+        msg_dup.add_header("Content-Length", "09")
+        assert (
+            read_bounded_stream(
+                _HeadersResp(b"full-body", msg_dup),
+                max_bytes=1024,
+                deadline=time.monotonic() + 10.0,
+                url=url,
+            )
+            == b"full-body"
+        )
+        with pytest.raises(EngineInstallError, match="truncated"):
+            read_bounded_stream(
+                _HeadersResp(b"short", msg_dup),
+                max_bytes=1024,
+                deadline=time.monotonic() + 10.0,
+                url=url,
+            )
+
+        assert (
+            read_bounded_stream(
+                _HeadersResp(b"full-body", {"Content-Length": " 9 , 9 "}),
+                max_bytes=1024,
+                deadline=time.monotonic() + 10.0,
+                url=url,
+            )
+            == b"full-body"
+        )
+        with pytest.raises(EngineInstallError, match="truncated"):
+            read_bounded_stream(
+                _HeadersResp(b"short", {"Content-Length": "9, 9"}),
+                max_bytes=1024,
+                deadline=time.monotonic() + 10.0,
+                url=url,
+            )
+
+        # Mixed valid+malformed and conflicting+malformed HTTPMessage headers fail closed.
+        msg_mixed = http.client.HTTPMessage()
+        msg_mixed.add_header("Content-Length", "9")
+        msg_mixed.add_header("Content-Length", "bogus")
+
+        msg_conflict_malformed = http.client.HTTPMessage()
+        msg_conflict_malformed.add_header("Content-Length", "9")
+        msg_conflict_malformed.add_header("Content-Length", "18")
+        msg_conflict_malformed.add_header("Content-Length", "bogus")
+
+        msg_malformed_conflict = http.client.HTTPMessage()
+        msg_malformed_conflict.add_header("Content-Length", "bogus")
+        msg_malformed_conflict.add_header("Content-Length", "9")
+        msg_malformed_conflict.add_header("Content-Length", "18")
+
+        for bad_msg in (msg_mixed, msg_conflict_malformed, msg_malformed_conflict):
+            dest_bad = tmp_path / "bad_msg.bin"
+
+            class _BadMsgOpener:
+                def __init__(self, hdrs: Any) -> None:
+                    self._hdrs = hdrs
+
+                def open(self, *_args: object, **_kwargs: object) -> _HeadersResp:
+                    return _HeadersResp(b"full-body", self._hdrs)
+
+            with pytest.raises(EngineInstallError, match="Invalid Content-Length"):
+                download_https_file(
+                    url,
+                    dest_bad,
+                    max_bytes=1024,
+                    opener_factory=lambda _hosts, h=bad_msg: _BadMsgOpener(h),
+                )
+            assert not dest_bad.exists()
+
+        # Conflicting Content-Length headers (HTTPMessage, comma-separated, mixed-case dict)
+        # raise EngineInstallError and download_https_file leaves destination untouched.
+        msg_conflict = http.client.HTTPMessage()
+        msg_conflict.add_header("Content-Length", "9")
+        msg_conflict.add_header("Content-Length", "18")
+
+        for conflict_headers in (
+            msg_conflict,
+            {"Content-Length": "9, 18"},
+            {"Content-Length": "9", "content-length": "18"},
+        ):
+            dest_conflict = tmp_path / "conflict.bin"
+
+            class _ConflictOpener:
+                def __init__(self, hdrs: Any) -> None:
+                    self._hdrs = hdrs
+
+                def open(self, *_args: object, **_kwargs: object) -> _HeadersResp:
+                    return _HeadersResp(b"full-body", self._hdrs)
+
+            with pytest.raises(EngineInstallError, match="Conflicting Content-Length"):
+                download_https_file(
+                    url,
+                    dest_conflict,
+                    max_bytes=1024,
+                    opener_factory=lambda _hosts, h=conflict_headers: _ConflictOpener(h),
+                )
+            assert not dest_conflict.exists()
+
+
+class TestCoreSubprocAndHost:
+    def test_c_locale_env_and_run_argv(self) -> None:
+        env = c_locale_env()
+        assert env["LC_ALL"] == "C"
+
+        proc = run_argv([sys.executable, "-c", "print('hello')"], timeout=10)
+        assert proc.returncode == 0
+        assert proc.stdout.strip() == "hello"
+
+        with pytest.raises(SubprocessError, match="timed out"):
+            run_argv([sys.executable, "-c", "import time; time.sleep(5)"], timeout=0.2)
+
+    def test_vulkan_gpu_and_mount_fstype_helpers(self) -> None:
+        assert (
+            is_software_vulkan_gpu({"device_name": "llvmpipe (LLVM 19.1.0)", "device_type": "CPU"})
+            is True
+        )
+        assert (
+            is_software_vulkan_gpu(
+                {"device_name": "NVIDIA GeForce RTX 4080", "device_type": "DISCRETE_GPU"}
+            )
+            is False
+        )
+
+        mounts = (
+            "/dev/nvme0n1p2 / ext4 rw,relatime 0 0\n"
+            "/dev/nvme0n1p3 /home btrfs rw,compress=zstd:3 0 0\n"
+        )
+        assert parse_mount_fstype(mounts, Path("/home/user/vms")) == "btrfs"
+        assert parse_mount_fstype(mounts, Path("/var/lib")) == "ext4"
+
+    def test_review_fixes_long_names_empty_argv_timeout_and_download_cleanup(
+        self, tmp_path: Path
+    ) -> None:
+        from simbox.core.fs import atomic_update_symlink
+
+        # 240-char filename must not hit ENAMETOOLONG when staging temp file/symlink.
+        long_file = tmp_path / ("a" * 240)
+        atomic_write_text(long_file, "ok")
+        assert long_file.read_text(encoding="utf-8") == "ok"
+
+        long_link = tmp_path / ("b" * 240)
+        atomic_update_symlink(long_link, long_file)
+        assert long_link.is_symlink() and long_link.readlink() == long_file
+
+        # Empty argv raises cleanly instead of IndexError.
+        with pytest.raises(SubprocessError, match="must not be empty"):
+            run_argv([])
+
+        # Timeout preserves stdout emitted before timeout.
+        with pytest.raises(SubprocessError) as excinfo:
+            run_argv(
+                [
+                    sys.executable,
+                    "-c",
+                    "import sys, time; print('partial', flush=True); time.sleep(5)",
+                ],
+                timeout=0.3,
+            )
+        assert "partial" in excinfo.value.stdout
+
+        # Failed opener.open() must NOT delete an existing dest_path.
+        existing = tmp_path / "existing.bin"
+        existing.write_bytes(b"keep-me")
+
+        class _BoomOpener:
+            def open(self, *_args: object, **_kwargs: object) -> object:
+                raise OSError("network unreachable")
+
+        with pytest.raises(EngineInstallError, match="Failed to download"):
+            download_https_file(
+                "https://github.com/x86sim/x86sim/releases/download/v0.12.6/a.AppImage",
+                existing,
+                opener_factory=lambda _hosts: _BoomOpener(),
+            )
+        assert existing.read_bytes() == b"keep-me"

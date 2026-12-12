@@ -1,0 +1,592 @@
+"""Warm simulator pools, zero-CPU freeze/thaw lifecycle, and saved snapshots."""
+
+from __future__ import annotations
+
+import contextlib
+import logging
+import os
+import signal
+import time
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from simbox.errors import HostCheckError, IphoneBridgeError, SimboxError
+from simbox.native import (
+    validate_device_name,
+    validate_model_name,
+    validate_non_neg_int,
+    validate_timeout,
+)
+from simbox.paths import atomic_write_json
+from simbox.turbo.automation import TurboAutomationMixin
+from simbox.turbo.freeze import (
+    MAX_FREEZE_STATE_BYTES,
+    MAX_LINUX_PID,
+    VALID_KSM_MODES,
+    VALID_POOL_PRESETS,
+    VALID_PRIORITIES,
+    VALID_RESET_MODES,
+    CgroupFreezeUncertainError,
+    CgroupGoneError,
+    FrozenDeviceRecord,
+    dir_advisory_lock,
+    discover_device_pids,
+    find_dedicated_cgroup_freeze_file,
+    open_dedicated_cgroup_freeze_fd,
+    open_dedicated_cgroup_handles,
+    open_verified_pidfd,
+    read_bounded_json_file,
+    validate_non_flag_text,
+    validate_safe_name,
+    wait_cgroup_frozen,
+    write_cgroup_freeze_value,
+)
+
+logger = logging.getLogger("simbox.turbo")
+
+_MAX_FREEZE_STATE_BYTES = MAX_FREEZE_STATE_BYTES
+_MAX_LINUX_PID = MAX_LINUX_PID
+_find_dedicated_cgroup_freeze_file = find_dedicated_cgroup_freeze_file
+_validate_non_flag_text = validate_non_flag_text
+_VALID_KSM_MODES = VALID_KSM_MODES
+_VALID_POOL_PRESETS = VALID_POOL_PRESETS
+_VALID_PRIORITIES = VALID_PRIORITIES
+_VALID_RESET_MODES = VALID_RESET_MODES
+_CgroupFreezeUncertainError = CgroupFreezeUncertainError
+_CgroupGoneError = CgroupGoneError
+_dir_advisory_lock = dir_advisory_lock
+_discover_device_pids = discover_device_pids
+_open_dedicated_cgroup_freeze_fd = open_dedicated_cgroup_freeze_fd
+_open_dedicated_cgroup_handles = open_dedicated_cgroup_handles
+_open_verified_pidfd = open_verified_pidfd
+_read_bounded_json_file = read_bounded_json_file
+_validate_device_name = validate_device_name
+_validate_model_name = validate_model_name
+_validate_non_neg_int = validate_non_neg_int
+_validate_safe_name = validate_safe_name
+_validate_timeout = validate_timeout
+_wait_cgroup_frozen = wait_cgroup_frozen
+_write_cgroup_freeze_value = write_cgroup_freeze_value
+
+
+class TurboPoolMixin(TurboAutomationMixin):
+    """Warm simulator pool, zero-CPU freeze/thaw, and saved snapshot methods."""
+
+    def pool_status(self, *, pool: str = "pool", timeout: float = 30.0) -> dict[str, Any]:
+        clean_pool = _validate_safe_name(pool, "pool name")
+        return self._run_json(
+            ["pool", "status", "--pool", clean_pool, "--json"],
+            label="pool status",
+            timeout=timeout,
+        )
+
+    def pool_up(
+        self,
+        count: int,
+        *,
+        pool: str = "pool",
+        model: str | None = None,
+        preset: str | None = None,
+        from_saved: str | None = None,
+        watch: bool = False,
+        watch_model: str | None = None,
+        reserve_mb: int | None = None,
+        force: bool = False,
+        timeout: float = 600.0,
+    ) -> dict[str, Any]:
+        clean_pool = _validate_safe_name(pool, "pool name")
+        clean_count = _validate_non_neg_int(count, label="count", max_value=32)
+        if clean_count < 1:
+            raise IphoneBridgeError("Pool count must be >= 1")
+        args = ["pool", "up", str(clean_count), "--pool", clean_pool]
+        if model is not None:
+            args.extend(["--model", _validate_model_name(model)])
+        if preset is not None:
+            if preset not in _VALID_POOL_PRESETS:
+                valid = ", ".join(sorted(_VALID_POOL_PRESETS))
+                raise HostCheckError(f"Invalid pool preset {preset!r}; expected one of: {valid}")
+            args.extend(["--preset", preset])
+        if from_saved is not None:
+            args.extend(["--from", _validate_safe_name(from_saved, "saved state name")])
+        if watch_model is not None:
+            args.extend(["--watch-model", _validate_model_name(watch_model)])
+        elif watch:
+            args.append("--watch")
+        if reserve_mb is not None:
+            clean_res = _validate_non_neg_int(reserve_mb, label="reserve_mb", max_value=1_048_576)
+            args.extend(["--reserve-mb", str(clean_res)])
+        if force:
+            args.append("--force")
+        args.append("--json")
+        return self._run_json(args, label="pool up", timeout=timeout)
+
+    def pool_take(
+        self,
+        *,
+        pool: str = "pool",
+        ttl: int = 1800,
+        reset: str = "apps",
+        wait: int = 0,
+        paired_watch: bool = False,
+        priority: str = "normal",
+        holder: str | None = None,
+        timeout: float = 120.0,
+    ) -> dict[str, Any]:
+        clean_pool = _validate_safe_name(pool, "pool name")
+        clean_ttl = _validate_non_neg_int(ttl, label="ttl", max_value=86_400)
+        if clean_ttl < 10:
+            raise HostCheckError("Pool lease --ttl must be >= 10 seconds")
+        if reset not in _VALID_RESET_MODES:
+            valid = ", ".join(sorted(_VALID_RESET_MODES))
+            raise HostCheckError(f"Invalid pool reset mode {reset!r}; expected one of: {valid}")
+        if priority not in _VALID_PRIORITIES:
+            valid = ", ".join(sorted(_VALID_PRIORITIES))
+            raise HostCheckError(f"Invalid pool priority {priority!r}; expected one of: {valid}")
+        clean_wait = _validate_non_neg_int(wait, label="wait", max_value=3600)
+        clean_timeout = _validate_timeout(timeout)
+
+        args = [
+            "pool",
+            "take",
+            "--pool",
+            clean_pool,
+            "--ttl",
+            str(clean_ttl),
+            "--reset",
+            reset,
+            "--priority",
+            priority,
+        ]
+        if clean_wait > 0:
+            args.extend(["--wait", str(clean_wait)])
+        if paired_watch:
+            args.append("--paired-watch")
+        if holder is not None:
+            args.extend(["--holder", _validate_non_flag_text(holder, "holder")])
+        args.append("--json")
+        return self._run_json(
+            args, label="pool take", timeout=max(clean_timeout, float(clean_wait) + 30.0)
+        )
+
+    def pool_release(
+        self,
+        device: str,
+        *,
+        pool: str = "pool",
+        reset: str | None = None,
+        timeout: float = 60.0,
+    ) -> dict[str, Any]:
+        clean_dev = _validate_device_name(device)
+        clean_pool = _validate_safe_name(pool, "pool name")
+        args = ["pool", "release", clean_dev, "--pool", clean_pool]
+        if reset is not None:
+            if reset not in _VALID_RESET_MODES:
+                valid = ", ".join(sorted(_VALID_RESET_MODES))
+                raise HostCheckError(f"Invalid pool reset mode {reset!r}; expected one of: {valid}")
+            args.extend(["--reset", reset])
+        args.append("--json")
+        return self._run_json(args, label="pool release", timeout=timeout)
+
+    def pool_renew(
+        self,
+        device: str,
+        *,
+        pool: str = "pool",
+        ttl: int = 1800,
+        timeout: float = 30.0,
+    ) -> dict[str, Any]:
+        clean_dev = _validate_device_name(device)
+        clean_pool = _validate_safe_name(pool, "pool name")
+        clean_ttl = _validate_non_neg_int(ttl, label="ttl", max_value=86_400)
+        if clean_ttl < 10:
+            raise HostCheckError("Pool lease --ttl must be >= 10 seconds")
+        return self._run_json(
+            ["pool", "renew", clean_dev, "--pool", clean_pool, "--ttl", str(clean_ttl), "--json"],
+            label="pool renew",
+            timeout=timeout,
+        )
+
+    def pool_down(
+        self,
+        *,
+        pool: str = "pool",
+        delete: bool = False,
+        force: bool = False,
+        timeout: float = 120.0,
+    ) -> dict[str, Any]:
+        clean_pool = _validate_safe_name(pool, "pool name")
+        args = ["pool", "down", "--pool", clean_pool]
+        if delete:
+            args.append("--delete")
+        if force:
+            args.append("--force")
+        args.append("--json")
+        return self._run_json(args, label="pool down", timeout=timeout)
+
+    def pool_ksm(self, mode: str | None = None, *, timeout: float = 30.0) -> dict[str, Any]:
+        args = ["pool", "ksm"]
+        if mode is not None:
+            if mode not in _VALID_KSM_MODES:
+                valid = ", ".join(sorted(_VALID_KSM_MODES))
+                raise HostCheckError(f"Invalid KSM mode {mode!r}; expected one of: {valid}")
+            args.append(mode)
+        args.append("--json")
+        return self._run_json(args, label="pool ksm", timeout=timeout)
+
+    # --- Tier 1: Paused Cgroup / SIGSTOP Freeze & Instant (<300ms) Thaw ---
+
+    def freeze_device(
+        self,
+        device: str,
+        *,
+        proc_root: Path | None = None,
+        cgroup_root: Path | None = None,
+        exclusive_cgroup: bool | None = None,
+        timeout: float = 30.0,
+    ) -> FrozenDeviceRecord:
+        """Freeze a running Linux-native device at 0% CPU for instant <300ms wake."""
+        clean_dev = _validate_device_name(device)
+        clean_timeout = _validate_timeout(timeout)
+        state_file = self._paths.native_freeze_dir / f"{clean_dev}.json"
+        allow_cgroup_freeze = (
+            exclusive_cgroup
+            if exclusive_cgroup is not None
+            else os.environ.get("SIMBOX_CGROUP_FREEZE_EXCLUSIVE", "").strip() == "1"
+        )
+
+        with _dir_advisory_lock(self._paths.native_freeze_dir, ".freeze.lock"):
+            existing_doc = _read_bounded_json_file(state_file, max_bytes=_MAX_FREEZE_STATE_BYTES)
+            if FrozenDeviceRecord.from_dict(existing_doc) is not None:
+                raise IphoneBridgeError(
+                    f"Native device {clean_dev!r} is already recorded as frozen",
+                    hint=f"Wake it first with 'simbox turbo thaw {clean_dev}'.",
+                )
+
+            ps_pids: list[int] = []
+            try:
+                ps_doc = self.ps(clean_dev, timeout=clean_timeout)
+                raw_procs = ps_doc.get("processes") or ps_doc.get("procs") or []
+                if isinstance(raw_procs, list):
+                    for entry in raw_procs:
+                        if not isinstance(entry, dict):
+                            continue
+                        for key in ("linux_pid", "host_pid"):
+                            val = entry.get(key)
+                            if (
+                                isinstance(val, int)
+                                and not isinstance(val, bool)
+                                and 1 < val <= _MAX_LINUX_PID
+                            ):
+                                ps_pids.append(val)
+            except SimboxError:
+                pass
+
+            pids = _discover_device_pids(clean_dev, ps_pids=ps_pids, proc_root=proc_root)
+            if not pids:
+                raise IphoneBridgeError(
+                    f"No running Linux processes found for native device {clean_dev!r}",
+                    hint=f"Boot it first with 'simbox native boot {clean_dev}'.",
+                )
+
+            # Only use cgroup.freeze when the cgroup manager explicitly guarantees
+            # exclusive device ownership across the write; otherwise use race-free pidfd handles.
+            cg_file = (
+                _find_dedicated_cgroup_freeze_file(
+                    pids, clean_dev, proc_root=proc_root, cgroup_root=cgroup_root
+                )
+                if allow_cgroup_freeze
+                else None
+            )
+            now_iso = datetime.now(UTC).isoformat()
+            allowed_pid_set = frozenset(p for p, _ in pids)
+
+            if cg_file is not None:
+                try:
+                    cg_dev, cg_ino = _write_cgroup_freeze_value(
+                        cg_file,
+                        "1",
+                        device_name=clean_dev,
+                        cgroup_root=cgroup_root,
+                        allowed_pids=allowed_pid_set,
+                        wait_frozen_timeout=min(clean_timeout, 5.0),
+                    )
+                except _CgroupFreezeUncertainError as exc:
+                    # Persist an actionable record so the operator can still thaw the cgroup.
+                    uncertain_record = FrozenDeviceRecord(
+                        device=clean_dev,
+                        method="cgroup_v2",
+                        frozen_at=now_iso,
+                        cgroup_freeze_file=str(cg_file),
+                        pids=tuple(pids),
+                        cgroup_dev=exc.cgroup_dev,
+                        cgroup_ino=exc.cgroup_ino,
+                    )
+                    try:
+                        atomic_write_json(state_file, uncertain_record.to_dict())
+                    except OSError as save_exc:
+                        raise IphoneBridgeError(
+                            f"Cgroup freeze for {clean_dev!r} could not be confirmed or reverted "
+                            f"and saving recovery state {state_file} failed ({save_exc}); "
+                            f"unfreeze manually with: echo 0 > {cg_file}"
+                        ) from exc
+                    if exc.cause is not None and not isinstance(exc.cause, Exception):
+                        raise exc.cause from exc
+                    raise IphoneBridgeError(exc.message) from exc
+                record = FrozenDeviceRecord(
+                    device=clean_dev,
+                    method="cgroup_v2",
+                    frozen_at=now_iso,
+                    cgroup_freeze_file=str(cg_file),
+                    pids=tuple(pids),
+                    cgroup_dev=cg_dev,
+                    cgroup_ino=cg_ino,
+                )
+            else:
+                my_uid = os.geteuid()
+                stopped_handles: list[tuple[int, int, int]] = []
+                try:
+                    try:
+                        for pid, starttime in pids:
+                            pidfd = _open_verified_pidfd(
+                                pid, my_uid, starttime, proc_root=proc_root
+                            )
+                            if pidfd is None:
+                                continue
+                            try:
+                                signal.pidfd_send_signal(pidfd, signal.SIGSTOP)
+                            except ProcessLookupError:
+                                with contextlib.suppress(OSError):
+                                    os.close(pidfd)
+                                continue
+                            except BaseException:
+                                with contextlib.suppress(OSError):
+                                    os.close(pidfd)
+                                raise
+                            stopped_handles.append((pid, starttime, pidfd))
+                    except BaseException as exc:
+                        for _spid, _stime, spidfd in stopped_handles:
+                            with contextlib.suppress(OSError):
+                                signal.pidfd_send_signal(spidfd, signal.SIGCONT)
+                        if isinstance(exc, OSError):
+                            raise IphoneBridgeError(
+                                f"Failed to freeze native device {clean_dev!r}: {exc}"
+                            ) from exc
+                        raise
+                    stopped = [(p, st) for p, st, _fd in stopped_handles]
+                finally:
+                    for _spid, _stime, spidfd in stopped_handles:
+                        with contextlib.suppress(OSError):
+                            os.close(spidfd)
+                if not stopped:
+                    raise IphoneBridgeError(
+                        f"All processes for native device {clean_dev!r} exited before freeze"
+                    )
+                record = FrozenDeviceRecord(
+                    device=clean_dev,
+                    method="sigstop",
+                    frozen_at=now_iso,
+                    cgroup_freeze_file=None,
+                    pids=tuple(stopped),
+                )
+            try:
+                atomic_write_json(state_file, record.to_dict())
+            except BaseException as exc:
+                self._thaw_record_best_effort(record, proc_root=proc_root, cgroup_root=cgroup_root)
+                if isinstance(exc, OSError):
+                    raise IphoneBridgeError(
+                        f"Failed to save freeze metadata for {clean_dev!r}: {exc}"
+                    ) from exc
+                raise
+        return record
+
+    def _thaw_record_best_effort(
+        self,
+        record: FrozenDeviceRecord,
+        *,
+        proc_root: Path | None = None,
+        cgroup_root: Path | None = None,
+    ) -> int:
+        resumed = 0
+        if record.method == "cgroup_v2" and record.cgroup_freeze_file:
+            expected_id = (
+                (record.cgroup_dev, record.cgroup_ino)
+                if record.cgroup_dev is not None and record.cgroup_ino is not None
+                else None
+            )
+            with contextlib.suppress(IphoneBridgeError, OSError):
+                _write_cgroup_freeze_value(
+                    Path(record.cgroup_freeze_file),
+                    "0",
+                    device_name=record.device,
+                    cgroup_root=cgroup_root,
+                    expected_identity=expected_id,
+                )
+            return 0
+        my_uid = os.geteuid()
+        for pid, starttime in record.pids:
+            pidfd: int | None = None
+            try:
+                pidfd = _open_verified_pidfd(pid, my_uid, starttime, proc_root=proc_root)
+                if pidfd is None:
+                    continue
+                with contextlib.suppress(OSError):
+                    signal.pidfd_send_signal(pidfd, signal.SIGCONT)
+                    resumed += 1
+            except OSError:
+                continue
+            finally:
+                if pidfd is not None and pidfd >= 0:
+                    with contextlib.suppress(OSError):
+                        os.close(pidfd)
+        return resumed
+
+    def thaw_device(
+        self,
+        device: str,
+        *,
+        proc_root: Path | None = None,
+        cgroup_root: Path | None = None,
+    ) -> dict[str, Any]:
+        """Instantaneously wake a frozen native device (<300ms)."""
+        clean_dev = _validate_device_name(device)
+        t0 = time.monotonic()
+        state_file = self._paths.native_freeze_dir / f"{clean_dev}.json"
+        cgroup_unfrozen: bool | None = None
+        stale_record_retired = False
+        resumed: int | None = None
+        with _dir_advisory_lock(self._paths.native_freeze_dir, ".freeze.lock"):
+            doc = _read_bounded_json_file(state_file, max_bytes=_MAX_FREEZE_STATE_BYTES)
+            record = FrozenDeviceRecord.from_dict(doc)
+            if record is None or record.device != clean_dev:
+                raise IphoneBridgeError(
+                    f"Native device {clean_dev!r} is not recorded as frozen",
+                    hint="Run 'simbox turbo frozen' to list currently frozen devices.",
+                )
+            if record.method == "cgroup_v2":
+                if not record.cgroup_freeze_file:
+                    raise IphoneBridgeError(
+                        f"Corrupted cgroup freeze state for {clean_dev!r}: missing cgroup path"
+                    )
+                expected_id = (
+                    (record.cgroup_dev, record.cgroup_ino)
+                    if record.cgroup_dev is not None and record.cgroup_ino is not None
+                    else None
+                )
+                try:
+                    _write_cgroup_freeze_value(
+                        Path(record.cgroup_freeze_file),
+                        "0",
+                        device_name=clean_dev,
+                        cgroup_root=cgroup_root,
+                        expected_identity=expected_id,
+                    )
+                    cgroup_unfrozen = True
+                except _CgroupGoneError:
+                    # Confirmed gone (host rebooted or empty frozen cgroup removed): retire record.
+                    cgroup_unfrozen = False
+                    stale_record_retired = True
+            else:
+                resumed_count = 0
+                my_uid = os.geteuid()
+                for pid, starttime in record.pids:
+                    pidfd: int | None = None
+                    try:
+                        pidfd = _open_verified_pidfd(pid, my_uid, starttime, proc_root=proc_root)
+                        if pidfd is None:
+                            continue
+                        try:
+                            signal.pidfd_send_signal(pidfd, signal.SIGCONT)
+                            resumed_count += 1
+                        except ProcessLookupError:
+                            continue
+                        except OSError as exc:
+                            raise IphoneBridgeError(
+                                f"Failed to resume PID {pid} for {clean_dev!r}: {exc}"
+                            ) from exc
+                    except OSError as exc:
+                        raise IphoneBridgeError(
+                            f"Failed to open handle for PID {pid} ({clean_dev!r}): {exc}"
+                        ) from exc
+                    finally:
+                        if pidfd is not None and pidfd >= 0:
+                            with contextlib.suppress(OSError):
+                                os.close(pidfd)
+                resumed = resumed_count
+            try:
+                state_file.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning("Failed to remove freeze state file %s: %s", state_file, exc)
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        result: dict[str, Any] = {
+            "device": clean_dev,
+            "method": record.method,
+            "recorded_pids": len(record.pids),
+            "resumed_processes": resumed,
+            "wake_ms": round(elapsed_ms, 2),
+        }
+        if record.method == "cgroup_v2":
+            result["cgroup_unfrozen"] = bool(cgroup_unfrozen)
+            result["stale_record_retired"] = stale_record_retired
+        return result
+
+    def list_frozen_devices(self) -> list[FrozenDeviceRecord]:
+        """List all currently recorded frozen native simulator devices."""
+        freeze_dir = self._paths.native_freeze_dir
+        if not freeze_dir.is_dir():
+            return []
+        records: list[FrozenDeviceRecord] = []
+        with _dir_advisory_lock(freeze_dir, ".freeze.lock"):
+            try:
+                candidates = sorted(freeze_dir.glob("*.json"))
+            except OSError:
+                return []
+            for path in candidates:
+                doc = _read_bounded_json_file(path, max_bytes=_MAX_FREEZE_STATE_BYTES)
+                rec = FrozenDeviceRecord.from_dict(doc)
+                if rec is not None:
+                    records.append(rec)
+        return records
+
+    # --- Tier 1: Saved Reflink Device States ---
+
+    def saved_list(self, *, sizes: bool = False, timeout: float = 30.0) -> dict[str, Any]:
+        args = ["saved", "list"]
+        if sizes:
+            args.append("--sizes")
+        args.append("--json")
+        return self._run_json(args, label="saved list", timeout=timeout)
+
+    def saved_save(
+        self,
+        device: str,
+        state_name: str,
+        *,
+        replace: bool = False,
+        timeout: float = 300.0,
+    ) -> str:
+        clean_dev = _validate_device_name(device)
+        clean_state = _validate_safe_name(state_name, "saved state name")
+        args = ["saved", "save", clean_dev, clean_state]
+        if replace:
+            args.append("--replace")
+        return self._run(args, timeout=timeout).strip()
+
+    def saved_restore(
+        self,
+        state_name: str,
+        new_device: str,
+        *,
+        replace: bool = False,
+        timeout: float = 300.0,
+    ) -> str:
+        clean_state = _validate_safe_name(state_name, "saved state name")
+        clean_dev = _validate_device_name(new_device)
+        args = ["saved", "restore", clean_state, clean_dev]
+        if replace:
+            args.append("--replace")
+        return self._run(args, timeout=timeout).strip()
+
+    def saved_delete(self, state_name: str, *, timeout: float = 60.0) -> str:
+        clean_state = _validate_safe_name(state_name, "saved state name")
+        return self._run(["saved", "delete", clean_state], timeout=timeout).strip()
