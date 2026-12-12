@@ -1595,6 +1595,62 @@ def _register_iphone_parsers(
     _add_ssh_options(iphone_display)
     iphone_display.add_argument("--json", action="store_true", help="Output JSON.")
 
+    iphone_status_bar = iphone_sub.add_parser(
+        "status-bar",
+        help=(
+            "Override simulator status-bar carrier/network indicators "
+            "(cosmetic; does not attach a SIM/eSIM)."
+        ),
+    )
+    iphone_status_bar.add_argument("name", help="VM name.")
+    iphone_status_bar.add_argument("device", help="Simulator UDID, 'booted', or device name.")
+    iphone_status_bar.add_argument(
+        "--operator-name",
+        default=None,
+        help="Carrier name shown in the status bar (e.g. 'Simbox Mobile').",
+    )
+    iphone_status_bar.add_argument(
+        "--cellular-mode",
+        default=None,
+        help="Cellular mode (e.g. active, searching, failed, notSupported).",
+    )
+    iphone_status_bar.add_argument(
+        "--cellular-bars", type=int, default=None, help="Cellular signal bars (0-4)."
+    )
+    iphone_status_bar.add_argument(
+        "--data-network", default=None, help="Data network type (e.g. wifi, 4g, lte, 5g)."
+    )
+    iphone_status_bar.add_argument(
+        "--wifi-mode", default=None, help="Wi-Fi mode (e.g. active, searching, failed)."
+    )
+    iphone_status_bar.add_argument(
+        "--wifi-bars", type=int, default=None, help="Wi-Fi signal bars (0-4)."
+    )
+    iphone_status_bar.add_argument(
+        "--time", default=None, help="Status-bar clock text (e.g. 9:41)."
+    )
+    iphone_status_bar.add_argument(
+        "--battery-state",
+        default=None,
+        help="Battery state (e.g. charging, charged, discharging).",
+    )
+    iphone_status_bar.add_argument(
+        "--battery-level", type=int, default=None, help="Battery level percentage (0-100)."
+    )
+    iphone_status_bar.add_argument(
+        "--clear",
+        action="store_true",
+        help="Clear all status-bar overrides instead of setting new ones.",
+    )
+    iphone_status_bar.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="Guest simctl status_bar timeout in seconds (default: 60).",
+    )
+    _add_ssh_options(iphone_status_bar)
+    iphone_status_bar.add_argument("--json", action="store_true", help="Output JSON.")
+
     iphone_open_ui = iphone_sub.add_parser(
         "open-ui",
         help="Open Xcode DeviceHub.app (27.2+) or Simulator.app inside the macOS guest.",
@@ -3084,6 +3140,28 @@ def _handle_iphone_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
                     "message": msg,
                 }
             )
+        else:
+            _print_output(msg)
+        return 0
+
+    if args.iphone_cmd == "status-bar":
+        status_bar_kwargs: dict[str, Any] = {
+            "operator_name": args.operator_name,
+            "cellular_mode": args.cellular_mode,
+            "cellular_bars": args.cellular_bars,
+            "data_network": args.data_network,
+            "wifi_mode": args.wifi_mode,
+            "wifi_bars": args.wifi_bars,
+            "time_text": args.time,
+            "battery_state": args.battery_state,
+            "battery_level": args.battery_level,
+            "clear": args.clear,
+        }
+        if args.timeout is not None:
+            status_bar_kwargs["timeout"] = args.timeout
+        msg = bridge.set_status_bar(args.device, **status_bar_kwargs)
+        if args.json:
+            _print_json({"ok": True, "clear": args.clear, "message": msg})
         else:
             _print_output(msg)
         return 0

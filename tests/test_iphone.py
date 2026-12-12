@@ -634,6 +634,54 @@ class TestIphoneBridge:
         assert "xcrun simctl shutdown booted" in cmds[5]
         assert "exit 124" in cmds[5]
 
+    def test_status_bar_override_clear_and_validation(self) -> None:
+        bridge, ssh = self._make_bridge()
+        ssh.run.side_effect = [_completed(""), _completed("")]
+
+        msg = bridge.set_status_bar(
+            SAMPLE_UDID,
+            operator_name="Simbox Mobile",
+            cellular_mode="active",
+            cellular_bars=4,
+            data_network="5g",
+            wifi_mode="active",
+            wifi_bars=3,
+            time_text="9:41",
+            battery_state="charged",
+            battery_level=100,
+        )
+        assert "Applied status-bar overrides" in msg
+        bridge.set_status_bar("booted", clear=True)
+
+        cmds = [call.args[0] for call in ssh.run.call_args_list]
+        assert f"xcrun simctl status_bar {SAMPLE_UDID} override" in cmds[0]
+        assert "--operatorName" in cmds[0]
+        assert "Simbox Mobile" in cmds[0]
+        assert "--cellularMode active" in cmds[0]
+        assert "--cellularBars 4" in cmds[0]
+        assert "--dataNetwork 5g" in cmds[0]
+        assert "--wifiMode active" in cmds[0]
+        assert "--wifiBars 3" in cmds[0]
+        assert "--time 9:41" in cmds[0]
+        assert "--batteryState charged" in cmds[0]
+        assert "--batteryLevel 100" in cmds[0]
+        assert "exit 124" in cmds[0]
+        assert "xcrun simctl status_bar booted clear" in cmds[1]
+
+        with pytest.raises(IphoneBridgeError, match="No status-bar overrides"):
+            bridge.set_status_bar(SAMPLE_UDID)
+        with pytest.raises(IphoneBridgeError, match="Cannot combine clear=True"):
+            bridge.set_status_bar(SAMPLE_UDID, clear=True, operator_name="X")
+        with pytest.raises(IphoneBridgeError, match="cellular bars"):
+            bridge.set_status_bar(SAMPLE_UDID, cellular_bars=5)
+        with pytest.raises(IphoneBridgeError, match="battery level"):
+            bridge.set_status_bar(SAMPLE_UDID, battery_level=101)
+        with pytest.raises(IphoneBridgeError, match="operator name"):
+            bridge.set_status_bar(SAMPLE_UDID, operator_name="Evil; rm -rf /")
+        with pytest.raises(IphoneBridgeError, match="operator name"):
+            bridge.set_status_bar(SAMPLE_UDID, operator_name="--flag")
+        assert ssh.run.call_count == 2
+
     def test_install_app_rejects_ipa_and_nul_and_uploads_validated_tar_preserving_symlinks(
         self, tmp_path: Path
     ) -> None:

@@ -221,6 +221,32 @@ simbox vm wake macos26 --wait-ssh --pin
 simbox vm standby-bench macos26 --wait-ssh
 ```
 
+### SIM, eSIM & Carrier/Network State
+
+`simbox` cannot attach a physical SIM, an eSIM profile, or a modem to a simulated
+iPhone: the "sim" in simbox means *simulator*, and iOS Simulator apps have no SIM or
+cellular stack that could receive real SMS, calls, or carrier data. Projects such as
+ESP32 eUICC or TinyGSM can give a Linux host a modem, but the simulator cannot see it.
+
+If your app only needs to *display* a carrier or network state (screenshots, UI tests,
+status-bar-dependent layouts), override the simulator status bar:
+
+```bash
+simbox iphone status-bar macos26 booted \
+  --operator-name "Simbox Mobile" --data-network 5g \
+  --cellular-mode active --cellular-bars 4 \
+  --wifi-mode active --wifi-bars 3 --battery-level 100
+
+# Emit JSON for scripting, or clear every override
+simbox iphone status-bar macos26 booted --operator-name "Simbox Mobile" --json
+simbox iphone status-bar macos26 booted --clear
+```
+
+The override is cosmetic: it changes the carrier name, signal bars, network type,
+clock, and battery shown in the status bar, not the simulator's network stack or SIM
+state. For notification fixtures, use `xcrun simctl push` inside the guest; for real
+modem/SIM behavior, use a physical device.
+
 ---
 
 ## Hardware Portability

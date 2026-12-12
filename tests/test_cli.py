@@ -493,6 +493,56 @@ class TestIphoneCliCommands:
         assert "Port 2225" in stanza
         assert "User admin" in stanza
 
+    def test_iphone_status_bar_cli(self, capsys: pytest.CaptureFixture[str]) -> None:
+        with patch("simbox.cli.IphoneBridge.set_status_bar", return_value="Applied") as mock_status:
+            assert (
+                main(
+                    [
+                        "iphone",
+                        "status-bar",
+                        "ios27",
+                        "booted",
+                        "--operator-name",
+                        "Simbox Mobile",
+                        "--cellular-bars",
+                        "4",
+                        "--json",
+                    ]
+                )
+                == 0
+            )
+            payload = json.loads(capsys.readouterr().out)
+            assert payload == {"ok": True, "clear": False, "message": "Applied"}
+            mock_status.assert_called_once_with(
+                "booted",
+                operator_name="Simbox Mobile",
+                cellular_mode=None,
+                cellular_bars=4,
+                data_network=None,
+                wifi_mode=None,
+                wifi_bars=None,
+                time_text=None,
+                battery_state=None,
+                battery_level=None,
+                clear=False,
+            )
+
+            assert main(["iphone", "status-bar", "ios27", "booted", "--clear"]) == 0
+            assert "Applied" in capsys.readouterr().out
+            mock_status.assert_called_with(
+                "booted",
+                operator_name=None,
+                cellular_mode=None,
+                cellular_bars=None,
+                data_network=None,
+                wifi_mode=None,
+                wifi_bars=None,
+                time_text=None,
+                battery_state=None,
+                battery_level=None,
+                clear=True,
+            )
+
 
 class TestMilestone3CliCommands:
     def test_engine_install_disable_spice_flag(self) -> None:

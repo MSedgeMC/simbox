@@ -62,6 +62,9 @@ _MAX_HOST_SSH_TIMEOUT_SECS = (
     + (2.0 * _GUEST_WATCHDOG_ALLOWANCE_SECONDS)
 )
 _VALID_POSTURES: frozenset[str] = frozenset({"folded", "unfolded", "both"})
+_STATUS_BAR_TEXT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._:+-]{0,63}\Z")
+_MAX_STATUS_BAR_BARS = 4
+_MAX_STATUS_BAR_BATTERY_LEVEL = 100
 _MAX_POSTURE_SETTLE_SECONDS = 30.0
 _DEFAULT_POSTURE_SETTLE_SECONDS = 1.0
 _DEFAULT_UNWEDGE_MIN_AGE_SECONDS = 15
@@ -775,6 +778,47 @@ def validate_display_selector(display: str) -> str:
             ),
         )
     return display
+
+
+def _validate_status_bar_text(value: str, field_name: str) -> str:
+    """Validate a simctl status-bar string value (carrier name, mode, clock, ...)."""
+    if not isinstance(value, str) or not _STATUS_BAR_TEXT_RE.match(value):
+        raise IphoneBridgeError(
+            f"Invalid status bar {field_name} {value!r}",
+            hint=(
+                "Expected 1-64 characters of letters, digits, spaces, '.', '_', '+', ':', or '-' "
+                "starting with a letter or digit."
+            ),
+        )
+    return value
+
+
+def _validate_status_bar_bars(value: int, field_name: str) -> int:
+    """Validate a simctl status-bar signal-bar count (0-4)."""
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or not 0 <= value <= _MAX_STATUS_BAR_BARS
+    ):
+        raise IphoneBridgeError(
+            f"Invalid status bar {field_name} {value!r}",
+            hint=f"Expected an integer from 0 to {_MAX_STATUS_BAR_BARS}.",
+        )
+    return value
+
+
+def _validate_status_bar_battery_level(value: int) -> int:
+    """Validate a simctl status-bar battery percentage (0-100)."""
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or not 0 <= value <= _MAX_STATUS_BAR_BATTERY_LEVEL
+    ):
+        raise IphoneBridgeError(
+            f"Invalid status bar battery level {value!r}",
+            hint=f"Expected an integer from 0 to {_MAX_STATUS_BAR_BATTERY_LEVEL}.",
+        )
+    return value
 
 
 def _wrap_guest_timeout(
@@ -3849,6 +3893,94 @@ class IphoneBridge:
             if "current state: shutdown" in exc.message.lower():
                 return f"Simulator {udid} is already shut down"
             raise
+
+    def set_status_bar(
+        self,
+        target: str,
+        *,
+        operator_name: str | None = None,
+        cellular_mode: str | None = None,
+        cellular_bars: int | None = None,
+        data_network: str | None = None,
+        wifi_mode: str | None = None,
+        wifi_bars: int | None = None,
+        time_text: str | None = None,
+        battery_state: str | None = None,
+        battery_level: int | None = None,
+        clear: bool = False,
+        timeout: float = 60.0,
+    ) -> str:
+        """Override or clear status-bar indicators via `simctl status_bar`.
+
+        The override is cosmetic: it changes the carrier name, signal bars, network type,
+        clock, and battery shown by the simulated status bar. It does not attach a SIM or
+        eSIM, provision a carrier, or create a cellular data path for the simulator.
+        """
+        if not isinstance(clear, bool):
+            raise IphoneBridgeError(f"clear must be a boolean, got {clear!r}")
+        clean_timeout = _validate_timeout_float(timeout, "timeout")
+        overrides: list[tuple[str, str]] = []
+        if operator_name is not None:
+            overrides.append(
+                ("--operatorName", _validate_status_bar_text(operator_name, "operator name"))
+            )
+        if cellular_mode is not None:
+            overrides.append(
+                ("--cellularMode", _validate_status_bar_text(cellular_mode, "cellular mode"))
+            )
+        if cellular_bars is not None:
+            overrides.append(
+                ("--cellularBars", str(_validate_status_bar_bars(cellular_bars, "cellular bars")))
+            )
+        if data_network is not None:
+            overrides.append(
+                ("--dataNetwork", _validate_status_bar_text(data_network, "data network"))
+            )
+        if wifi_mode is not None:
+            overrides.append(("--wifiMode", _validate_status_bar_text(wifi_mode, "Wi-Fi mode")))
+        if wifi_bars is not None:
+            overrides.append(
+                ("--wifiBars", str(_validate_status_bar_bars(wifi_bars, "Wi-Fi bars")))
+            )
+        if time_text is not None:
+            overrides.append(("--time", _validate_status_bar_text(time_text, "time")))
+        if battery_state is not None:
+            overrides.append(
+                ("--batteryState", _validate_status_bar_text(battery_state, "battery state"))
+            )
+        if battery_level is not None:
+            overrides.append(
+                ("--batteryLevel", str(_validate_status_bar_battery_level(battery_level)))
+            )
+
+        if clear and overrides:
+            raise IphoneBridgeError(
+                "Cannot combine clear=True with status-bar override values",
+                hint="Clear existing overrides first, or omit clear to set new values.",
+            )
+        if not clear and not overrides:
+            raise IphoneBridgeError(
+                "No status-bar overrides provided",
+                hint=(
+                    "Pass at least one override (operator name, cellular/Wi-Fi mode and bars, "
+                    "data network, time, battery) or clear=True."
+                ),
+            )
+
+        udid = self._resolve_target(target, timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout))
+        if clear:
+            subcmd = f"status_bar {shlex.quote(udid)} clear"
+        else:
+            rendered = " ".join(f"{flag} {shlex.quote(value)}" for flag, value in overrides)
+            subcmd = f"status_bar {shlex.quote(udid)} override {rendered}"
+        raw_cmd = _simctl_cmd(subcmd)
+        proc = self.ssh.run(
+            _wrap_guest_timeout(raw_cmd, clean_timeout),
+            timeout=clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
+        )
+        if clear:
+            return proc.stdout.strip() or f"Cleared status-bar overrides on {udid}"
+        return proc.stdout.strip() or f"Applied status-bar overrides on {udid}"
 
     def unwedge_launchers(
         self,
