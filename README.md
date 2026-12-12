@@ -24,6 +24,7 @@ Built on top of [`x86sim`](https://github.com/x86sim/x86sim), [`reims-vgpu`](htt
   <a href="#architecture">Architecture</a> ·
   <a href="#mac-free-apple-dev-loop-simbox-dev--simbox-turbo">Mac-Free Dev Loop</a> ·
   <a href="#hardware-portability">Hardware Support</a> ·
+  <a href="#one-click-cloud-deploy">Cloud Deploy</a> ·
   <a href="https://github.com/anshpay/simbox/blob/main/docs/MULTI_PLATFORM_NATIVE_SPEED.md">Full Matrix</a>
 </p>
 
@@ -244,6 +245,37 @@ simbox vm standby-bench macos26 --wait-ssh
 | **Intel GPU (`ANV`)** (`x86_64`) | Vulkan Metal acceleration (`Iris Xe`, `Arc`, `UHD`) | `reims-vgpu` Vulkan Metal + KVM | Mesa 4 GiB shader cache + APICv / EPT probe |
 | **Headless / CI CPU** (`x86_64`) | Bundled `lavapipe` software Vulkan (`--gpu cpu`) | Headless QEMU (`--headless`, QMP `screendump`) | Works without `/dev/dri` or `/dev/fuse` |
 | **ARM64 Linux** (`aarch64`) | Cleanly detects `aarch64` and routes to native KVM `macos27-arm64` | **Native ARM64 KVM** `macos27-arm64` + Metal | Detects native `aarch64` KVM automatically |
+
+---
+
+## One-Click Cloud Deploy
+
+**Cloud deployment is in early testing. [Feedback welcome](https://github.com/anshpay/simbox/issues/new?template=deployment.yml)** — tell us what worked, where you got stuck, and which provider you tried. Please leave out tokens and logs.
+
+**Before deploying**, verify [Apple’s hosting and hardware restrictions](https://github.com/anshpay/simbox/blob/main/NOTICE.md#apple-licensing-risks). A private cloud account does not grant permission to upload Xcode or run Apple software on Linux.
+
+Start with the authenticated console on Linux amd64. It checks your host before you choose any downloads. The image includes no Apple software. A working console does not guarantee that a simulator can boot.
+
+**Check pricing before confirming.** Both shortcuts open a provider setup page and can create billable resources. They use the default branch.
+
+| Launch | What to expect |
+| --- | --- |
+| [Deploy to Render](https://render.com/deploy?repo=https://github.com/anshpay/simbox) | Paid service and 40 GB disk. Get the generated `SIMBOX_AUTH_TOKEN` from the service environment. |
+| [Deploy to DigitalOcean](https://cloud.digitalocean.com/apps/new?repo=https://github.com/anshpay/simbox/tree/main) | Temporary console only. Set `SIMBOX_AUTH_TOKEN` before launch. Local data disappears on redeploy. |
+| [Docker, Coolify, Dokploy or Linux VM](deploy/README.md#self-hosted) | Use Compose or Ubuntu cloud-init for a host you control. |
+| [Fly.io, Railway or RunPod](deploy/README.md#other-providers) | Manual setup. Check storage, instance availability and permissions first. |
+
+```bash
+# Probe what your current Linux host/container supports:
+simbox serve check
+
+# Start the clean-room web console & BYO onboarding gateway locally:
+export SIMBOX_AUTH_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+printf 'Console token: %s\n' "$SIMBOX_AUTH_TOKEN"
+simbox serve start --port 8080
+```
+
+See [`deploy/README.md`](deploy/README.md) for platform launch commands, environment variables, and the security model.
 
 ---
 
