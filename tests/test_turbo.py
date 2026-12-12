@@ -1662,3 +1662,60 @@ def test_dev_extended_wrappers_and_validation(
         with pytest.raises(SubprocessError) as exc_info:
             app_client.dev_device_deploy(deploy_dir, lldb=True, interactive=True)
         assert exc_info.value.returncode == interrupted_rc
+
+
+def test_run_json_reports_x86sim_output_defensively(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_bin = _make_fake_exe(tmp_path)
+    paths = SimboxPaths(home=tmp_path / "simbox_home")
+    client = NativeTurboClient(paths=paths, binary_path=fake_bin)
+    payloads: list[tuple[int, str, str]] = []
+
+    def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        returncode, stdout, stderr = payloads[-1]
+        return subprocess.CompletedProcess(cmd, returncode, stdout, stderr)
+
+    monkeypatch.setattr("subprocess.run", fake_run)
+
+    # 1. Valid JSON output still parses into a dict.
+    payloads.append((0, '{"schema": 1, "ready_sim": true}\n', ""))
+    assert client.dev_status() == {"schema": 1, "ready_sim": True}
+
+    # 2. Empty stdout is reported as missing output, not as a raw JSONDecodeError.
+    payloads.append((0, "", ""))
+    with pytest.raises(HostCheckError) as empty_exc:
+        client.dev_status()
+    assert "no output" in empty_exc.value.message
+    assert "x86sim dev status --json" in empty_exc.value.message
+    assert empty_exc.value.hint is not None
+    assert "directly" in empty_exc.value.hint
+
+    # 3. Non-JSON garbage names what x86sim actually printed (bounded) plus a hint.
+    garbage = "== swift (none on PATH: swift.org's 6.4.3 into /home/u/.local/share/x86sim-dev)\n"
+    payloads.append((0, garbage, ""))
+    with pytest.raises(HostCheckError) as garbage_exc:
+        client.dev_status()
+    assert "swift.org" in garbage_exc.value.message
+    assert garbage_exc.value.hint is not None
+    assert "directly" in garbage_exc.value.hint
+
+    # 4. A partial/truncated JSON document is called out as truncated with the printed text.
+    payloads.append((0, '{"schema": 1, "ready_sim": tr', ""))
+    with pytest.raises(HostCheckError) as partial_exc:
+        client.dev_status()
+    assert "truncated" in partial_exc.value.message.lower()
+    assert "ready_sim" in partial_exc.value.message
+    assert partial_exc.value.hint is not None
+
+    # 5. Oversized garbage is bounded in the error message instead of being echoed whole.
+    payloads.append((0, "x" * 100_000, ""))
+    with pytest.raises(HostCheckError) as huge_exc:
+        client.dev_status()
+    assert len(huge_exc.value.message) < 2000
+
+    # 6. Non-object JSON roots are rejected with the printed text and a hint.
+    payloads.append((0, "[1, 2, 3]", ""))
+    with pytest.raises(HostCheckError, match="root must be an object") as root_exc:
+        client.dev_status()
+    assert root_exc.value.hint is not None

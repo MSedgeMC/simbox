@@ -84,6 +84,8 @@ MAX_XCODE_PKG_BYTES = 512 * 1024 * 1024  # 512 MiB
 MAX_USDZ_BYTES = 256 * 1024 * 1024  # 256 MiB
 MAX_BENCHMARK_SAMPLES = 100
 _MAX_OUTPUT_CHARS = 2 * 1024 * 1024  # 2 MiB text cap
+_MAX_ERROR_SNIPPET_CHARS = 2000  # x86sim output tail quoted in an error message
+_MAX_ERROR_OUTPUT_CHARS = 64 * 1024  # bounded x86sim tail kept in SubprocessError
 _MAX_MANIFEST_BYTES = 256 * 1024  # 256 KiB
 _DEV_FUSE = Path("/dev/fuse")
 _DEV_UDMABUF = Path("/dev/udmabuf")
@@ -1104,6 +1106,15 @@ def _build_x86sim_env(
     return env
 
 
+def _bounded_tail(text: str, max_chars: int) -> str:
+    """Return at most ``max_chars`` characters from the end of ``text``."""
+    if len(text) <= max_chars:
+        return text
+    if max_chars <= 3:
+        return text[-max_chars:]
+    return "..." + text[-(max_chars - 3) :]
+
+
 def _run_x86sim(
     binary_path: Path,
     args: Sequence[str],
@@ -1167,26 +1178,30 @@ def _run_x86sim(
         retry_env["APPIMAGE_EXTRACT_AND_RUN"] = "1"
         proc = _exec_once(retry_env)
 
-    if len(proc.stdout) > _MAX_OUTPUT_CHARS or len(proc.stderr) > _MAX_OUTPUT_CHARS:
-        raise HostCheckError(
-            f"x86sim command output exceeded {_MAX_OUTPUT_CHARS} characters: {' '.join(args)}"
-        )
-
     if proc.returncode not in allowed_returncodes:
-        stderr_snippet = (proc.stderr.strip() or proc.stdout.strip())[:500]
-        hint = (
-            "Install libfuse2 or run with APPIMAGE_EXTRACT_AND_RUN=1."
-            if is_appimage and _is_appimage_fuse_error(proc.stderr, proc.stdout)
-            else ""
+        # Check the exit code BEFORE the output size: long builds may print megabytes
+        # and still succeed, and the real failure is at the END of the log, not the start.
+        combined = proc.stderr.strip() or proc.stdout.strip()
+        tail = _bounded_tail(combined, _MAX_ERROR_SNIPPET_CHARS)
+        output_truncated = (
+            len(proc.stdout) > _MAX_OUTPUT_CHARS or len(proc.stderr) > _MAX_OUTPUT_CHARS
         )
+        hint_parts: list[str] = []
+        if is_appimage and _is_appimage_fuse_error(proc.stderr, proc.stdout):
+            hint_parts.append("Install libfuse2 or run with APPIMAGE_EXTRACT_AND_RUN=1.")
+        if output_truncated:
+            hint_parts.append(
+                f"x86sim printed more than {_MAX_OUTPUT_CHARS} characters; only the tail "
+                "is shown. Re-run the x86sim command directly to see the full log."
+            )
         raise SubprocessError(
             f"x86sim {' '.join(args)} failed with exit code {proc.returncode}"
-            + (f": {stderr_snippet}" if stderr_snippet else ""),
+            + (f": {tail}" if tail else ""),
             cmd=argv,
             returncode=proc.returncode,
-            stdout=proc.stdout,
-            stderr=proc.stderr,
-            hint=hint,
+            stdout=_bounded_tail(proc.stdout, _MAX_ERROR_OUTPUT_CHARS),
+            stderr=_bounded_tail(proc.stderr, _MAX_ERROR_OUTPUT_CHARS),
+            hint=" ".join(hint_parts) or None,
         )
     return proc
 

@@ -2514,3 +2514,53 @@ def test_review_r3_dual_rollback_unlink_and_lstat_errors(
             IphoneBridgeError, match=r"could not inspect newly created .*shot-folded\.png"
         ):
             client.screenshot_dual("duo", dir_f / "shot.png", settle_seconds=0.0)
+
+
+def test_run_x86sim_bounds_output_and_quotes_tail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from simbox.native.models import MAX_OUTPUT_CHARS, _run_x86sim
+
+    exe = tmp_path / "x86sim"
+    exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    exe.chmod(0o755)
+
+    progress_line = "progress: building swift toolchain\n"
+    progress = progress_line * ((MAX_OUTPUT_CHARS // len(progress_line)) + 10)
+    tail_marker = "error: swift build failed in /home/u/.cache/omarchy-apple-dev/xtool\n"
+    result: subprocess.CompletedProcess[str] = subprocess.CompletedProcess([], 0, "", "")
+
+    def fake_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(cmd, result.returncode, result.stdout, result.stderr)
+
+    monkeypatch.setattr("subprocess.run", fake_run)
+
+    # 1. A successful command that printed > MAX_OUTPUT_CHARS is not turned into a bogus
+    #    failure (the documented `dev setup sdk` bug: x86sim exited 0 after ~19 minutes).
+    result = subprocess.CompletedProcess([], 0, progress + tail_marker, "")
+    proc = _run_x86sim(exe, ["dev", "setup", "sdk"])
+    assert proc.returncode == 0
+    assert tail_marker in proc.stdout
+
+    # 2. A failing command keeps its exit code and quotes the tail (the real error), not the head.
+    result = subprocess.CompletedProcess([], 1, "", progress + tail_marker)
+    with pytest.raises(SubprocessError) as excinfo:
+        _run_x86sim(exe, ["dev", "setup", "sdk"])
+    err = excinfo.value
+    assert err.returncode == 1
+    assert "exit code 1" in err.message
+    assert tail_marker.strip() in err.message
+    assert len(err.message) < 5000
+    assert err.hint is not None
+    assert "tail" in err.hint.lower()
+    assert len(err.stderr) < MAX_OUTPUT_CHARS
+    assert len(err.stdout) < MAX_OUTPUT_CHARS
+
+    # 3. Ordinary failures quote the tail too: the first 500 characters used to hide the error.
+    early = "== swift (none on PATH)\n" * 200
+    real_error = "error: cannot find 'idevice_events_subscribe' in scope\n"
+    result = subprocess.CompletedProcess([], 1, "", early + real_error)
+    with pytest.raises(SubprocessError) as excinfo2:
+        _run_x86sim(exe, ["dev", "setup", "sdk"])
+    assert "exit code 1: ..." in excinfo2.value.message
+    assert excinfo2.value.message.endswith(real_error.strip())
