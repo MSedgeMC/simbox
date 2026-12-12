@@ -1403,6 +1403,75 @@ def _is_appimage_fuse_error(stderr: str, stdout: str) -> bool:
     )
 
 
+_SWIFT_TOOLCHAIN_REL = Path("x86sim-dev") / "swift" / "usr" / "bin"
+
+
+def _which_in_path(cmd: str, path: str | None) -> str | None:
+    """Resolve a command via ``shutil.which``, supporting 1-arg test stubs."""
+    which_fn = shutil.which
+    if path is None:
+        return which_fn(cmd)
+    if path == "":
+        return None
+    try:
+        return which_fn(cmd, path=path)
+    except TypeError:
+        return which_fn(cmd)
+
+
+def _x86sim_dev_data_root(env_overrides: Mapping[str, str] | None = None) -> Path:
+    """Resolve the x86sim dev toolchain data root from the merged child env."""
+    merged = _merged_x86sim_env(env_overrides)
+    env_xdg = merged.get("XDG_DATA_HOME", "").strip()
+    if env_xdg:
+        candidate = _validate_path(env_xdg, "XDG_DATA_HOME")
+        if candidate.is_absolute():
+            return candidate
+    env_home = merged.get("HOME", "").strip()
+    if env_home:
+        return _validate_path(env_home, "HOME") / ".local" / "share"
+    return xdg_data_home()
+
+
+def _executable_file(path: Path) -> bool:
+    try:
+        st = path.stat()
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and os.access(path, os.X_OK)
+
+
+def _managed_swift_bin_dir(env_overrides: Mapping[str, str] | None = None) -> Path:
+    """Return the Swift bin dir installed by ``x86sim dev setup``/``simbox dev setup``."""
+    return _x86sim_dev_data_root(env_overrides) / _SWIFT_TOOLCHAIN_REL
+
+
+def _resolve_swift_binary(env_overrides: Mapping[str, str] | None = None) -> Path | None:
+    """Return Swift from the child PATH or x86sim's user-only toolchain, if executable."""
+    merged = _merged_x86sim_env(env_overrides)
+    on_path = _which_in_path("swift", merged.get("PATH"))
+    if on_path:
+        return Path(on_path)
+    managed = _managed_swift_bin_dir(env_overrides) / "swift"
+    return managed if _executable_file(managed) else None
+
+
+def _env_with_swift_on_path(
+    env_overrides: Mapping[str, str] | None = None,
+) -> dict[str, str] | None:
+    """Prepend x86sim's managed Swift bin dir when Swift is missing from PATH."""
+    merged = _merged_x86sim_env(env_overrides)
+    if _which_in_path("swift", merged.get("PATH")) is not None:
+        return dict(env_overrides) if env_overrides else None
+    bin_dir = _managed_swift_bin_dir(env_overrides)
+    if not _executable_file(bin_dir / "swift"):
+        return dict(env_overrides) if env_overrides else None
+    updated = dict(env_overrides or {})
+    existing = merged.get("PATH", "")
+    updated["PATH"] = f"{bin_dir}{os.pathsep}{existing}" if existing else str(bin_dir)
+    return updated
+
+
 def _build_x86sim_env(
     binary_path: Path,
     env_overrides: Mapping[str, str] | None = None,

@@ -1660,3 +1660,69 @@ def test_dev_extended_wrappers_and_validation(
         with pytest.raises(SubprocessError) as exc_info:
             app_client.dev_device_deploy(deploy_dir, lldb=True, interactive=True)
         assert exc_info.value.returncode == interrupted_rc
+
+
+def test_run_xctest_preflights_swift_and_prepends_managed_toolchain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = SimboxPaths(tmp_path / "simbox-home")
+    exe = _make_fake_exe(tmp_path)
+    client = NativeTurboClient(binary_path=exe, paths=paths)
+    spm = tmp_path / "Package"
+    spm.mkdir()
+
+    # No swift on PATH and no managed toolchain: structured error with an install hint.
+    with pytest.raises(HostCheckError) as missing:
+        client.run_xctest("iphone18", spm_dir=spm)
+    assert "swift" in str(missing.value).lower()
+    assert missing.value.hint is not None
+    assert "simbox dev setup swift" in missing.value.hint
+
+    # x86sim's user-only toolchain exists but is not on PATH: prepend it for xctest.
+    swift_bin = Path(os.environ["XDG_DATA_HOME"]) / "x86sim-dev" / "swift" / "usr" / "bin"
+    swift_bin.mkdir(parents=True)
+    swift = swift_bin / "swift"
+    swift.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    swift.chmod(0o755)
+
+    seen: list[tuple[list[str], dict[str, str]]] = []
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen.append((list(cmd), dict(kwargs["env"])))
+        return subprocess.CompletedProcess(cmd, 0, "built\n", "")
+
+    monkeypatch.setattr("simbox.x86sim.subprocess.run", fake_run)
+    passed, output = client.run_xctest("iphone18", spm_dir=spm)
+    assert passed is True
+    assert output == "built"
+    assert seen[-1][1]["PATH"].split(os.pathsep)[0] == str(swift_bin)
+
+
+def test_run_xctest_translates_missing_swift_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = SimboxPaths(tmp_path / "simbox-home")
+    exe = _make_fake_exe(tmp_path)
+    client = NativeTurboClient(binary_path=exe, paths=paths)
+    spm = tmp_path / "Package"
+    spm.mkdir()
+
+    # Pre-flight sees swift on PATH, but x86sim's build still cannot exec it.
+    monkeypatch.setattr(
+        "simbox.x86sim.shutil.which",
+        lambda name: "/usr/bin/swift" if name == "swift" else None,
+    )
+    monkeypatch.setattr(
+        "simbox.x86sim.subprocess.run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(
+            cmd,
+            1,
+            "",
+            "nice: 'swift': No such file or directory\nx86sim test: swift build failed\n",
+        ),
+    )
+    with pytest.raises(HostCheckError) as excinfo:
+        client.run_xctest("iphone18", spm_dir=spm)
+    assert "swift" in str(excinfo.value).lower()
+    assert excinfo.value.hint is not None
+    assert "simbox dev setup swift" in excinfo.value.hint

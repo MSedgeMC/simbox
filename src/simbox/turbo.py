@@ -30,7 +30,9 @@ from simbox.errors import HostCheckError, IphoneBridgeError, SimboxError, Subpro
 from simbox.paths import SimboxPaths, atomic_write_json
 from simbox.x86sim import (
     DEFAULT_X86SIM_TIMEOUT,
+    _env_with_swift_on_path,
     _has_control_chars,
+    _resolve_swift_binary,
     _run_x86sim,
     _run_x86sim_interactive,
     _strict_json_loads,
@@ -172,6 +174,13 @@ _DART_DEFINE_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,127}\Z")
 _ENV_VAR_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}\Z")
 _MAX_PASSTHROUGH_ARGS = 128
 _MAX_PASSTHROUGH_ARG_LEN = 4096
+_MISSING_SWIFT_RE = re.compile(
+    r"(?:nice:\s*)?'?swift'?:\s*(?:No such file or directory|command not found)"
+)
+_SWIFT_INSTALL_HINT = (
+    "Install it with 'simbox dev setup swift' (or 'simbox dev setup toolchain'), "
+    "then ensure the Swift bin directory is on PATH."
+)
 _VALID_APPEARANCES: frozenset[str] = frozenset({"light", "dark"})
 _VALID_NET_FAIL_KINDS: frozenset[str] = frozenset(
     {"timeout", "offline", "dns", "reset", "tls", "refused"}
@@ -4474,11 +4483,17 @@ class NativeTurboClient:
             args.extend(["--json", _validate_abs_path_arg(json_out, "results JSON")])
         if junit_out is not None:
             args.extend(["--junit", _validate_abs_path_arg(junit_out, "junit XML")])
+        env_overrides = self._effective_env()
+        if spm_dir is not None and _resolve_swift_binary(env_overrides) is None:
+            raise HostCheckError(
+                "Swift toolchain not found; cannot build SwiftPM tests",
+                hint=_SWIFT_INSTALL_HINT,
+            )
         proc = _run_x86sim(
             self.binary,
             args,
             timeout=timeout,
-            env_overrides=self._effective_env(),
+            env_overrides=_env_with_swift_on_path(env_overrides),
             allowed_returncodes=frozenset({0, 1}),
         )
         out = proc.stdout.strip()
@@ -4486,6 +4501,11 @@ class NativeTurboClient:
         combined = (
             f"{out}\n{err}".strip() if (proc.returncode != 0 and out and err) else (out or err)
         )
+        if proc.returncode != 0 and _MISSING_SWIFT_RE.search(combined):
+            raise HostCheckError(
+                "x86sim could not execute the Swift toolchain while running XCTest",
+                hint=_SWIFT_INSTALL_HINT,
+            )
         return proc.returncode == 0, combined
 
     def net_capture(
