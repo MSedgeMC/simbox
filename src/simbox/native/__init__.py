@@ -105,6 +105,7 @@ from simbox.native.presets import (
 from simbox.native.xcode import (
     setup_x86sim_xcode_parts,
     setup_x86sim_xcode_parts_from_vm,
+    x86sim_data_dir,
 )
 
 __all__ = [
@@ -206,4 +207,5 @@ __all__ = [
     "validate_target_selector",
     "validate_timeout",
     "validate_url",
+    "x86sim_data_dir",
 ]

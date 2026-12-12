@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- `simbox dev status` now gates `ready_sim` on the XCTest platform files `x86sim test` loads (`$XDG_DATA_HOME/x86sim/sdks/iPhoneSimulator.platform` or `X86SIM_XCTEST_PLATFORMS`), adding an `xctest-platform` piece with the `fetch-platform` hint instead of reporting a ready simulator whose every XCTest run fails instantly (#36).
+
 ## [0.1.1] - 2026-12-11
 
 ### Changed

@@ -55,6 +55,7 @@ def _isolate_host_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iter
         monkeypatch.delenv("X86SIM_SCRATCH", raising=False)
         monkeypatch.delenv("X86SIM_APPLESIM", raising=False)
         monkeypatch.delenv("X86SIM_DEVICEMODELS", raising=False)
+        monkeypatch.delenv("X86SIM_XCTEST_PLATFORMS", raising=False)
         monkeypatch.delenv("REIMS_CTL_DATA_DIR", raising=False)
         monkeypatch.delenv("REIMS_CTL_CONFIG_DIR", raising=False)
         monkeypatch.delenv("PKG_CONFIG", raising=False)

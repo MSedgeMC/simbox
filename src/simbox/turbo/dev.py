@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import os
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +18,7 @@ from simbox.native import (
     validate_path,
     validate_timeout,
     validate_url,
+    x86sim_data_dir,
 )
 from simbox.turbo.freeze import (
     MAX_PASSTHROUGH_ARGS,
@@ -65,12 +68,133 @@ _validate_url = validate_url
 _validate_value_text = validate_value_text
 _validate_xcode_target_name = validate_xcode_target_name
 
+_XCTEST_PLATFORM_PIECE_ID = "xctest-platform"
+_XCTEST_PLATFORMS_ENV = "X86SIM_XCTEST_PLATFORMS"
+_XCTEST_FRAMEWORK_REL = Path("Developer/Library/Frameworks/XCTest.framework")
+_XCTEST_FETCH_HINT = (
+    "x86sim test fetch-platform ios --platform <xtool SDK>/Developer/Platforms "
+    "(or point X86SIM_XCTEST_PLATFORMS at a copy of Xcode's Platforms): "
+    "`simbox dev xctest` needs the XCTest platform files"
+)
+
+
+@dataclass(frozen=True)
+class XctestPlatformProbe:
+    """Where `x86sim test` looks for (and whether it finds) XCTest's platform files."""
+
+    available: bool
+    platform_dir: Path | None
+    searched: tuple[Path, ...]
+    override: Path | None
+
+
+def _merged_child_env(env_overrides: Mapping[str, str] | None) -> dict[str, str]:
+    """The environment the x86sim child process runs with (host env plus overrides)."""
+    merged = dict(os.environ)
+    if env_overrides:
+        merged.update(env_overrides)
+    return merged
+
+
+def _has_xctest_framework(platform_dir: Path) -> bool:
+    try:
+        return (platform_dir / _XCTEST_FRAMEWORK_REL).is_dir()
+    except (OSError, ValueError):
+        return False
+
+
+def _xctest_platform_candidates(
+    env_overrides: Mapping[str, str] | None,
+) -> tuple[tuple[Path, ...], Path | None]:
+    """Mirror x86sim's find_platform() order: its X86SIM_XCTEST_PLATFORMS, then sdks."""
+    merged = _merged_child_env(env_overrides)
+    candidates: list[Path] = []
+    override: Path | None = None
+    raw_override = merged.get(_XCTEST_PLATFORMS_ENV, "").strip()
+    if raw_override:
+        # x86sim uses the override verbatim (no ~ expansion): never claim it resolves further.
+        override = Path(raw_override)
+        candidates.extend([override / "iPhoneSimulator.platform", override])
+    try:
+        sdks = x86sim_data_dir(env_overrides) / "sdks"
+    except (HostCheckError, OSError, ValueError):
+        return tuple(candidates), override
+    candidates.extend([sdks / "iPhoneSimulator.platform", sdks])
+    return tuple(candidates), override
+
+
+def probe_xctest_platform(
+    env_overrides: Mapping[str, str] | None = None,
+) -> XctestPlatformProbe:
+    """Check whether `x86sim test` can load XCTest for the iOS Simulator."""
+    searched, override = _xctest_platform_candidates(env_overrides)
+    for candidate in searched:
+        if _has_xctest_framework(candidate):
+            try:
+                resolved = candidate.resolve()
+            except (OSError, RuntimeError):
+                resolved = candidate
+            return XctestPlatformProbe(
+                available=True, platform_dir=resolved, searched=searched, override=override
+            )
+    return XctestPlatformProbe(
+        available=False, platform_dir=None, searched=searched, override=override
+    )
+
+
+def annotate_dev_status(
+    doc: dict[str, Any],
+    *,
+    env_overrides: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Add XCTest platform readiness to x86sim's `dev status` and gate `ready_sim` on it.
+
+    x86sim reports `ready_sim` from Swift, xtool and the SDK alone, but `x86sim test`
+    also needs Xcode's XCTest platform files (fetched into its sdks dir or given via
+    X86SIM_XCTEST_PLATFORMS): without them every `simbox dev xctest` fails instantly.
+    """
+    annotated = dict(doc)
+    probe = probe_xctest_platform(env_overrides)
+    if probe.available:
+        state, detail, fix = "ok", f"XCTest platform at {probe.platform_dir}", ""
+    else:
+        state = "missing"
+        detail = (
+            "no XCTest platform in " + ", ".join(str(p) for p in probe.searched)
+            if probe.searched
+            else "no XCTest platform: x86sim's data directory could not be resolved"
+        )
+        fix = _XCTEST_FETCH_HINT
+    raw_pieces = doc.get("pieces")
+    pieces = list(raw_pieces) if isinstance(raw_pieces, list) else []
+    pieces = [
+        p for p in pieces if not (isinstance(p, dict) and p.get("id") == _XCTEST_PLATFORM_PIECE_ID)
+    ]
+    pieces.append(
+        {
+            "id": _XCTEST_PLATFORM_PIECE_ID,
+            "title": "XCTest platform",
+            "state": state,
+            "detail": detail,
+            "fix": fix,
+        }
+    )
+    annotated["pieces"] = pieces
+    if not probe.available:
+        was_ready = doc.get("ready_sim") is True
+        annotated["ready_sim"] = False
+        if was_ready:
+            annotated["reason"] = "xctest_platform_missing"
+            annotated["hint"] = _XCTEST_FETCH_HINT
+    return annotated
+
 
 class TurboDevMixin(TurboRuntimeBase):
     """Mac-free Swift, xtool, XCTest, React Native, Flutter, CocoaPods, and device methods."""
 
     def dev_status(self, *, timeout: float = 30.0) -> dict[str, Any]:
-        return self._run_json(["dev", "status", "--json"], label="dev status", timeout=timeout)
+        doc = self._run_json(["dev", "status", "--json"], label="dev status", timeout=timeout)
+        return annotate_dev_status(doc, env_overrides=self._effective_env())
 
     def dev_setup(
         self,
