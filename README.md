@@ -207,6 +207,13 @@ simbox turbo serve start --listen 127.0.0.1:8080
 simbox turbo profile iphone18max com.example.app --secs 10 --format speedscope --out profile.json
 ```
 
+### Kotlin Multiplatform / Compose Multiplatform
+
+KMP/CMP iOS apps cannot be linked on Linux (Kotlin/Native requires a macOS
+host). You can still build the complete `.app` on macOS or in a simbox macOS
+VM, then run it with `simbox native install` / `simbox native launch`.
+See [docs/KOTLIN_MULTIPLATFORM.md](docs/KOTLIN_MULTIPLATFORM.md).
+
 ### Instant-On macOS VMs (`simbox vm`)
 
 ```bash
