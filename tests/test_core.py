@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import http.client
 import io
 import os
+import socket
 import stat
 import subprocess
 import sys
 import tarfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -743,6 +746,41 @@ class TestCoreNetAndArchive:
                     opener_factory=lambda _hosts, h=conflict_headers: _ConflictOpener(h),
                 )
             assert not dest_conflict.exists()
+
+    def test_deadline_bounds_blocking_socket_read(self) -> None:
+        server, client = socket.socketpair()
+        writer: threading.Thread | None = None
+        resp: http.client.HTTPResponse | None = None
+        try:
+
+            def _slow_writer() -> None:
+                with contextlib.suppress(OSError):
+                    server.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n")
+                    time.sleep(1.5)
+                    server.sendall(b"0123456789")
+
+            writer = threading.Thread(target=_slow_writer, daemon=True)
+            writer.start()
+            resp = http.client.HTTPResponse(client)
+            resp.begin()
+            started = time.monotonic()
+            with pytest.raises(EngineInstallError, match="deadline"):
+                read_bounded_stream(
+                    resp,
+                    max_bytes=1024,
+                    deadline=started + 0.2,
+                    url="https://github.com/x86sim/x86sim/releases/download/v1/a.tar.gz",
+                )
+            # A read that blocks past the deadline must be interrupted at the deadline,
+            # not after the peer finally sends data.
+            assert time.monotonic() - started < 0.8
+        finally:
+            if resp is not None:
+                resp.close()
+            client.close()
+            server.close()
+            if writer is not None:
+                writer.join(timeout=3)
 
 
 class TestCoreSubprocAndHost:

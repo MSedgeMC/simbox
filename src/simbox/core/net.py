@@ -231,6 +231,16 @@ def _validate_declared_content_length(resp: Any, *, max_bytes: int, url: str) ->
     return declared
 
 
+def _response_socket(resp: Any) -> Any:
+    """Return the underlying socket of an HTTP response when one is reachable, else None."""
+    fp = getattr(resp, "fp", None)
+    raw = getattr(fp, "raw", None) if fp is not None else None
+    sock = getattr(raw, "_sock", None) if raw is not None else None
+    if sock is not None and callable(getattr(sock, "settimeout", None)):
+        return sock
+    return None
+
+
 def read_bounded_stream(
     resp: Any,
     *,
@@ -250,12 +260,25 @@ def read_bounded_stream(
         and getattr(resp, "length", -1) is None
     ):
         resp.length = declared
+    active_sock = _response_socket(resp)
+    # read1() performs at most one underlying read, so a trickling peer cannot hold us
+    # inside a single buffered read() long after the wall-clock deadline.
+    read_fn = resp.read1 if callable(getattr(resp, "read1", None)) else resp.read
     chunks: list[bytes] = []
     total_bytes = 0
     while True:
-        if time.monotonic() > deadline:
+        remaining_time = deadline - time.monotonic()
+        if remaining_time <= 0.0:
             raise EngineInstallError(f"Download from {url} exceeded wall-clock deadline")
-        chunk = resp.read(DOWNLOAD_CHUNK_SIZE)
+        if active_sock is not None:
+            # Bound the blocking read itself by the remaining deadline, not just the
+            # checks between reads (socket timeouts apply per underlying read).
+            with contextlib.suppress(OSError):
+                active_sock.settimeout(max(0.05, remaining_time))
+        try:
+            chunk = read_fn(DOWNLOAD_CHUNK_SIZE)
+        except TimeoutError as exc:
+            raise EngineInstallError(f"Download from {url} exceeded wall-clock deadline") from exc
         if not chunk:
             break
         total_bytes += len(chunk)
