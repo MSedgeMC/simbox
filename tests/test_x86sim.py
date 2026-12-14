@@ -2542,3 +2542,33 @@ def test_review_r3_dual_rollback_unlink_and_lstat_errors(
             IphoneBridgeError, match=r"could not inspect newly created .*shot-folded\.png"
         ):
             client.screenshot_dual("duo", dir_f / "shot.png", settle_seconds=0.0)
+
+
+def test_start_device_start_timeout_tracks_boot_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression for issue #67: x86sim start must get the boot timeout budget.
+
+    The start subprocess used to be hard-coded to 60 s while --timeout only
+    applied to the later wait-home step, so a first boot taking longer than a
+    minute failed with: x86sim command timed out after 60.0s: start <name>.
+    """
+    fake_exe = tmp_path / "x86sim"
+    fake_exe.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_exe.chmod(0o755)
+    client = NativeSimulatorClient(binary_path=fake_exe)
+    start_timeouts: list[float] = []
+
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if "start" in cmd:
+            timeout = kwargs.get("timeout")
+            assert isinstance(timeout, float)
+            start_timeouts.append(timeout)
+        return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
+
+    monkeypatch.setattr("simbox.native.models.run_bounded", fake_run)
+    client.start_device("iphone18", wait_home=False, home_timeout=180.0)
+    assert start_timeouts and start_timeouts[-1] >= 180.0
+
+    client.start_device("iphone18", wait_home=False, wait_slot_seconds=30, home_timeout=180.0)
+    assert start_timeouts[-1] >= 210.0
