@@ -20,8 +20,8 @@ from simbox.engine.models import (
 from simbox.errors import EngineInstallError
 
 _CASE_ARM_BODY_RE = r"(?:(?!;;|;&|^[ \t]*esac(?:\s|;|#|$)).)*?"
-_LINUX_X64_CASE_RE = re.compile(
-    rf"(^[ \t]*Linux/x86_64\){_CASE_ARM_BODY_RE}^[ \t]*QEMU_CONFIGURE=)(\([^)]*\))",
+_LINUX_X64_CONFIGURE_PREFIX_RE = re.compile(
+    rf"(^[ \t]*Linux/x86_64\){_CASE_ARM_BODY_RE}^[ \t]*QEMU_CONFIGURE=)",
     flags=re.DOTALL | re.MULTILINE,
 )
 _MARCH_FLAG_RE = re.compile(r"(?:^|\s)-march=(\S+)")
@@ -704,6 +704,46 @@ def _detect_install_ctl_host_key() -> str | None:
     return None
 
 
+def _scan_configure_block_end(script_text: str, block_start: int) -> int | None:
+    """Return the index just past the matching ")" of a bash array opening at block_start.
+
+    Bash quoting matters: a ")" inside a quoted flag, a comment, or an escaped token is
+    not the end of the array, and "$(...)" nests one level deeper.
+    """
+    if not script_text.startswith("(", block_start):
+        return None
+    depth = 0
+    index = block_start
+    length = len(script_text)
+    while index < length:
+        char = script_text[index]
+        if char == "\\":
+            index += 2
+            continue
+        if char in {"'", '"', "`"}:
+            index += 1
+            while index < length and script_text[index] != char:
+                if char != "'" and script_text[index] == "\\":
+                    index += 1
+                index += 1
+            if index >= length:
+                return None
+            index += 1
+            continue
+        if char == "#" and (index == block_start + 1 or script_text[index - 1] in " \t\n"):
+            while index < length and script_text[index] != "\n":
+                index += 1
+            continue
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                return index + 1
+        index += 1
+    return None
+
+
 def _find_qemu_configure_block(
     script_text: str,
     host_key: str | None = "Linux/x86_64",
@@ -712,12 +752,24 @@ def _find_qemu_configure_block(
     if not host_key:
         return None
     if host_key == "Linux/x86_64":
-        return _LINUX_X64_CASE_RE.search(script_text)
-    pattern = re.compile(
-        rf"(^[ \t]*{re.escape(host_key)}\){_CASE_ARM_BODY_RE}^[ \t]*QEMU_CONFIGURE=)(\([^)]*\))",
-        flags=re.DOTALL | re.MULTILINE,
+        prefix_match = _LINUX_X64_CONFIGURE_PREFIX_RE.search(script_text)
+    else:
+        pattern = re.compile(
+            rf"(^[ \t]*{re.escape(host_key)}\){_CASE_ARM_BODY_RE}^[ \t]*QEMU_CONFIGURE=)",
+            flags=re.DOTALL | re.MULTILINE,
+        )
+        prefix_match = pattern.search(script_text)
+    if prefix_match is None:
+        return None
+    block_end = _scan_configure_block_end(script_text, prefix_match.end())
+    if block_end is None:
+        return None
+    # Rebuild a real Match over the exact literal span so callers keep group(1)/group(2).
+    exact_span_re = re.compile(
+        f"({re.escape(prefix_match.group(1))})"
+        f"({re.escape(script_text[prefix_match.end() : block_end])})"
     )
-    return pattern.search(script_text)
+    return exact_span_re.match(script_text, prefix_match.start())
 
 
 def _patch_install_ctl_perf_flags(

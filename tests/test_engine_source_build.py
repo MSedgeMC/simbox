@@ -3847,6 +3847,45 @@ esac
             bash_tokens = proc.stdout.decode("utf-8").split("\x00")[:-1]
             assert bash_tokens == expected_tokens
 
+    def test_qemu_configure_block_capture_respects_quotes_comments_and_escapes(self) -> None:
+        # A ")" inside a quoted flag, a comment, or an escaped token must not truncate the
+        # captured QEMU_CONFIGURE=(...) block: otherwise appended flags silently land inside
+        # a comment and never reach QEMU's configure.
+        script = (
+            'case "$OS/$ARCH" in\n'
+            "  Linux/x86_64)\n"
+            "    QEMU_CONFIGURE=(\n"
+            "      --enable-kvm\n"
+            "      # legacy note (kept for context)\n"
+            '      --extra-cflags="-Wno-error=parentheses(1)"\n'
+            "      --with-pkgversion=custom\\(build\\)\n"
+            "      --enable-spice\n"
+            "    )\n"
+            "    ;;\n"
+            "esac\n"
+        )
+        match = _find_qemu_configure_block(script, host_key="Linux/x86_64")
+        assert match is not None
+        block = match.group(2)
+        assert block.startswith("(") and block.rstrip().endswith(")")
+        assert "--enable-spice" in block
+        assert "--with-pkgversion=custom\\(build\\)" in block
+
+        patched, changed = _patch_install_ctl_perf_flags(script, disable_qom_cast_debug=True)
+        assert changed is True
+        active_text = "\n".join(
+            line for line in patched.splitlines() if not line.strip().startswith("#")
+        )
+        assert "--disable-qom-cast-debug" in active_text
+
+        patched_spice, changed_spice = _patch_install_ctl_disable_spice(script)
+        assert changed_spice is True
+        active_spice = "\n".join(
+            line for line in patched_spice.splitlines() if not line.strip().startswith("#")
+        )
+        assert "--enable-spice" not in active_spice.split()
+        assert "--disable-spice" in active_spice.split()
+
     def test_wave3_round7_pkg_config_override_and_no_optimize_tcg_scoping(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
