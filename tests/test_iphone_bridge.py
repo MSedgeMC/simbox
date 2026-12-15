@@ -43,6 +43,7 @@ from simbox.iphone import (
     GuestSshClient,
     IphoneBridge,
     SshConfig,
+    _extract_runtime_names,
     _validate_app_bundle_tree,
     _wrap_guest_timeout,
     parse_guest_environment,
@@ -152,6 +153,19 @@ class TestParsersAndValidators:
         assert devices[1].state == "Unknown"
         assert devices[1].is_available is True
 
+    def test_parse_simctl_devices_wraps_json_integer_limit_error(self) -> None:
+        # json.loads raises a plain ValueError (not JSONDecodeError) when an
+        # integer literal exceeds CPython's 4300-digit conversion limit.
+        sample = (
+            '{"devices": {"com.apple.CoreSimulator.SimRuntime.iOS-27-2": [' + "9" * 5000 + "]}}"
+        )
+        with pytest.raises(IphoneBridgeError, match="Malformed JSON"):
+            parse_simctl_devices(sample)
+
+    def test_extract_runtime_names_returns_empty_on_integer_limit_error(self) -> None:
+        runtimes_json = '{"runtimes": [' + "9" * 5000 + "]}"
+        assert _extract_runtime_names(runtimes_json) == []
+
     @pytest.mark.parametrize(
         ("extra_fields", "expected_available"),
         [
@@ -227,6 +241,10 @@ class TestParsersAndValidators:
             parsed_bad = parse_guest_environment(bad_probe)
             assert parsed_bad.simctl_available is True
             assert parsed_bad.runtimes == []
+
+    def test_parse_guest_environment_wraps_json_integer_limit_error(self) -> None:
+        with pytest.raises(IphoneBridgeError, match="Malformed guest environment JSON"):
+            parse_guest_environment('{"x": ' + "9" * 5000 + "}")
 
     def test_udid_bundle_id_and_url_validators(self) -> None:
         assert validate_udid("booted") == "booted"

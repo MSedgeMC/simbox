@@ -557,7 +557,7 @@ def parse_simctl_devices(json_text: str) -> list[SimulatorDevice]:
     """Parse `xcrun simctl list devices --json` output into SimulatorDevice objects."""
     try:
         payload = json.loads(json_text)
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, ValueError) as exc:
         raise IphoneBridgeError(f"Malformed JSON from 'xcrun simctl list devices': {exc}") from exc
 
     if not isinstance(payload, dict) or not isinstance(payload.get("devices"), dict):
@@ -611,7 +611,7 @@ def _extract_runtime_names(runtimes_json: str) -> list[str]:
         return []
     try:
         parsed = json.loads(runtimes_json)
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, ValueError):
         return []
     raw_runtimes = parsed.get("runtimes", []) if isinstance(parsed, dict) else []
     if not isinstance(raw_runtimes, list):
@@ -637,7 +637,7 @@ def parse_guest_environment(output: str) -> GuestEnvironmentInfo:
     if stripped.startswith("{"):
         try:
             data = json.loads(stripped)
-        except json.JSONDecodeError as exc:
+        except (json.JSONDecodeError, ValueError) as exc:
             raise IphoneBridgeError(f"Malformed guest environment JSON: {exc}") from exc
         if not isinstance(data, dict):
             raise IphoneBridgeError("Expected JSON object for guest environment info")
